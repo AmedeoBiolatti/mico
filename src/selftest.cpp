@@ -1743,6 +1743,26 @@ int run_selftest() {
       omp_adapter().parse(R"({"type":"compaction","id":"c","summary":"long summary"})", a, ev);
       check(ev.size() == 1 && ev[0].kind == EventKind::Notice, "omp compaction is a notice");
       ev.clear();
+      omp_adapter().parse(R"({"type":"reset_boundary","id":"r","parentId":"c","timestamp":"t"})", a, ev);
+      check(ev.size() == 1 && ev[0].kind == EventKind::Notice && a.view(ev[0].text) == "Context reset",
+            "omp context reset is a notice");
+      // What a side request cost, and the rules omp injected: kept out of
+      // omp's own chat, and out of ours, without a translation warning.
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"model_usage","id":"u","parentId":"r","timestamp":"t","runtime":{},"purpose":"title",)"
+          R"("api":"openai-responses","provider":"openai","model":"gpt-mini","usage":{"input":10,"output":2},)"
+          R"("stopReason":"stop"})",
+          a, ev);
+      omp_adapter().parse(R"({"type":"ttsr_injection","id":"i","injectedRules":["no-any"]})", a, ev);
+      check(ev.empty(), "omp model_usage and ttsr_injection yield no events");
+      {
+        SessionState st;
+        omp_adapter().observe(R"({"type":"model_usage","purpose":"title","provider":"openai","model":"gpt-mini"})",
+                              st);
+        check(!st.find("model"), "a side request's model is not the session's");
+      }
+      ev.clear();
       omp_adapter().parse(
           R"({"type":"custom_message","customType":"async-result","content":"<system-notice>\nBackground job )"
           R"(Review has completed. Resume your work using the result below.\n<task-result id=\"Review\">)",
@@ -5348,6 +5368,18 @@ int run_selftest() {
       check(e.stat.reasoning == 7 && e.stat.total == 580, "pi reasoning and total tracked");
       check(e.stat.has_cost && std::fabs(e.stat.cost_usd - 0.012) < 1e-9, "pi cost summed");
       check(e.models.size() == 1 && e.models[0].model == "m-a", "pi groups by model");
+    });
+    // omp's side requests count too, under the model that answered them.
+    with_file("omp", pi_body +
+        R"({"type":"model_usage","id":"u","parentId":null,"purpose":"title","provider":"openai","model":"m-b",)"
+        R"("usage":{"input":7,"output":3,"cacheRead":0,"cacheWrite":0,"reasoningTokens":1,"totalTokens":10,)"
+        R"("cost":{"total":0.001}},"stopReason":"stop"})" "\n",
+        "pi", [&](const char* path) {
+      UsageEntry e = usage_for_file(path, "omp", "", "p", 0);
+      check(e.stat.input == 157 && e.stat.output == 33 && e.stat.total == 590,
+            "omp model_usage adds to the session's tokens");
+      check(e.stat.has_cost && std::fabs(e.stat.cost_usd - 0.013) < 1e-9, "omp model_usage adds to the cost");
+      check(e.models.size() == 2, "omp model_usage counted under its own model");
     });
 
     // claude writes one line per content block, each repeating the response's

@@ -437,7 +437,9 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
   // "type" leads every record, so the hundreds of omp "custom" telemetry
   // lines that dwarf the conversation in a session are rejected after one
   // member; the rest are model_change/thinking_level_change/title records,
-  // already handled by observe(), and carry nothing parse() can show.
+  // already handled by observe(), and records omp keeps out of its own chat:
+  // model_usage (what a side request — a title, a memory pass, a discarded
+  // turn — cost; see read_usage) and ttsr_injection (the rules it injected).
   std::string_view type;
   js::Value message{};
   js::scan_object(raw, [&](std::string_view k, const js::Value& v) {
@@ -448,10 +450,11 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     if (k == "message") { message = v; return false; }
     return true;
   });
-  if (type == "compaction") {
+  // omp's reset drops the context the way a compaction does, summary-less.
+  if (type == "compaction" || type == "reset_boundary") {
     Event e;
     e.kind = EventKind::Notice;
-    e.text = arena.add("Conversation compacted");
+    e.text = arena.add(type == "compaction" ? "Conversation compacted" : "Context reset");
     out.push_back(e);
     return;
   }
@@ -477,7 +480,7 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     if (type != "session" && type != "session_init" && type != "title" && type != "title_change" &&
         type != "session_info" && type != "model_change" && type != "thinking_level_change" && type != "custom" &&
         type != "credential_pin" && type != "branch_summary" && type != "mode_change" && type != "service_tier_change" &&
-        type != "label" && type != "leaf")
+        type != "label" && type != "leaf" && type != "model_usage" && type != "ttsr_injection")
       translation_warning(arena, out, id(), "record " + std::string(type), raw);
     return;
   }
