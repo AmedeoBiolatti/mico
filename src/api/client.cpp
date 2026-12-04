@@ -89,7 +89,7 @@ Client::~Client() = default;
 void Client::receive(std::string_view message) {
   std::string type, path, rid, agent, cwd, id, text;
   uint64_t key = 0;
-  int index = -1;
+  int index = -1, cols = 0;
   std::string tool, note, file, item, action, title, field;
   bool panel_open = false, on = false;
   uint64_t at = 0, off = 0, len = 0;
@@ -115,6 +115,7 @@ void Client::receive(std::string_view message) {
     else if (k == "key") key = std::strtoull(std::string(v.is_string() ? v.body() : v.raw).c_str(), nullptr, 10);
     else if (k == "fork") fork = v.is_true();
     else if (k == "index" && v.type == js::Type::Number) index = std::atoi(std::string(v.raw).c_str());
+    else if (k == "cols" && v.type == js::Type::Number) cols = std::atoi(std::string(v.raw).c_str());
     else if (k == "file") file = text_of(v);
     else if (k == "at" || k == "off" || k == "len")
       (k == "at" ? at : k == "off" ? off : len) = std::strtoull(std::string(v.raw).c_str(), nullptr, 10);
@@ -141,6 +142,7 @@ void Client::receive(std::string_view message) {
   }
   if (type == "image") return image(path, at, off, len);
   if (type == "file_image") return file_image(path, file);
+  if (type == "diagram") return diagram(id, text, cols);
   if (type == "start") return start(rid, agent, cwd);
   if (type == "resume") return resume(rid, agent, id, fork);
   if (type == "stop") return stop(rid, key);
@@ -314,6 +316,36 @@ void Client::image(const std::string& path, uint64_t at, uint64_t off, uint64_t 
     queued_.push_back(std::move(m));
     return;
   }
+}
+
+// A ```mermaid block drawn as the terminal draws it, for a page to show in
+// its monospace font: as wide as the page has room for, else wider, to be
+// scrolled sideways (a phone is narrower than most diagrams), else not at all.
+void Client::diagram(const std::string& id, std::string_view src, int cols) {
+  constexpr size_t kMaxSource = 64u << 10;
+  constexpr int kNarrowest = 20, kWidest = 160;
+  cols = std::clamp(cols, kNarrowest, kWidest);
+  DiagramRows rows;
+  const auto draw = [&](int width) {
+    rows.clear();
+    return draw_diagram_(src, width, rows);
+  };
+  const bool drawn = draw_diagram_ && src.size() <= kMaxSource && (draw(cols) || (cols < kWidest && draw(kWidest)));
+  std::string m;
+  jw::Writer w(m);
+  w.begin_object().field("type", "diagram").field("id", id);
+  if (!drawn) {
+    w.field("error", "not drawn").end_object();
+  } else {
+    w.key("rows").begin_array();
+    for (const auto& row : rows) {
+      w.begin_array();
+      for (const DiagramRun& run : row) w.begin_array().str(run.text).str(std::string_view(&run.ink, 1)).end_array();
+      w.end_array();
+    }
+    w.end_array().end_object();
+  }
+  queued_.push_back(std::move(m));
 }
 
 // A picture file an assistant's markdown points at: only a real image of a
