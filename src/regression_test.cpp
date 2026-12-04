@@ -25,6 +25,8 @@
 #include "vt/keys.h"
 #include "base/text.h"
 #include "core/chips.h"
+#include "math/math.h"
+#include "math/picture.h"
 #include "ui/app.h"
 #include "term/input.h"
 #include "term/links.h"
@@ -2964,6 +2966,56 @@ os.read(0, 1)
     size_t images = 0;
     for (const auto& event : conv.events()) images += event.kind == EventKind::Image;
     check(images == 2, "claude request mirrors add no images while later genuine repeats remain visible");
+  }
+
+  // A picture zoomed into and let go puts the view back where it was. When
+  // the line at the top of the view is the oldest one indexed, getting back
+  // to it indexes older history, which renumbers every line: the one the
+  // view goes back to has to move with them, or the view lands on older
+  // turns (a long message under a screenshot-heavy transcript's 2 MB lines).
+  {
+    math::configure(math::Config{true, 10, 20, 0x56B6C2});
+    const std::string png = math::png(math::draw("\\frac{1}{3}", true, 10, 20, 4.f), 0xFFFFFF);
+    std::string b64;
+    math::base64_encode(reinterpret_cast<const uint8_t*>(png.data()), png.size(), b64);
+    std::string longer;
+    for (int i = 0; i < 60; ++i) longer += "LONGLINE " + std::to_string(i) + "\\n\\n";
+    const std::string path = base + "/zoom-back.jsonl";
+    put(path, R"({"type":"user","message":{"role":"user","content":"OLDTURN"}})" "\n"
+              R"({"type":"file-history-snapshot","pad":")" + std::string(2u << 20, 'x') + "\"}\n" +
+              R"({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":")" + longer +
+              "\"}]}}\n" R"({"type":"user","message":{"role":"user","content":"LOOK"}})" "\n"
+              R"({"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+              b64 + "\"}}]}}\n" R"({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"AFTERPIC"}]}})" "\n");
+    ChatRenderer chat;
+    chat.open(path, &claude_adapter());
+    Surface sf; sf.resize(80, 24);
+    Painter painter(sf, {0, 0, 80, 24});
+    const auto picture_at = [&] {
+      for (int y = 0; y < sf.height(); ++y)
+        for (int x = 0; x < sf.width(); ++x)
+          if (sf.at(x, y).st.a & attr::kImage) return Point{x, y};
+      return Point{-1, -1};
+    };
+    const auto click = [&](Point at) {
+      chat.on_mouse(MouseEvent{MouseKind::Press, MouseButton::Left, at}, at);
+      chat.on_mouse(MouseEvent{MouseKind::Release, MouseButton::Left, at}, at);
+      chat.render(painter, Theme{}, Filters{});
+    };
+    chat.render(painter, Theme{}, Filters{});
+    const std::string before = screen(sf);
+    const Point pic = picture_at();
+    check(pic.x >= 0 && before.find("LONGLINE") != std::string::npos && before.find("OLDTURN") == std::string::npos,
+          "zoom fixture: the picture under the end of a long message");
+    if (pic.x >= 0) {
+      click(pic);
+      check(!chat.zoomed().empty(), "a click on a picture zooms it");
+      const Point zoomed = picture_at();
+      if (zoomed.x >= 0) click(zoomed);
+      check(chat.zoomed().empty() && screen(sf) == before,
+            "a second click puts the view back where it was, though getting there indexed older history");
+    }
+    math::configure(math::Config{false, 10, 20, 0x56B6C2});
   }
 
   // Rewinds: the turns codex rolled back stay in its file and out of the chat.

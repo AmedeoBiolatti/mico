@@ -291,6 +291,7 @@ void ChatRenderer::shift_rows(size_t count) {
   cur_line_ += uint32_t(count);
   // Where a zoom will put the view back is a line too: it moves with them.
   if (zoom_back_.line != UINT32_MAX) zoom_back_.line += uint32_t(count);
+  if (restoring_ != UINT32_MAX) restoring_ += uint32_t(count);
   menu_line_ += uint32_t(count);
 }
 
@@ -1493,12 +1494,14 @@ bool ChatRenderer::unfold_line(uint32_t line) {
 }
 
 void ChatRenderer::restore_anchor(uint32_t line, int into, int w, int h, const Filters& f) {
+  restoring_ = line;
   size_t need = size_t(h + scroll_);
   for (int guard = 0; guard < 64; guard++) {
     ensure_rows(w, need, f);
-    if (rows_.empty() || rows_[0].src_line < line || rows_.size() < need) break;
+    if (rows_.empty() || rows_[0].src_line < restoring_ || rows_.size() < need) break;
     need += size_t(h) * 4;
   }
+  line = std::exchange(restoring_, UINT32_MAX);
   size_t idx = rows_.size();
   for (size_t i = 0; i < rows_.size(); i++)
     if (rows_[i].src_line >= line) {
