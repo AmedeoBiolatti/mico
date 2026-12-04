@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -57,6 +58,8 @@
 //   error      {message}
 //   image      {path, at, off, media, data}                   answers `image`
 //   file_image {path, file, media, data | error}              answers `file_image`
+//   diagram    {id, rows | error}  answers `diagram`: rows of [text, ink] runs,
+//               ink "t" text, "l" line, "b" box, "h" title
 //   work_state {path, items: [{id, kind, title, status, at, info, path, key}],
 //               supports_btw, selected, output?}              work panel snapshot
 //   event: {k, at, text?, name?, summary?, detail?, tool?, ok?}
@@ -80,6 +83,11 @@
 //   file_image {path, file}            a picture file the chat's text points
 //                                      at: file_image {path, file, media, data}
 //                                      or {path, file, error}
+//   diagram {id, text, cols}           a ```mermaid block's source (a flowchart,
+//                                      state or sequence diagram), drawn as the
+//                                      terminal draws it, at most `cols` wide, or
+//                                      wider when it cannot fit: answered by
+//                                      diagram {id, rows} or {id, error}
 //   start  {rid, agent, cwd}           an agent mico has an adapter for, in a
 //                                      tracked folder
 //   resume {rid, agent, id, fork}      a stored chat
@@ -111,6 +119,17 @@ inline constexpr int kProtocol = 1;
 // Pictures one `send` may carry.
 inline constexpr size_t kMaxImages = 8;
 
+// A drawn ```mermaid block, as rows of runs of one ink: 't' text, 'l' line,
+// 'b' box, 'h' title.
+struct DiagramRun {
+  std::string text;
+  char ink = 't';
+};
+using DiagramRows = std::vector<std::vector<DiagramRun>>;
+// Draws `src` at most `cols` wide; false when it is not a kind drawn, does
+// not parse, or does not fit. The drawing lives in a layer above this one.
+using DrawDiagram = std::function<bool(std::string_view src, int cols, DiagramRows& rows)>;
+
 class Client {
  public:
   explicit Client(Workspace& ws);
@@ -124,6 +143,8 @@ class Client {
   // Appends a message for each thing that changed since the last call, and
   // the answers to what was received, in order.
   void poll(std::vector<std::string>& out);
+  // How `diagram` asks are drawn; without it they are answered as not drawn.
+  void set_diagram_drawer(DrawDiagram draw) { draw_diagram_ = std::move(draw); }
 
  private:
   struct Chat {
@@ -139,6 +160,7 @@ class Client {
   void older(const std::string& path);
   void image(const std::string& path, uint64_t at, uint64_t off, uint64_t len);
   void file_image(const std::string& path, const std::string& file);
+  void diagram(const std::string& id, std::string_view src, int cols);
   void start(std::string_view rid, const std::string& agent, const std::string& cwd);
   void resume(std::string_view rid, const std::string& agent, const std::string& id, bool fork);
   void stop(std::string_view rid, uint64_t key);
@@ -184,6 +206,7 @@ class Client {
   uint64_t agents_seen_ = 0;
   std::string agents_sent_;
   std::map<std::string, Chat> chats_;
+  DrawDiagram draw_diagram_;
 };
 
 }  // namespace mico::api

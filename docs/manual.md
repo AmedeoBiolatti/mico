@@ -318,8 +318,14 @@ was.
   ×, the browser's back, or a tap beside an unzoomed picture closes it. The
   page itself does not pinch-zoom, which only made its bars bigger. **Charts**
   (```` ```chart ````) are drawn as SVG: line, scatter, bar, hist, heatmap and
-  several side by side. A chart read from a data file, a Mermaid diagram and
-  typeset equations are terminal-only for now; an equation shows its LaTeX.
+  several side by side. **Mermaid diagrams** (```` ```mermaid ````) are drawn
+  by mico as the terminal draws them, in box-drawing characters: flowcharts,
+  state and sequence diagrams, laid out for the chat's width (a phone's
+  included) and scrolled sideways when one cannot fit; a pie is a bar chart.
+  **Source** shows the block's code instead, and **Copy** copies it. A kind
+  mico does not draw (gantt, class, ER…) shows as code. A chart read from a
+  data file and typeset equations are terminal-only for now; an equation
+  shows its LaTeX.
 - **A phone gets one screen at a time**, the list, a folder, then the chat, as
   the terminal does below 80 columns, each with a ‹ that is the browser's own
   back (so the phone's back gesture works), tap targets that fit a thumb, and a

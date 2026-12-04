@@ -393,6 +393,14 @@ button.chip.set:hover, button.chip.set:focus-visible { border-color: var(--accen
 pre.block, .out {
   margin: 0; padding: 10px 12px; overflow: auto; font: 12.5px/1.5 var(--mono); white-space: pre; tab-size: 4;
 }
+.code-tools { display: flex; gap: 2px; }
+/* A mermaid diagram as mico draws it, in box-drawing characters: rows set
+   close, so the lines of one row meet the next. */
+pre.diagram { margin: 0; padding: 10px 12px; overflow: auto; font: 12.5px/1.05 var(--mono); white-space: pre; }
+pre.diagram .d-b { color: var(--accent); }
+pre.diagram .d-l { color: var(--dim); }
+pre.diagram .d-h { font-weight: 600; }
+.mono-probe { position: absolute; visibility: hidden; white-space: pre; font: 12.5px var(--mono); }
 
 /* tool calls */
 details.tools { margin: 10px 0; }

@@ -59,6 +59,9 @@ const st = {
   loadingOlder: false,
   view: store.get("view", "normal"),  // minimal | normal | full
   pics: new Map(),      // what an image asked for waits on, until it arrives
+  diagrams: new Map(),  // "cols\nsource" -> {rows} or {error}: a diagram drawn
+  diagramWait: new Map(), // "cols\nsource" -> {msg, boxes}: asked, not yet drawn
+  diagramIds: new Map(),  // the id an ask went with -> its "cols\nsource"
   work: { open: false, tab: "agent", selected: "", items: [], output: "", supports_btw: false },
 };
 
@@ -144,6 +147,8 @@ function opened() {
     if (st.work.open) requestWork();
   }
   else if (startChat && !st.chat) openChat(startChat, "");
+  // Diagrams asked for while the connection was down, or lost with it.
+  for (const w of st.diagramWait.values()) send(w.msg);
 }
 
 // SHA-256 and HMAC (RFC 2104) over the bytes of strings, as hex. Here rather
@@ -261,6 +266,7 @@ function receive(m) {
       break;
     }
     case "image": case "file_image": gotPicture(m); break;
+    case "diagram": gotDiagram(m); break;
     case "error": toast(m.message, true); break;
   }
 }
@@ -1476,15 +1482,25 @@ function codeBlock(lang, code) {
     const c = chartNode(code);
     if (c) return c;
   }
+  if (lang === "mermaid") {
+    const d = diagramNode(code);
+    if (d) return d;
+  }
+  return codeBox(lang, code);
+}
+
+function codeBox(lang, code) {
   const box = el("div", "code");
   const bar = el("div", "code-bar");
+  const tools = el("span", "code-tools");
   const btn = el("button", "", "Copy");
   btn.type = "button";
   btn.onclick = async () => {
     btn.textContent = (await copyText(code)) ? "Copied" : "Press Ctrl+C";
     setTimeout(() => { btn.textContent = "Copy"; }, 1400);
   };
-  bar.append(el("span", "", lang || "text"), btn);
+  tools.append(btn);
+  bar.append(el("span", "", lang || "text"), tools);
   box.append(bar, el("pre", "block", code));
   return box;
 }
@@ -1858,6 +1874,107 @@ function gotPicture(m) {
     else showPicture(fig, alt, m.media, m.data);
   }
   if (st.atBottom) scrollToBottom();
+}
+
+// ------------------------------------------------------------------ diagrams
+
+// A ```mermaid block, drawn by mico as the terminal draws it: boxes and lines
+// in box-drawing characters, as wide as the message has room for (wider, and
+// scrolled sideways, when it cannot fit). A pie is the bar chart it reads
+// better as. The block shows its source until the drawing comes, and keeps
+// it when none does: a kind mico does not draw (gantt, class, ER…).
+const DRAWN = /^(graph|flowchart|stateDiagram|sequenceDiagram)\b/;
+
+function diagramNode(code) {
+  const lines = code.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("%%"));
+  if (!lines.length) return null;
+  if (/^pie\b/.test(lines[0])) return pieChart(lines);
+  if (!DRAWN.test(lines[0])) return null;
+  const box = codeBox("mermaid", code);
+  // Asked for once the block is on the page, where its width is known.
+  requestAnimationFrame(() => askDiagram(box, code));
+  return box;
+}
+
+function pieChart(lines) {
+  const spec = { type: "bar", labels: [], series: [{ name: "", y: [] }] };
+  for (const l of lines) {
+    const title = l.match(/^(?:pie\b.*?\s)?title\s+(.+)$/);
+    if (title) { spec.title = title[1].trim(); continue; }
+    if (/^pie\b/.test(l)) continue;
+    const colon = l.lastIndexOf(":");
+    if (colon < 0) continue;
+    spec.labels.push(l.slice(0, colon).trim().replace(/^"(.*)"$/, "$1"));
+    spec.series[0].y.push(Number(l.slice(colon + 1).trim()) || 0);
+  }
+  if (!spec.labels.length) return null;
+  const box = el("div", "chart");
+  box.append(chartOne(spec));
+  return box;
+}
+
+// How many characters of the diagram's font fit across `box`.
+let monoWidth = 0;
+function diagramCols(box) {
+  if (!monoWidth) {
+    const probe = el("span", "mono-probe", "0".repeat(40));
+    document.body.append(probe);
+    monoWidth = probe.getBoundingClientRect().width / 40 || 7.5;
+    probe.remove();
+  }
+  // A block not on screen (in a folded step) takes the chat's width.
+  const width = box.clientWidth || $("events").clientWidth || 600;
+  return Math.max(20, Math.floor((width - 26) / monoWidth));
+}
+
+function askDiagram(box, code) {
+  const cols = diagramCols(box);
+  const key = `${cols}\n${code}`;
+  const done = st.diagrams.get(key);
+  if (done) return showDiagram(box, done);
+  const wait = st.diagramWait.get(key);
+  if (wait) return void wait.boxes.push(box);
+  const msg = { type: "diagram", id: String(++st.rid), text: code, cols };
+  st.diagramWait.set(key, { msg, boxes: [box] });
+  st.diagramIds.set(msg.id, key);
+  send(msg);  // or once connected: opened() asks again
+}
+
+function gotDiagram(m) {
+  const key = st.diagramIds.get(m.id);
+  if (key === undefined) return;
+  st.diagramIds.delete(m.id);
+  const wait = st.diagramWait.get(key);
+  st.diagramWait.delete(key);
+  const done = Array.isArray(m.rows) ? { rows: m.rows } : { error: m.error || "not drawn" };
+  if (st.diagrams.size >= 200) st.diagrams.clear();
+  st.diagrams.set(key, done);
+  for (const box of wait ? wait.boxes : []) showDiagram(box, done);
+  if (st.atBottom) scrollToBottom();
+}
+
+// The drawing in place of the source, which a button brings back.
+function showDiagram(box, done) {
+  const source = box.querySelector("pre.block");
+  if (!done.rows || !source || box.querySelector("pre.diagram")) return;
+  const pre = el("pre", "diagram");
+  pre.setAttribute("role", "img");
+  pre.setAttribute("aria-label", "diagram");
+  done.rows.forEach((row, i) => {
+    if (i) pre.append("\n");
+    for (const [text, ink] of row) pre.append(ink === "t" ? text : el("span", `d-${ink}`, text));
+  });
+  source.hidden = true;
+  source.after(pre);
+  const toggle = el("button", "", "Source");
+  toggle.type = "button";
+  toggle.onclick = () => {
+    const drawing = !pre.hidden;
+    pre.hidden = drawing;
+    source.hidden = !drawing;
+    toggle.textContent = drawing ? "Diagram" : "Source";
+  };
+  box.querySelector(".code-tools").prepend(toggle);
 }
 
 // ------------------------------------------------------------------- charts

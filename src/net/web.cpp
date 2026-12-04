@@ -17,6 +17,8 @@
 #include "base/log.h"
 #include "core/web_access.h"
 #include "math/deflate.h"
+#include "views/chart.h"
+#include "views/diagram.h"
 
 // The page, its script and its styles, linked in whole, as the math atlas is.
 #define MICO_WEB_ASSET(name, file)                  \
@@ -35,6 +37,26 @@ MICO_WEB_ASSET(mico_web_app_css, "app.css")
 
 namespace mico {
 namespace {
+
+// A page's ```mermaid block, drawn as the terminal draws it: text alone, for
+// the page's monospace font. A pie is left to the page, which draws it as the
+// bar chart it is in the terminal, without the terminal's pictures.
+bool draw_diagram(std::string_view src, int cols, api::DiagramRows& rows) {
+  const size_t head = src.find_first_not_of(" \t\r\n");
+  if (head == std::string_view::npos || src.substr(head).starts_with("pie")) return false;
+  chart::Figure f;
+  if (!diagram::draw(src, cols, f)) return false;
+  for (const auto& row : f.rows) {
+    rows.emplace_back();
+    for (const chart::Piece& p : row) {
+      if (p.image) return false;
+      const char ink = p.ink == chart::kInkAxis ? 'l' : p.ink == chart::kInkSeries ? 'b'
+                       : p.ink == chart::kInkTitle ? 'h' : 't';
+      rows.back().push_back(api::DiagramRun{p.text, ink});
+    }
+  }
+  return true;
+}
 
 constexpr size_t kMaxRequest = 16u << 10;   // request line and headers
 constexpr size_t kMaxMessage = 16u << 20;   // one WebSocket message: a send can carry pictures
@@ -497,6 +519,7 @@ void WebServer::read_http(Conn& c) {
     if (token) {
       c.token = *token;
       c.api = std::make_unique<api::Client>(ws_);
+      c.api->set_diagram_drawer(draw_diagram);
       MLOG("web: a browser connected");
     } else {
       send_text(c, "{\"type\":\"challenge\",\"nonce\":\"" + c.nonce + "\"}");
@@ -639,6 +662,7 @@ void WebServer::authenticate(Conn& c, std::string_view message) {
   c.nonce.clear();
   c.token = token;
   c.api = std::make_unique<api::Client>(ws_);
+  c.api->set_diagram_drawer(draw_diagram);
   MLOG("web: a browser connected%s", lan_host(c.host) ? " from the local network" : "");
 }
 

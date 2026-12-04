@@ -226,6 +226,30 @@ int run_api_test() {
   check(has(got, R"("rid":"7","ok":false)"), "no message goes to an agent that does not exist");
   c.receive("not json");
   check(has(poll_all(c), R"("type":"error")"), "a malformed message is answered with an error");
+
+  // --- diagrams, drawn by the layer that has the drawing ----------------------
+  c.receive(R"({"type":"diagram","id":"d1","text":"graph TD\n  A --> B","cols":40})");
+  check(has(poll_all(c), R"({"type":"diagram","id":"d1","error":"not drawn"})"),
+        "with no drawer, a diagram is answered as not drawn");
+  {
+    std::vector<int> widths;
+    c.set_diagram_drawer([&](std::string_view src, int cols, api::DiagramRows& rows) {
+      widths.push_back(cols);
+      if (cols < 100 || !src.starts_with("graph")) return false;
+      rows = {{{"\xE2\x94\x8C\xE2\x94\x80\xE2\x94\x90", 'b'}, {" A\"", 't'}}};  // ┌─┐
+      return true;
+    });
+    c.receive(R"({"type":"diagram","id":"d2","text":"graph TD","cols":5})");
+    got = poll_all(c);
+    check(widths == std::vector<int>{20, 160} &&
+              has(got, "{\"type\":\"diagram\",\"id\":\"d2\",\"rows\":[[[\"\xE2\x94\x8C\xE2\x94\x80\xE2\x94\x90\",\"b\"],"
+                       "[\" A\\\"\",\"t\"]]]}"),
+          "a diagram too wide for the page is drawn wider, as runs of text with their inks");
+    widths.clear();
+    c.receive(R"({"type":"diagram","id":"d3","text":"gantt","cols":500})");
+    check(widths == std::vector<int>{160} && has(poll_all(c), R"("id":"d3","error":"not drawn")"),
+          "one no width draws is not drawn, tried no wider than the widest");
+  }
   c.receive(R"({"type":"close","path":")" + path + "\"}");
   append(path, R"({"type":"user","cwd":")" + dir + R"(","message":{"role":"user","content":"after close"}})");
   check(!has(poll_all(c), "after close"), "a closed chat is no longer followed");

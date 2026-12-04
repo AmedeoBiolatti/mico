@@ -269,7 +269,10 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         rec2('user', {'role': 'user', 'content': [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png',
                                                                                 'data': shot}}]}),
         rec2('assistant', {'role': 'assistant', 'content': [{'type': 'text', 'text':
-            f'A file:\n\n![the file]({inner}/pic.png)\n\nA chart:\n\n```chart\n{chart}\n```\n\n$$x^2 + y^2$$\n\nDone.'}]}),
+            f'A file:\n\n![the file]({inner}/pic.png)\n\nA chart:\n\n```chart\n{chart}\n```\n\n$$x^2 + y^2$$\n\n'
+            '```mermaid\ngraph TD\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Ship it]\n```\n\n'
+            '```mermaid\npie title Pets\n  "Dogs" : 386\n  "Cats" : 85\n```\n\n'
+            '```mermaid\ngantt\n  title Plan\n```\n\nDone.'}]}),
     ]
     chat2.write_text(''.join(json.dumps(r, separators=(',', ':')) + '\n' for r in pics))
 
@@ -665,6 +668,25 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         check(page.eval("document.querySelectorAll('#events svg.chart-svg polyline').length") == 2, 'a chart is drawn, a line per series')
         check(page.eval("!!document.querySelector('#events .chart-legend')"), 'with its legend')
         check(page.eval("document.querySelector('#events .math')?.textContent") == 'x^2 + y^2', 'an equation keeps its LaTeX')
+        # Mermaid: mico draws it as the terminal does, a pie is a bar chart, and
+        # a kind it does not draw stays its source.
+        drawn = "document.querySelector('#events pre.diagram')?.textContent || ''"
+        check(page.wait(f"({drawn}).includes('Ship it')"), 'a mermaid flowchart is drawn')
+        text = page.eval(drawn)
+        check(all(w in text for w in ('Start', 'Ready?', 'yes')) and '┌' in text and '▼' in text and 'graph TD' not in text,
+              'in boxes and arrows, not its source')
+        check(page.eval("document.querySelector('#events pre.diagram').closest('.code').querySelector('pre.block').hidden"),
+              'the source is hidden behind it')
+        page.eval("[...document.querySelectorAll('#events .code-bar button')].find(b => b.textContent === 'Source').click()")
+        check(page.eval("(() => { const b = document.querySelector('#events pre.diagram').closest('.code'); "
+                        "return b.querySelector('pre.diagram').hidden && !b.querySelector('pre.block').hidden && "
+                        "b.querySelector('pre.block').textContent.startsWith('graph TD'); })()"),
+              'which one click shows instead')
+        check(page.eval("[...document.querySelectorAll('#events .chart-title')].some(t => t.textContent === 'Pets') && "
+                        "document.querySelectorAll('#events svg.chart-svg rect[fill]').length >= 2"),
+              'a mermaid pie is drawn as a bar chart')
+        check(page.eval("[...document.querySelectorAll('#events .code')].some(b => b.querySelector('pre.block')?.textContent.startsWith('gantt') && !b.querySelector('pre.diagram'))"),
+              'a kind mico does not draw stays its source')
         check(page.eval("document.querySelector('#events details.thinking')?.open") is False, 'normal view: thinking is folded')
         page.eval("document.querySelector('#views button[data-view=full]').click()")
         check(page.eval("document.querySelector('#events details.thinking').open && document.querySelector('#events details.tool').open"),
