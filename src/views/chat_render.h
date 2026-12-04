@@ -353,6 +353,9 @@ class ChatRenderer {
   // After a relayout, puts `line` back at the top of the view, `into` rows
   // into it.
   void restore_anchor(uint32_t line, int into, int w, int h, const Filters& f);
+  // The line restore_anchor() is putting back. Laying out the rows above it
+  // can index older history, which renumbers every line: it moves with them.
+  uint32_t restoring_ = UINT32_MAX;
   void layout_event(size_t index, int w, const Filters& f);
   void layout_question(const Event& e, int w);
   // Renumbers the rows after older history was indexed in front of them.
