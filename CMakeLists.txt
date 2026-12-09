@@ -99,6 +99,12 @@ add_library(mico_adapters STATIC
   src/adapters/codex/usage.cpp
   src/adapters/codex/commands.cpp
   src/adapters/codex/background.cpp
+  src/adapters/gemini/transcript.cpp
+  src/adapters/gemini/records.cpp
+  src/adapters/gemini/session.cpp
+  src/adapters/gemini/screen.cpp
+  src/adapters/gemini/commands.cpp
+  src/adapters/gemini/extension.cpp
   src/adapters/pi/transcript.cpp
   src/adapters/pi/form.cpp
   src/adapters/pi/session.cpp

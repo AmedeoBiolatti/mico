@@ -448,16 +448,19 @@ ToolKind classify_tool(std::string_view tool, std::string_view command, std::str
     return k;
   };
   if (one_of(t, {"edit", "write", "multiedit", "notebookedit", "apply_patch", "filechange", "edit_file",
-                 "write_file", "str_replace_based_edit_tool", "create_file"}))
+                 "write_file", "str_replace_based_edit_tool", "create_file", "replace"}))
     return named(ToolKind::Edit);
   if (one_of(t, {"read", "grep", "glob", "ls", "view", "read_file", "list_files", "list_dir", "search",
-                 "find", "view_image", "imageview", "toolsearch"}))
+                 "find", "view_image", "imageview", "toolsearch", "grep_search", "list_directory",
+                 "read_many_files", "search_file_content"}))
     return named(ToolKind::Read);
-  if (one_of(t, {"webfetch", "websearch", "web_search", "fetch", "web_fetch"})) return named(ToolKind::Network);
-  if (one_of(t, {"task", "agent", "spawn_agent", "subagent", "hub"})) return named(ToolKind::Agent);
-  if (one_of(t, {"askuserquestion", "request_user_input", "exitplanmode", "ask"})) return named(ToolKind::Wait);
+  if (one_of(t, {"webfetch", "websearch", "web_search", "fetch", "web_fetch", "google_web_search"}))
+    return named(ToolKind::Network);
+  if (one_of(t, {"task", "agent", "spawn_agent", "subagent", "hub", "invoke_agent"})) return named(ToolKind::Agent);
+  if (one_of(t, {"askuserquestion", "request_user_input", "exitplanmode", "ask", "ask_user", "exit_plan_mode"}))
+    return named(ToolKind::Wait);
   if (one_of(t, {"bash", "shell", "exec_command", "local_shell", "container.exec", "commandexecution",
-                 "unified_exec", "run_terminal_cmd", "terminal", "exec"}) && !command.empty())
+                 "unified_exec", "run_terminal_cmd", "terminal", "exec", "run_shell_command"}) && !command.empty())
     return classify_shell(command, group, shown_from);
   return named(ToolKind::Other);
 }

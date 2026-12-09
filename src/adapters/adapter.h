@@ -19,10 +19,11 @@
 namespace mico {
 
 // mico's own plot tool, as each agent names an MCP server's tool: claude
-// "mcp__mico__plot", codex "mico.plot" or "mcp__mico__plot"; pi and omp
+// "mcp__mico__plot", codex "mico.plot" or "mcp__mico__plot", gemini "mcp_mico_plot"; pi and omp
 // "mico_plot", from mico's extension (see LaunchExtras::tool_extension).
 inline bool is_mico_plot(std::string_view name) {
-  return name == "mcp__mico__plot" || name == "mico__plot" || name == "mico.plot" || name == "mico_plot";
+  return name == "mcp__mico__plot" || name == "mcp_mico_plot" || name == "mico__plot" || name == "mico.plot" ||
+         name == "mico_plot";
 }
 // Its call as an event: the arguments, as a ```chart block to draw.
 inline void make_chart_event(Event& e, Arena& arena, std::string_view args_json) {
@@ -149,6 +150,20 @@ class Adapter {
   virtual int rewound_turns(std::string_view raw) const { return 0; }
   // Whether `raw` begins a turn, as a rewind counts them.
   virtual bool starts_turn(std::string_view raw) const { return false; }
+
+  // Records written again. An agent may append a record whole each time it
+  // changes rather than once: gemini writes a message when its text is in,
+  // again when its tool calls are scheduled and again when they finish. Only
+  // the newest line of a record is read; the older ones are dropped as a
+  // rewind's turns are, so the record shows where its newest line is.
+  // True for an agent that writes this way; the two below are asked only then.
+  virtual bool rewrites_records() const { return false; }
+  // The record `raw` holds, as a key; 0 for a line that holds none.
+  virtual uint64_t record_key(std::string_view raw) const { return 0; }
+  // For a line that takes the conversation back to before a record (gemini's
+  // {"$rewindTo": id}): that record's key. It and everything after it, up to
+  // this line, is dropped. 0 for any other line.
+  virtual uint64_t rewinds_to(std::string_view raw) const { return 0; }
 
   // Fills `st` with the fields this agent reports, values left empty. Lets the
   // chip bar appear before the first turn, so model/effort can be set on a
@@ -280,6 +295,10 @@ class Adapter {
   // that (LiveSession::takes_input): claude keeps text typed while it loads
   // but drops the Enter. By default, once the agent has drawn anything.
   virtual bool input_ready(const Vt& vt) const;
+  // How long the Enter that sends a message waits after the message is
+  // pasted: gemini reads an Enter within 40 ms of a paste as a line break in
+  // it, guarding against a paste that ends in one. 0 sends them together.
+  virtual int enter_after_paste_ms() const { return 0; }
 
   // --- Reading a running session's screen ----------------------------------
 

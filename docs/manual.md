@@ -5,15 +5,19 @@ every key, every tab, and why the code is shaped the way it is.
 
 A visibility and interaction layer over terminal coding agents. Not a harness:
 mico never touches a model API, never owns an agent loop, and never writes into
-`~/.claude`, `~/.codex`, `~/.pi`, or `~/.omp` (it does make one narrow, opt-in
-exception — see **New sessions in a new folder** below). If mico dies, your
-agents keep running. Supported agents: **Claude Code**, **Codex**, **pi**
+`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or `~/.omp`, with two narrow
+exceptions: Claude's folder trust flag (see **New sessions in a new folder**
+below) and a Gemini CLI extension that only the sessions mico starts load (see
+**Agents** under Settings). If mico dies, your
+agents keep running. Supported agents: **Claude Code**, **Codex**, **Gemini
+CLI** (`gemini`), **pi**
 (`@earendil-works/pi-coding-agent`), and **Oh My Pi** (`omp`) — pi and omp
 share one adapter, since omp is built on pi's engine and writes the same
 session format.
 
 Each agent's sessions are looked for where the agent itself keeps them:
-`$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `$PI_CODING_AGENT_DIR` (pi and omp), an
+`$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `$GEMINI_CLI_HOME` (its `.gemini`),
+`$PI_CODING_AGENT_DIR` (pi and omp), an
 omp profile (`$OMP_PROFILE`, `~/.omp/profiles/<name>/agent`) or omp's
 `$XDG_DATA_HOME/omp`, and the flat folder `$PI_CODING_AGENT_SESSION_DIR` or a
 `--session-dir` on the command line names — the home-directory defaults
@@ -72,7 +76,7 @@ open. Typing or pasting directly in an agent's raw terminal also keeps it open.
 | `q` | detach — agents keep running (not while a raw pane has focus) |
 | `F2` | toggle raw ↔ chat for the focused agent |
 | `F3` | next pane · `F4` new Claude · `F5` new Codex · `F6` fork |
-| `F7` | new agent — pick `claude`, `codex`, `pi`, `omp` or type any command, then pick the folder |
+| `F7` | new agent — pick `claude`, `codex`, `gemini`, `pi`, `omp` or type any command, then pick the folder |
 | `ctrl-k` · `F12` | go to any chat, in any folder, by name (`F12` works over a raw pane too) |
 | `ctrl-g` | outline of the chat on screen: go to any message, edit, failure or question in it |
 | `alt-↑` / `alt-↓` | step to the previous / next message you wrote |
@@ -89,7 +93,7 @@ Testing hooks, so the TUI can be exercised without a tty:
 mico --dump [w h] [--project N --session N --density 0|1|2 --scroll N]
 mico --vt FILE [--dump w h]     replay captured pty bytes through the emulator
 mico --spawn 'CMD'              run any command as a pane (no adapter)
-mico --spawn-agent claude|codex|pi|omp  start an agent at launch
+mico --spawn-agent claude|codex|gemini|pi|omp  start an agent at launch
 mico --math 'TEX' out.png [--inline] [--cell W H]   draw one equation to a PNG
 mico --chart 'JSON' out.png [--cols N] [--cell W H]   draw one chart to a PNG
 ```
@@ -471,6 +475,19 @@ writer stays in that process session rather than the CLI's shared background
 server. Older versions receive no unsupported flag. An explicit `--remote`
 connection keeps its server choice; a server outside the local process session
 has only the raw terminal view.
+Gemini CLI takes `--session-id` too; its file is
+`chats/session-<time>-<first 8 of the id>.jsonl` in the project's folder under
+`~/.gemini/tmp`, matched by that suffix and the id inside. A fork is gemini's
+`--session-file <the original>`, which imports a copy under a new id: mico
+takes the new file that names the original in its "Imported session from"
+note. Gemini writes a message again, whole, each time it changes (its text,
+then its tool calls, then their results), and goes back with a `$rewindTo`
+record: mico reads only the newest copy of each message and drops what a
+rewind went back over. Its `/clear` and `/resume` start another session in the
+same process, which mico follows: mico's gemini extension (below) has a
+`SessionStart` hook that records, for each agent's terminal session, the
+transcript it is on. Without the hook (a folder gemini does not trust runs no
+hooks) mico follows a new file only when no other gemini runs in the folder.
 Codex and omp resumes match the original session id, including existing files.
 New omp runs still discover the newest matching session created after spawn. No
 adapter, or correlation not yet resolved, degrades to raw-only.
@@ -896,7 +913,7 @@ command.
 :folder          track another folder
 :outline         the chat's outline (Ctrl+G)
 :expand  :collapse   open or close every tool call in the chats on screen
-:claude [dir]    :codex [dir]   :pi [dir]   :omp [dir]
+:claude [dir]    :codex [dir]   :gemini [dir]   :pi [dir]   :omp [dir]
 :fork  :resume   act on the selected chat
 :commit <hash>   the chat that made a commit
 :blame <file>:<line>   the chat that last changed a line
@@ -1023,7 +1040,20 @@ line; a file from when each part was `on` or `off` still reads as it meant.
   pictures; elsewhere they are drawn in text.
 - **Agents:** the agent hints (the note on what mico draws, added to their
   system prompt) and the plot tool (mico's MCP server), off or on. These apply
-  to agents started from then on. pi and omp load extensions rather than MCP
+  to agents started from then on. Gemini CLI takes neither on its command
+line, nor from a settings file it does not own (its system settings must be
+root's), so mico installs a gemini extension, `mico`, in
+`~/.gemini/extensions/mico` (under `$GEMINI_CLI_HOME` when that is set) the
+first time it starts gemini. It is turned off everywhere in gemini's
+`extension-enablement.json`, so a gemini you run yourself never loads it, and
+mico turns it on for its own sessions with `-e mico,<your other extensions
+active in the folder>` (a command line that already names extensions gets
+`-e mico` added; `-e none` gets nothing). The extension runs `mico --mcp`,
+whose instructions carry the hints (gemini puts an MCP server's instructions
+in the model's context), with the plot tool when it is on and the hints as a
+resource when it is off; and the `SessionStart` hook above. gemini does not let
+an extension approve its own tools, so a plot asks once: "Allow tool for this
+session" answers it for the rest of the session. pi and omp load extensions rather than MCP
   servers, so they get the tool as one: `$XDG_STATE_HOME/mico/mico-tools.js`,
   passed with `-e`, which asks `mico --mcp` for the tool and hands it each
   call, so the check is the same. omp calls an extension's tool through its

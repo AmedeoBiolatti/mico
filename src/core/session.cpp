@@ -248,6 +248,7 @@ bool LiveSession::start(const Launch& l) {
     extras.tool_extension = tool_extension();
   }
   if (plan_limits_enabled() && !self_exe().empty()) extras.status_exe = self_exe();
+  extras.mico_exe = self_exe();
   if (agent_hints_enabled()) {
     extras.hints = kAgentHints;
     if (mcp) extras.mcp_hint = kMcpHint;
@@ -260,6 +261,8 @@ bool LiveSession::start(const Launch& l) {
   std::sort(preexisting_.begin(), preexisting_.end());
 
   argv_ = std::move(launch.argv);
+  // Not handed over to a new daemon: it is needed only at the spawn.
+  env_ = std::move(launch.env);
   {
     std::string j;
     for (auto& a : argv_) { j += a; j += ' '; }
@@ -352,7 +355,7 @@ bool LiveSession::set_geometry(int w, int h) {
   pty_.spawn(argv_, spawn_cwd_, w, h,
              scope::unit_name(agent_.substr(agent_.rfind('/') + 1) + "-" + std::to_string(getpid()) + "-" +
                               std::to_string(++spawns)),
-             "mico: " + agent_ + " in " + cwd_);
+             "mico: " + agent_ + " in " + cwd_, env_);
   return true;
 }
 
@@ -677,7 +680,8 @@ bool LiveSession::send_parts(const std::vector<MessagePart>& parts, std::string_
   used_at_ = int64_t(time(nullptr));
   bool has_image = false;
   for (const auto& p : parts) has_image |= p.image;
-  if (first.empty() && !has_image && !answer_sending() && takes_input()) {
+  const int pause = driver().enter_after_paste_ms();
+  if (first.empty() && !has_image && !answer_sending() && takes_input() && pause == 0) {
     std::string all;
     for (const auto& p : parts) all += p.text;
     delivering();
@@ -689,7 +693,8 @@ bool LiveSession::send_parts(const std::vector<MessagePart>& parts, std::string_
   // loading has not yet turned bracketed paste on.
   std::vector<Step> steps;
   if (!first.empty()) steps.push_back({std::string(first), 300});
-  for (const auto& p : parts) steps.push_back({std::string(kPasteStep) + p.text, p.image ? 400 : 120});
+  for (const auto& p : parts)
+    steps.push_back({std::string(kPasteStep) + p.text, std::max(p.image ? 400 : 120, pause)});
   steps.push_back({"\r", 0});
   return send_message(std::move(steps));
 }

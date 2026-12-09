@@ -13,12 +13,13 @@ const Adapter& claude_adapter();
 const Adapter& codex_adapter();
 const Adapter& pi_adapter();
 const Adapter& omp_adapter();
+const Adapter& gemini_adapter();
 
 // Every agent mico has an adapter for, in the order menus list them.
 const std::vector<const Adapter*>& all_adapters();
 
-// The adapter for an agent named as its command is ("claude", "codex", "pi",
-// "omp"), or null for one mico has no adapter for: that agent still gets a
+// The adapter for an agent named as its command is ("claude", "codex",
+// "gemini", "pi", "omp"), or null for one mico has no adapter for: that agent still gets a
 // pane, just no chat view.
 const Adapter* adapter_for(std::string_view agent);
 

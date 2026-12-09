@@ -1327,7 +1327,16 @@ void ChatRenderer::classify(size_t prepended) {
     }
     return a;
   };
+  // A question's answer is drawn on its card: it stays out of a fold with it.
+  std::vector<uint64_t> asks;
+  const auto asked = [&](const Event& ev) {
+    return ev.kind == EventKind::Question ||
+           (ev.kind == EventKind::ToolResult && std::find(asks.begin(), asks.end(), ev.tool_id) != asks.end());
+  };
   const auto finish = [&](size_t s, size_t e, bool ended) {
+    asks.clear();
+    for (size_t i = s; i < e; i++)
+      if (conv_.events()[i].kind == EventKind::Question) asks.push_back(conv_.events()[i].tool_id);
     const size_t a = ended ? answer_from(s, e) : e;
     const bool answered = a < e;
     size_t head = SIZE_MAX;
@@ -1338,7 +1347,7 @@ void ChatRenderer::classify(size_t prepended) {
         // A question, a chart, a notice and agents' messages are said in
         // the open: they stay.
         if ((keep_replies && ev.kind == EventKind::Assistant) ||
-            ev.kind == EventKind::Question || ev.kind == EventKind::Chart || ev.kind == EventKind::Notice ||
+            asked(ev) || ev.kind == EventKind::Chart || ev.kind == EventKind::Notice ||
             ev.kind == EventKind::Peer || spawns_agents(ev) || (ev.kind == EventKind::Image && !ev.tool_id) ||
             silent(ev))
           continue;
@@ -1354,7 +1363,7 @@ void ChatRenderer::classify(size_t prepended) {
         continue;
       }
       uint8_t role = ev.kind == EventKind::Assistant ? kWork : 0;
-      const bool folds = head != SIZE_MAX && i >= head && ev.kind != EventKind::Question &&
+      const bool folds = head != SIZE_MAX && i >= head && !asked(ev) &&
                          !(keep_replies && ev.kind == EventKind::Assistant) &&
                          ev.kind != EventKind::Chart && ev.kind != EventKind::Notice && ev.kind != EventKind::Peer &&
                          !spawns_agents(ev) &&

@@ -193,8 +193,14 @@ class Conversation {
   // Indexes an older slab of the file and finds the rewinds in it. Returns
   // the lines it added.
   size_t extend_index();
-  // Finds the rewinds among lines [a, b), just indexed, and what each drops.
+  // Finds the rewinds among lines [a, b), just indexed, and what each drops;
+  // and, for an agent that rewrites its records, the older copies they leave.
   void find_rewinds(size_t a, size_t b);
+  // The copies among lines [a, b) that newer ones replace, and the records a
+  // rewind to a record drops: byte ranges into `drops`.
+  void find_copies(size_t a, size_t b, std::vector<std::pair<uint64_t, uint64_t>>& drops);
+  // Leaves byte ranges out of the window from now on.
+  void add_drops(std::vector<std::pair<uint64_t, uint64_t>>& drops);
   // Where the turns the rewind on the line at byte `marker` drops begin:
   // `turns` turn starts back, skipping what earlier rewinds dropped. `marker`
   // when it drops nothing. Indexes older history as it needs it.
@@ -224,6 +230,12 @@ class Conversation {
   std::vector<std::pair<uint64_t, uint64_t>> dropped_;
   std::unordered_map<uint64_t, uint64_t> rewinds_;
   bool rewound_ = false;
+  // Adapter::rewrites_records(): each record's first line and its newest, by
+  // byte, as far as the file is indexed.
+  struct Copies {
+    uint64_t first = 0, newest = 0, newest_end = 0;
+  };
+  std::unordered_map<uint64_t, Copies> records_;
 
   std::vector<OutlineEntry> outline_;
   uint64_t outline_lo_ = UINT64_MAX;  // first byte read; 0 once the start is reached

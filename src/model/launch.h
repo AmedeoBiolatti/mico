@@ -17,6 +17,8 @@ struct Launch {
   std::string session_id;
   std::string origin;  // session this one continues from, for the title
   bool forked = false;
+  // "NAME=value" set in the agent's environment, over what mico runs with.
+  std::vector<std::string> env;
 };
 
 // What mico offers an agent at launch, on top of what it was asked to run.
@@ -32,6 +34,9 @@ struct LaunchExtras {
   // mico's tools as an extension file, for an agent that loads those rather
   // than MCP servers (pi, omp): set with mcp_exe, empty without it.
   std::string tool_extension;
+  // mico itself, whatever is on: for an agent that reports back to it (a
+  // gemini hook naming the session it is on). Empty when it is not known.
+  std::string mico_exe;
 };
 
 }  // namespace mico

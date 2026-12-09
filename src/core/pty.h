@@ -33,8 +33,10 @@ class Pty {
 
   // With `unit`, the child runs in a systemd scope of that name, where scopes
   // are available (core/scope.h).
+  // `env`: "NAME=value" set over what mico runs with.
   bool spawn(const std::vector<std::string>& argv, const std::string& cwd, int w, int h,
-             const std::string& unit = {}, const std::string& description = {});
+             const std::string& unit = {}, const std::string& description = {},
+             const std::vector<std::string>& env = {});
   // Non-empty after a spawn that could not even exec (binary not on PATH, or
   // the working directory is gone). Distinct from a process that ran and then
   // exited on its own.
