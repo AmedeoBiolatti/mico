@@ -283,6 +283,7 @@ class LiveSession {
   std::vector<std::string> preexisting_;
   std::string buf_;
   std::vector<std::string> argv_;
+  std::vector<std::string> env_;
   bool spawned_ = false;
   std::vector<std::string> answer_steps_;
   size_t answer_step_ = 0;

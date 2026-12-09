@@ -148,6 +148,7 @@ void Conversation::clear() {
   outline_orphans_.clear();
   dropped_.clear();
   rewinds_.clear();
+  records_.clear();
   rewound_ = false;
 }
 
@@ -287,34 +288,79 @@ bool Conversation::dropped(uint64_t offset) const {
 
 void Conversation::find_rewinds(size_t a, size_t b) {
   if (!adapter_) return;
-  const std::string_view needle = adapter_->rewind_needle();
-  if (needle.empty()) return;
   // By byte, not by line: working one out can index older history, which
   // moves every line number.
-  std::vector<std::pair<uint64_t, int>> found;
+  std::vector<std::pair<uint64_t, uint64_t>> drops;
+  if (adapter_->rewrites_records()) find_copies(a, b, drops);
+  const std::string_view needle = adapter_->rewind_needle();
+  if (!needle.empty()) {
+    std::vector<std::pair<uint64_t, int>> found;
+    for (size_t i = a; i < b; i++) {
+      const std::string_view line = file_.line(i);
+      if (!text::contains(line, needle)) continue;
+      if (const int n = adapter_->rewound_turns(line); n > 0) found.emplace_back(file_.line_offset(i), n);
+    }
+    for (const auto& [at, turns] : found) drops.emplace_back(rewind_start(at, turns), at);
+  }
+  add_drops(drops);
+}
+
+void Conversation::find_copies(size_t a, size_t b, std::vector<std::pair<uint64_t, uint64_t>>& drops) {
+  struct Line {
+    uint64_t at, end, key, back;
+  };
+  std::vector<Line> lines;
   for (size_t i = a; i < b; i++) {
     const std::string_view line = file_.line(i);
-    if (!text::contains(line, needle)) continue;
-    if (const int n = adapter_->rewound_turns(line); n > 0) found.emplace_back(file_.line_offset(i), n);
+    const uint64_t key = adapter_->record_key(line);
+    const uint64_t back = key ? 0 : adapter_->rewinds_to(line);
+    const uint64_t at = file_.line_offset(i);
+    if (key || back) lines.push_back(Line{at, at + line.size() + 1, key, back});
   }
-  for (const auto& [at, turns] : found) {
-    const uint64_t from = rewind_start(at, turns);
-    if (from >= at) continue;
-    dropped_.emplace_back(from, at);
-    std::sort(dropped_.begin(), dropped_.end());
-    // A later rewind's range holds an earlier one's: kept disjoint, merged.
-    size_t w = 0;
-    for (size_t r = 1; r < dropped_.size(); r++) {
-      if (dropped_[r].first <= dropped_[w].second) dropped_[w].second = std::max(dropped_[w].second, dropped_[r].second);
-      else dropped_[++w] = dropped_[r];
+  for (const Line& l : lines) {
+    if (l.key) {
+      auto [it, fresh] = records_.try_emplace(l.key, Copies{l.at, l.at, l.end});
+      if (fresh) continue;
+      Copies& c = it->second;
+      c.first = std::min(c.first, l.at);
+      // An older slab of the file is indexed after the newer ones: a copy can
+      // turn up on either side of the newest known.
+      if (l.at > c.newest) {
+        drops.emplace_back(c.newest, c.newest_end);
+        c.newest = l.at;
+        c.newest_end = l.end;
+      } else if (l.at < c.newest) {
+        drops.emplace_back(l.at, l.end);
+      }
+      continue;
     }
-    dropped_.resize(w + 1);
-    // Lines already read: the window's are re-read by the caller, the
-    // outline's go now.
-    if (parsed_from_ < parsed_to_ && from < file_.line_offset(parsed_to_) && at > file_.line_offset(parsed_from_))
-      rewound_ = true;
-    std::erase_if(outline_, [&](const OutlineEntry& o) { return o.offset >= from && o.offset < at; });
+    // A rewind names a record that may be in history not indexed yet.
+    auto it = records_.find(l.back);
+    while (it == records_.end() && !file_.complete() && extend_index() > 0) it = records_.find(l.back);
+    // Gemini forgets everything when the record is not there at all.
+    const uint64_t from = it == records_.end() ? 0 : it->second.first;
+    if (from < l.at) drops.emplace_back(from, l.at);
   }
+}
+
+void Conversation::add_drops(std::vector<std::pair<uint64_t, uint64_t>>& drops) {
+  std::erase_if(drops, [](const auto& d) { return d.first >= d.second; });
+  if (drops.empty()) return;
+  // Lines already read: the window's are re-read by the caller, the
+  // outline's go now.
+  const uint64_t lo = file_.line_offset(parsed_from_), hi = file_.line_offset(parsed_to_);
+  for (const auto& [from, to] : drops)
+    if (parsed_from_ < parsed_to_ && from < hi && to > lo) rewound_ = true;
+  dropped_.insert(dropped_.end(), drops.begin(), drops.end());
+  std::sort(dropped_.begin(), dropped_.end());
+  // A later rewind's range holds an earlier one's: kept disjoint, merged.
+  size_t w = 0;
+  for (size_t r = 1; r < dropped_.size(); r++) {
+    if (dropped_[r].first <= dropped_[w].second) dropped_[w].second = std::max(dropped_[w].second, dropped_[r].second);
+    else dropped_[++w] = dropped_[r];
+  }
+  dropped_.resize(w + 1);
+  if (!outline_.empty()) std::erase_if(outline_, [&](const OutlineEntry& o) { return dropped(o.offset); });
 }
 
 uint64_t Conversation::rewind_start(uint64_t marker, int turns) {

@@ -28,7 +28,7 @@ std::string tool_key(uint64_t id) {
 
 bool terminal_tool(std::string_view name) {
   return name == "Bash" || name == "bash" || name == "shell" || name == "exec" || name == "exec_command" ||
-         name == "Monitor" || name == "monitor" || name.ends_with(".exec_command");
+         name == "run_shell_command" || name == "Monitor" || name == "monitor" || name.ends_with(".exec_command");
 }
 
 std::string progress_text(const BackgroundTask& t) {

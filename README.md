@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>One terminal for all your coding agents.</b><br>
-  Claude Code · Codex · pi · Oh My Pi
+  Claude Code · Codex · Gemini CLI · pi · Oh My Pi
 </p>
 
 <p align="center">
@@ -106,7 +106,7 @@ close the terminal to detach: your agents keep running.
 
 | key | |
 |---|---|
-| `F7` | new agent: choose `claude`, `codex`, `pi`, `omp` or any command, then a folder |
+| `F7` | new agent: choose `claude`, `codex`, `gemini`, `pi`, `omp` or any command, then a folder |
 | `Ctrl-K` · `F12` | jump to any chat, in any folder |
 | `Ctrl-G` | outline of this chat: your messages, edits, failures, questions |
 | `F2` | switch between the chat and the agent's real terminal |
@@ -129,6 +129,7 @@ Ctrl+click a URL or file link to open it with your system's default app.
 |---|---|---|---|
 | **Claude Code** | ✓ | ✓ | `$CLAUDE_CONFIG_DIR`, `~/.claude` |
 | **Codex** | ✓ | ✓ | `$CODEX_HOME`, `~/.codex` |
+| **Gemini CLI** (`gemini`) | ✓ | ✓ | `$GEMINI_CLI_HOME/.gemini`, `~/.gemini` |
 | **pi** | ✓ | ✓ | `$PI_CODING_AGENT_DIR`, `~/.pi` |
 | **Oh My Pi** (`omp`) | ✓ | resumes in place | `$PI_CODING_AGENT_DIR`, `$OMP_PROFILE`, `~/.omp` |
 

@@ -1,6 +1,8 @@
 #include "base/log.h"
 #include "core/search.h"
 
+#include <unordered_map>
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -136,7 +138,7 @@ void ChatSearch::search_file(Work& w) {
   std::vector<Event> evs;
   // Confirms a raw hit on the line [a, b): the query has to be in text the
   // chat shows. One hit per line.
-  const auto confirm = [&](size_t a, size_t b) {
+  const auto find_in = [&](size_t a, size_t b) {
     tmp.clear();
     evs.clear();
     adapter->parse(all.substr(a, b - a), tmp, evs);
@@ -174,6 +176,46 @@ void ChatSearch::search_file(Work& w) {
         return;
       }
     }
+  };
+  // An agent that writes a record again (gemini) has it found once, in its
+  // newest copy: that one's hits replace those of the copy before.
+  struct Copy {
+    size_t offset = 0;
+    int count = 0;
+  };
+  std::unordered_map<uint64_t, Copy> copies;
+  const bool rewrites = adapter->rewrites_records();
+  // And what a rewind went back over is not in the chat: from the first copy
+  // of the record it went back to (all of it, when that is not there) on.
+  std::vector<std::pair<size_t, size_t>> gone;
+  if (rewrites && all.find("\"$rewindTo\"") != std::string_view::npos) {
+    std::unordered_map<uint64_t, size_t> first;
+    for (size_t at = 0; at < size;) {
+      size_t nl = all.find('\n', at);
+      if (nl == std::string_view::npos) nl = size;
+      const std::string_view line = all.substr(at, nl - at);
+      if (const uint64_t back = adapter->rewinds_to(line)) {
+        const auto it = first.find(back);
+        gone.emplace_back(it == first.end() ? 0 : it->second, at);
+      } else if (const uint64_t key = adapter->record_key(line)) {
+        first.try_emplace(key, at);
+      }
+      at = nl + 1;
+    }
+  }
+  const auto confirm = [&](size_t a, size_t b) {
+    for (const auto& [from, to] : gone)
+      if (a >= from && a < to) return;
+    const uint64_t key = rewrites ? adapter->record_key(all.substr(a, b - a)) : 0;
+    if (!key) return find_in(a, b);
+    if (auto it = copies.find(key); it != copies.end()) {
+      std::erase_if(w.hits, [&](const SearchHit& h) { return h.offset == it->second.offset; });
+      w.count -= it->second.count;
+      copies.erase(it);
+    }
+    const int before = w.count;
+    find_in(a, b);
+    if (w.count > before) copies[key] = Copy{a, w.count - before};
   };
   for (size_t pos = 0; pos < size;) {
     const size_t m = text::find_folded(all, fold, pos);

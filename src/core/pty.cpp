@@ -82,7 +82,7 @@ void Pty::handoff(Handoff& h) {
 }
 
 bool Pty::spawn(const std::vector<std::string>& argv, const std::string& cwd, int w, int h, const std::string& unit,
-                const std::string& description) {
+                const std::string& description, const std::vector<std::string>& extra_env) {
   spawn_error_.clear();
   if (argv.empty()) return false;
 
@@ -117,7 +117,9 @@ bool Pty::spawn(const std::vector<std::string>& argv, const std::string& cwd, in
 
   // Agents key their rendering off TERM and COLORTERM; without them Claude Code
   // drops to a degraded mode and the raw view stops looking like the real thing.
-  std::vector<std::string> env = agent_env({"TERM=xterm-256color", "COLORTERM=truecolor", "LINES", "COLUMNS"});
+  std::vector<std::string> set = {"TERM=xterm-256color", "COLORTERM=truecolor", "LINES", "COLUMNS"};
+  set.insert(set.end(), extra_env.begin(), extra_env.end());
+  std::vector<std::string> env = agent_env(set);
   std::vector<char*> envp = env_pointers(env);
   std::vector<char*> args;
   args.reserve(run.size() + 1);

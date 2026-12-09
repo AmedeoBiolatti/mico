@@ -11,9 +11,11 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 
+#include "base/fs.h"
 #include "base/json.h"
 #include "views/chart.h"
 
@@ -124,6 +126,21 @@ std::string mcp_handle(std::string_view msg, const std::string& cwd) {
   if (!parsed) return error("null", -32700, "parse error");
   if (id.empty()) return {};  // a notification: initialized, cancelled…
 
+  // An agent that takes mico's hints only from an MCP server (gemini) runs it
+  // with them in the file MICO_MCP_INSTRUCTIONS_FILE names, and with MICO_MCP_TOOLS=0 when the
+  // user left mico's tools off: then it offers the hints as a resource, since
+  // a server that offers nothing is refused.
+  // Read from a file it names: gemini would expand a "$" in the text itself.
+  const char* const tools_env = getenv("MICO_MCP_TOOLS");
+  const bool tools = !(tools_env && std::string_view(tools_env) == "0");
+  std::string instructions =
+      tools ? "Tools of mico, the terminal UI showing this chat to the user. Call plot to draw a chart in the chat." : "";
+  if (const char* file = getenv("MICO_MCP_INSTRUCTIONS_FILE"); file && *file) {
+    std::string buf;
+    if (const std::string_view given = fs::read_prefix(file, 1u << 16, buf); !given.empty()) instructions = given;
+  }
+  constexpr std::string_view kHintsUri = "mico://hints";
+
   if (method == "initialize") {
     // Speak whichever protocol version the client asked for.
     std::string version = "2025-06-18";
@@ -132,13 +149,24 @@ std::string mcp_handle(std::string_view msg, const std::string& cwd) {
       return true;
     });
     return result(id, "{\"protocolVersion\":" + quote(version) +
-                          ",\"capabilities\":{\"tools\":{\"listChanged\":false}},"
+                          (tools ? ",\"capabilities\":{\"tools\":{\"listChanged\":false}},"
+                                 : ",\"capabilities\":{\"resources\":{}},") +
                           "\"serverInfo\":{\"name\":\"mico\",\"version\":\"1\"},"
                           "\"instructions\":" +
-                          quote("Tools of mico, the terminal UI showing this chat to the user. Call plot to draw a chart in the chat.") +
-                          "}");
+                          quote(instructions) + "}");
   }
   if (method == "ping") return result(id, "{}");
+  if (!tools) {
+    if (method == "tools/list") return result(id, "{\"tools\":[]}");
+    if (method == "resources/list")
+      return result(id, "{\"resources\":[{\"uri\":" + quote(kHintsUri) +
+                            ",\"name\":\"mico-hints\",\"description\":\"What mico, the terminal UI showing this chat, can draw\","
+                            "\"mimeType\":\"text/markdown\"}]}");
+    if (method == "resources/read")
+      return result(id, "{\"contents\":[{\"uri\":" + quote(kHintsUri) + ",\"mimeType\":\"text/markdown\",\"text\":" +
+                            quote(instructions) + "}]}");
+    if (method == "tools/call") return result(id, tool_text("mico's tools are off", true));
+  }
   if (method == "tools/list") {
     // Written readably above; sent on one line, since a line is a message.
     std::string schema;

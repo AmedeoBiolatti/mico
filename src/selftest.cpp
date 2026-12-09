@@ -22,6 +22,7 @@
 #include "adapters/pi/form.h"
 #include "base/json_write.h"
 #include "adapters/pi/pi.h"
+#include "adapters/gemini/gemini.h"
 #include "core/answers.h"
 #include "adapters/screen.h"
 #include "base/json.h"
@@ -229,10 +230,217 @@ js::Value member(std::string_view obj, std::string_view key) {
 
 // The JSON reader is hand-written and every transcript flows through it, so the
 // awkward cases get pinned down here rather than discovered as corrupted chat.
+namespace {
+
+// A screen of plain rows, as a tmux capture of gemini's is without its colors.
+void gemini_screen(Vt& v, std::initializer_list<std::string_view> rows) {
+  v.resize(100, 30);
+  std::string all;
+  for (size_t i = 0; i < 30 - rows.size(); i++) all += "\r\n";
+  bool first = true;
+  for (std::string_view r : rows) {
+    if (!first) all += "\r\n";
+    first = false;
+    all += r;
+  }
+  v.write(all);
+}
+
+std::string gemini_rule(const char* glyph) {
+  std::string s;
+  for (int i = 0; i < 100; i++) s += glyph;
+  return s;
+}
+
+// Gemini CLI: its transcript, which writes a message again whole each time it
+// changes, and its screens.
+void gemini_selftest() {
+  const Adapter& g = gemini_adapter();
+  check(adapter_for("gemini") == &g, "gemini: found by its command");
+  Arena a;
+  std::vector<Event> ev;
+
+  // What only the model sees is not the conversation: the session's opening
+  // context, and the tool responses gemini sends back as the user's.
+  g.parse(R"({"id":"u0","timestamp":"t","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI."}]})", a, ev);
+  g.parse(R"({"id":"u1","timestamp":"t","type":"user","content":[{"functionResponse":{"id":"c1","name":"x","response":{"output":"y"}}}]})", a, ev);
+  g.parse(R"({"sessionId":"s","projectHash":"h","startTime":"t","lastUpdated":"t","kind":"main"})", a, ev);
+  g.parse(R"({"$set":{"lastUpdated":"t"}})", a, ev);
+  check(ev.empty(), "gemini: context, tool responses and metadata draw nothing");
+
+  g.parse(R"({"id":"u2","timestamp":"t","type":"user","content":[{"text":"@a.txt look"},{"text":"\n--- a.txt ---\nbody"}],"displayContent":[{"text":"@a.txt look"}]})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::User && a.view(ev[0].text) == "@a.txt look",
+        "gemini: a prompt reads as the user typed it, not as expanded");
+
+  ev.clear();
+  g.parse(R"({"id":"m1","timestamp":"t","type":"gemini","content":"Listing.","thoughts":[{"subject":"Plan","description":"look first","timestamp":"t"}],)"
+          R"("toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls","description":"List"},"status":"success","timestamp":"t",)"
+          R"("result":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"<untrusted_context>\nOutput: README\n</untrusted_context>"}}}],)"
+          R"("resultDisplay":[[{"text":"README     ","bold":false}],[{"text":"","bold":false}]]}],"model":"gemini-x","tokens":{"input":10,"output":2,"cached":4,"thoughts":1,"tool":0,"total":13}})", a, ev);
+  check(ev.size() == 4 && ev[0].kind == EventKind::Thinking && ev[1].kind == EventKind::Assistant &&
+            ev[2].kind == EventKind::ToolCall && ev[3].kind == EventKind::ToolResult,
+        "gemini: thinking, text, a call and its result from one message");
+  if (ev.size() == 4) {
+    check_str(a.view(ev[2].summary), "ls", "gemini: a shell call shows its command");
+    check_str(a.view(ev[3].text), "README", "gemini: a command's output is what its terminal showed");
+    check(ev[2].tool_id == ev[3].tool_id && ev[3].ok, "gemini: the result is its call's");
+  }
+
+  ev.clear();
+  g.parse(R"({"id":"m2","timestamp":"t","type":"gemini","content":"","toolCalls":[{"id":"c2","name":"replace","args":{"file_path":"a.txt","old_string":"beta","new_string":"gamma"},"status":"success","timestamp":"t",)"
+          R"("resultDisplay":{"fileDiff":"Index: a.txt\n===\n--- a.txt\tCurrent\n+++ a.txt\tProposed\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n","fileName":"a.txt","filePath":"/w/a.txt","isNewFile":false}}]})", a, ev);
+  check(ev.size() == 2 && ev[1].kind == EventKind::ToolResult &&
+            a.view(ev[1].detail) == "@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma",
+        "gemini: an edit's result carries its diff, headers off");
+  check(classify_tool("replace", "a.txt", nullptr, nullptr) == ToolKind::Edit &&
+            classify_tool("run_shell_command", "cmake --build build", nullptr, nullptr) == ToolKind::Build,
+        "gemini: its tools classify as edits and commands");
+
+  ev.clear();
+  g.parse(R"({"id":"m3","timestamp":"t","type":"gemini","content":"","toolCalls":[{"id":"c3","name":"ask_user","args":{"questions":[{"question":"Which?","header":"Pick","type":"choice","options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]},)"
+          R"("status":"success","timestamp":"t","result":[{"functionResponse":{"id":"c3","name":"ask_user","response":{"output":"{\"answers\":{\"0\":\"B\"}}"}}}],"resultDisplay":"**User answered:**"}]})", a, ev);
+  check(ev.size() == 2 && ev[0].kind == EventKind::Question && a.view(ev[1].text).find("\"Which?\"=\"B\"") != std::string_view::npos,
+        "gemini: ask_user is a question card, answered as claude's are");
+
+  // Each copy of a message replaces the one before; a rewind drops what came
+  // after the message it goes back to.
+  {
+    char tmpl[] = "/tmp/mico-selftest-gemini-XXXXXX";
+    if (mkdtemp(tmpl)) {
+      const std::string path = std::string(tmpl) + "/session-x.jsonl";
+      const std::string lines =
+          R"({"sessionId":"s","projectHash":"h","startTime":"t","lastUpdated":"t","kind":"main"})" "\n"
+          R"({"id":"u1","timestamp":"t","type":"user","content":[{"text":"first"}]})" "\n"
+          R"({"id":"m1","timestamp":"t","type":"gemini","content":"One."})" "\n"
+          R"({"id":"m1","timestamp":"t","type":"gemini","content":"One.","toolCalls":[{"id":"c1","name":"read_file","args":{"file_path":"a"},"status":"scheduled","timestamp":"t"}]})" "\n"
+          R"({"id":"m1","timestamp":"t","type":"gemini","content":"One.","toolCalls":[{"id":"c1","name":"read_file","args":{"file_path":"a"},"status":"success","timestamp":"t","resultDisplay":"read"}]})" "\n"
+          R"({"id":"u2","timestamp":"t","type":"user","content":[{"text":"second"}]})" "\n"
+          R"({"id":"m2","timestamp":"t","type":"gemini","content":"Two."})" "\n"
+          R"({"$rewindTo":"u2"})" "\n"
+          R"({"id":"u3","timestamp":"t","type":"user","content":[{"text":"third"}]})" "\n";
+      if (FILE* f = fopen(path.c_str(), "wb")) {
+        fwrite(lines.data(), 1, lines.size(), f);
+        fclose(f);
+      }
+      Conversation c;
+      check(c.open(path, &g), "gemini: a transcript opens");
+      c.grow_backwards(100);
+      int users = 0, calls = 0, results = 0, texts = 0;
+      std::string said;
+      for (const Event& e : c.events()) {
+        if (e.kind == EventKind::User) {
+          users++;
+          said += std::string(c.arena().view(e.text)) + ";";
+        }
+        calls += e.kind == EventKind::ToolCall;
+        results += e.kind == EventKind::ToolResult;
+        texts += e.kind == EventKind::Assistant;
+      }
+      check(texts == 1 && calls == 1 && results == 1, "gemini: a message written three times shows once, as it ended");
+      check(users == 2 && said == "first;third;", "gemini: a rewind drops the turns after where it went back to");
+      unlink(path.c_str());
+      rmdir(tmpl);
+    }
+  }
+
+  // mico's extension: off everywhere in gemini's own rules, the user's kept;
+  // on only where mico names it.
+  {
+    std::string out;
+    check(with_extension_disabled("", out) && out == R"({"mico":{"overrides":["!/*"]}})",
+          "gemini extension: turned off in a new enablement file");
+    check(with_extension_disabled(R"({"theirs":{"overrides":["/w/*"]},"mico":{"overrides":["/x/"]}})", out) &&
+              out == R"({"theirs":{"overrides":["/w/*"]},"mico":{"overrides":["!/*"]}})",
+          "gemini extension: turned off again, the others' rules kept");
+    check(!with_extension_disabled("// note\n{}", out), "gemini extension: an enablement file mico cannot read is left alone");
+    const std::string rules = R"({"a":{"overrides":["!/w/*"]},"b":{"overrides":["!/*","/w/p/"]},"mico":{"overrides":["!/*"]}})";
+    check(!gemini_extension_enabled(rules, "a", "/w/p") && gemini_extension_enabled(rules, "a", "/wx/p") &&
+              gemini_extension_enabled(rules, "b", "/w/p") && !gemini_extension_enabled(rules, "b", "/w/p/q") &&
+              gemini_extension_enabled(rules, "c", "/w") && !gemini_extension_enabled(rules, "mico", "/"),
+          "gemini extension: enablement rules read as gemini reads them");
+    // A server with the tools off offers the hints as a resource: gemini
+    // refuses one that offers nothing.
+    setenv("MICO_MCP_TOOLS", "0", 1);
+    const std::string init = mcp_handle(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})", "/tmp");
+    const std::string tools = mcp_handle(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})", "/tmp");
+    const std::string res = mcp_handle(R"({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mico://hints"}})", "/tmp");
+    unsetenv("MICO_MCP_TOOLS");
+    check(init.find("\"resources\"") != std::string::npos && init.find("\"tools\"") == std::string::npos &&
+              tools.find("\"tools\":[]") != std::string::npos && res.find("\"text\":") != std::string::npos,
+          "mico --mcp: its tools off, the hints come as a resource");
+  }
+
+  // Screens: working, a permission, a question, the folder trust dialog.
+  const std::string top = gemini_rule("\xE2\x96\x84"), bottom = gemini_rule("\xE2\x96\x80");
+  {
+    Vt v;
+    gemini_screen(v, {"\xE2\x9C\xA6 Let me check.", "", " \xE2\xA0\xB4 Thinking... (esc to cancel, 1s)        ? for shortcuts",
+                      std::string(80, '-'), " Shift+Tab to accept edits", top, " >   Type your message or @path/to/file", bottom,
+                      " workspace (/directory)        sandbox       /model"});
+    check(screen_shows_gemini_activity(v), "gemini: the working line is activity");
+    check(g.input_ready(v) && !g.awaits_input(v), "gemini: its input box takes input while it works");
+    check(g.screen_reply(v) == "Let me check.", "gemini: the reply being written is read off the screen");
+    Vt idle;
+    gemini_screen(idle, {"\xE2\x9C\xA6 Done.", "", "                       ? for shortcuts", std::string(80, '-'),
+                         " Shift+Tab to accept edits", top, " >   Type your message or @path/to/file", bottom, " workspace"});
+    check(!screen_shows_gemini_activity(idle) && g.input_ready(idle), "gemini: idle at its input box");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"\xE2\x95\xAD" + std::string(40, '-') + "\xE2\x95\xAE",
+                      "\xE2\x94\x82 ? Shell  sleep 8; echo hello            \xE2\x94\x82",
+                      "\xE2\x94\x82 \xE2\x95\xAD" + std::string(30, '-') + "\xE2\x95\xAE \xE2\x94\x82",
+                      "\xE2\x94\x82 \xE2\x94\x82 sleep 8; echo hello  \xE2\x94\x82 \xE2\x94\x82",
+                      "\xE2\x94\x82 \xE2\x95\xB0" + std::string(30, '-') + "\xE2\x95\xAF \xE2\x94\x82",
+                      "\xE2\x94\x82 Allow execution of [Shell]?            \xE2\x94\x82",
+                      "\xE2\x94\x82                                        \xE2\x94\x82",
+                      "\xE2\x94\x82 \xE2\x97\x8F 1. Allow once                     \xE2\x94\x82",
+                      "\xE2\x94\x82   2. Allow for this session          \xE2\x94\x82",
+                      "\xE2\x94\x82   3. No, suggest changes (esc)       \xE2\x94\x82",
+                      "\xE2\x95\xB0" + std::string(40, '-') + "\xE2\x95\xAF"});
+    PermissionPrompt p;
+    check(g.permission_prompt(v, p), "gemini: a tool waiting to be allowed is a permission prompt");
+    check(p.question == "Allow execution of [Shell]?" && p.options.size() == 3 && p.cursor == 0 &&
+              p.options[2] == "No, suggest changes",
+          "gemini: the permission's question and choices, keys left off");
+    check(p.title.size() == 1 && p.title[0] == "Shell  sleep 8; echo hello", "gemini: the permission's heading, once");
+    check(g.awaits_input(v) && !g.input_ready(v) && !screen_shows_gemini_activity(v), "gemini: a dialog waits for you");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"\xE2\x94\x82 Answer Questions                       \xE2\x94\x82",
+                      "\xE2\x94\x82 Which color?                           \xE2\x94\x82",
+                      "\xE2\x94\x82                                        \xE2\x94\x82",
+                      "\xE2\x94\x82 \xE2\x97\x8F 1.  Red                           \xE2\x94\x82",
+                      "\xE2\x94\x82       warm                             \xE2\x94\x82",
+                      "\xE2\x94\x82   2.  Blue                           \xE2\x94\x82",
+                      "\xE2\x94\x82       cool                             \xE2\x94\x82",
+                      "\xE2\x94\x82   3.  Enter a custom value           \xE2\x94\x82",
+                      "\xE2\x94\x82                                        \xE2\x94\x82",
+                      "\xE2\x94\x82 Enter to select \xC2\xB7 \xE2\x86\x91/\xE2\x86\x93 to navigate  \xE2\x94\x82"});
+    PermissionPrompt p;
+    check(g.awaits_input(v) && !g.permission_prompt(v, p), "gemini: a question waits for you, and asks no permission");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"\xE2\x94\x82 Do you trust the files in this folder?  \xE2\x94\x82",
+                      "\xE2\x94\x82                                        \xE2\x94\x82",
+                      "\xE2\x94\x82 \xE2\x97\x8F 1. Trust folder (proj)          \xE2\x94\x82",
+                      "\xE2\x94\x82   2. Trust parent folder (src)     \xE2\x94\x82",
+                      "\xE2\x94\x82   3. Don't trust                   \xE2\x94\x82"});
+    bool confirms = false;
+    check(g.startup_prompt(v) && g.startup_answer(v, &confirms) == "\r" && confirms,
+          "gemini: the folder trust question is answered: this folder");
+  }
+}
+
+}  // namespace
+
 int run_selftest() {
   // Every rendering part on, whatever this machine's Settings say.
   set_render_settings(RenderSettings{}, false);
   printf("mico selftest\n\n");
+  gemini_selftest();
   // Copying now owns the desktop's X clipboard. A test that copies must not
   // take the real one from whoever runs the tests.
   unsetenv("DISPLAY");
@@ -3213,6 +3421,29 @@ int run_selftest() {
     }
     unlink(a.c_str());
     unlink(b.c_str());
+
+    // gemini writes a message again as it grows: it is one hit, its newest copy.
+    const std::string g = "/tmp/mico_search_gemini.jsonl";
+    const std::string lg =
+        R"({"id":"m1","timestamp":"t","type":"gemini","content":"a needle"})" "\n"
+        R"({"id":"m1","timestamp":"t","type":"gemini","content":"a needle","toolCalls":[]})" "\n"
+        R"({"id":"m2","timestamp":"t","type":"gemini","content":"another needle"})" "\n"
+        R"({"id":"m3","timestamp":"t","type":"gemini","content":"a needle undone"})" "\n"
+        R"({"$rewindTo":"m3"})" "\n";
+    if (FILE* f = fopen(g.c_str(), "wb")) {
+      fwrite(lg.data(), 1, lg.size(), f);
+      fclose(f);
+    }
+    std::vector<Project> gp(1);
+    gp[0].name = "proj";
+    gp[0].sessions.push_back(SessionRef{"sg", g, "Chat G", "gemini", "/x", 300, lg.size()});
+    ChatSearch gs;
+    gs.start(gp, store, "needle");
+    for (int i = 0; i < 100 && !gs.step(20); i++) {}
+    check(gs.complete() && gs.total_hits() == 2 && gs.hits().size() == 2 &&
+              gs.hits()[0].offset == lg.find('\n') + 1,
+          "gemini: a message written twice is one search hit, at its newest copy; one undone is none");
+    unlink(g.c_str());
   }
 
   // A multi-select card toggles with Space and commits from its Submit row.
@@ -3877,7 +4108,8 @@ int run_selftest() {
           "claude commands: name, first line of the description, hint");
     check(cmds.size() == 2 && cmds[1].description == "Review \"the\" UI", "claude commands: unescaped");
     check(!builtin_commands("codex").empty() && !builtin_commands("pi").empty() &&
-              !builtin_commands("omp").empty() && builtin_commands("gemini").empty(),
+              !builtin_commands("omp").empty() && !builtin_commands("gemini").empty() &&
+              builtin_commands("no-such-agent").empty(),
           "built-in command tables");
 
     {
