@@ -10,13 +10,14 @@ exceptions: Claude's folder trust flag (see **New sessions in a new folder**
 below) and a Gemini CLI extension that only the sessions mico starts load (see
 **Agents** under Settings). If mico dies, your
 agents keep running. Supported agents: **Claude Code**, **Codex**, **Gemini
-CLI** (`gemini`), **pi**
+CLI** (`gemini`), **Antigravity CLI** (`agy`), **pi**
 (`@earendil-works/pi-coding-agent`), and **Oh My Pi** (`omp`) — pi and omp
 share one adapter, since omp is built on pi's engine and writes the same
 session format.
 
 Each agent's sessions are looked for where the agent itself keeps them:
 `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `$GEMINI_CLI_HOME` (its `.gemini`),
+`~/.gemini/antigravity-cli` (agy),
 `$PI_CODING_AGENT_DIR` (pi and omp), an
 omp profile (`$OMP_PROFILE`, `~/.omp/profiles/<name>/agent`) or omp's
 `$XDG_DATA_HOME/omp`, and the flat folder `$PI_CODING_AGENT_SESSION_DIR` or a
@@ -76,7 +77,7 @@ open. Typing or pasting directly in an agent's raw terminal also keeps it open.
 | `q` | detach — agents keep running (not while a raw pane has focus) |
 | `F2` | toggle raw ↔ chat for the focused agent |
 | `F3` | next pane · `F4` new Claude · `F5` new Codex · `F6` fork |
-| `F7` | new agent — pick `claude`, `codex`, `gemini`, `pi`, `omp` or type any command, then pick the folder |
+| `F7` | new agent — pick `claude`, `codex`, `gemini`, `agy`, `pi`, `omp` or type any command, then pick the folder |
 | `ctrl-k` · `F12` | go to any chat, in any folder, by name (`F12` works over a raw pane too) |
 | `ctrl-g` | outline of the chat on screen: go to any message, edit, failure or question in it |
 | `alt-↑` / `alt-↓` | step to the previous / next message you wrote |
@@ -93,7 +94,7 @@ Testing hooks, so the TUI can be exercised without a tty:
 mico --dump [w h] [--project N --session N --density 0|1|2 --scroll N]
 mico --vt FILE [--dump w h]     replay captured pty bytes through the emulator
 mico --spawn 'CMD'              run any command as a pane (no adapter)
-mico --spawn-agent claude|codex|gemini|pi|omp  start an agent at launch
+mico --spawn-agent claude|codex|gemini|agy|pi|omp  start an agent at launch
 mico --math 'TEX' out.png [--inline] [--cell W H]   draw one equation to a PNG
 mico --chart 'JSON' out.png [--cols N] [--cell W H]   draw one chart to a PNG
 ```
@@ -488,6 +489,21 @@ same process, which mico follows: mico's gemini extension (below) has a
 `SessionStart` hook that records, for each agent's terminal session, the
 transcript it is on. Without the hook (a folder gemini does not trust runs no
 hooks) mico follows a new file only when no other gemini runs in the folder.
+Antigravity CLI (`agy`) cannot be told the id to use, and makes a
+conversation only at its first prompt. Its transcript is
+`brain/<conversation id>/.system_generated/logs/transcript_full.jsonl` under
+`~/.gemini/antigravity-cli`, and its folder comes from `history.jsonl`.
+mico learns the id from a `SessionStart` hook (see **Agents** under Settings),
+which agy runs at the first prompt of each conversation it makes, `/clear`'s
+included; without the hook mico takes the newest new transcript whose folder
+matches. `/resume` and `/fork` run no hook: mico follows them by the next
+prompt typed, which `history.jsonl` records with its conversation, while no
+other agy runs in the folder. It resumes with `--conversation <id>`. agy has
+no fork from its command line, so Fork resumes the conversation in place; its
+own `/fork` works inside it, but the new conversation's transcript starts at
+the fork, so its chat shows only what came after. Each line of the transcript is one step, numbered. A rewind writes
+nothing, but the prompt after it reuses the number of the step it went back
+to: mico drops every line since the last one numbered below that.
 Codex and omp resumes match the original session id, including existing files.
 New omp runs still discover the newest matching session created after spawn. No
 adapter, or correlation not yet resolved, degrades to raw-only.
@@ -913,7 +929,7 @@ command.
 :folder          track another folder
 :outline         the chat's outline (Ctrl+G)
 :expand  :collapse   open or close every tool call in the chats on screen
-:claude [dir]    :codex [dir]   :gemini [dir]   :pi [dir]   :omp [dir]
+:claude [dir]    :codex [dir]   :gemini [dir]   :agy [dir]   :pi [dir]   :omp [dir]
 :fork  :resume   act on the selected chat
 :commit <hash>   the chat that made a commit
 :blame <file>:<line>   the chat that last changed a line
@@ -1053,7 +1069,18 @@ whose instructions carry the hints (gemini puts an MCP server's instructions
 in the model's context), with the plot tool when it is on and the hints as a
 resource when it is off; and the `SessionStart` hook above. gemini does not let
 an extension approve its own tools, so a plot asks once: "Allow tool for this
-session" answers it for the rest of the session. pi and omp load extensions rather than MCP
+session" answers it for the rest of the session. Antigravity CLI reads a
+workspace folder's `.agents/`, so mico writes nothing in
+`~/.gemini/antigravity-cli`: it keeps a folder of its own,
+`$XDG_STATE_HOME/mico/agy/workspace-<hash>`, adds it to the session with
+`--add-dir`, and puts the hints there as an always-on rule
+(`.agents/rules/mico.md`), the MCP server in `.agents/mcp_config.json`, and
+the `SessionStart` hook in `.agents/hooks.json`. agy loads a workspace's MCP
+servers when the first prompt is sent, after that prompt's tools are fixed, so
+the plot tool is there from the second prompt of each run on, and the first
+call asks for permission ("always allow in this conversation" answers it for
+the rest). mico also sets `AGY_CLI_OSC7501=on`, which makes agy report
+whether it is working or waiting on you. pi and omp load extensions rather than MCP
   servers, so they get the tool as one: `$XDG_STATE_HOME/mico/mico-tools.js`,
   passed with `-e`, which asks `mico --mcp` for the tool and hands it each
   call, so the check is the same. omp calls an extension's tool through its

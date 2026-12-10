@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -236,6 +237,12 @@ class Conversation {
     uint64_t first = 0, newest = 0, newest_end = 0;
   };
   std::unordered_map<uint64_t, Copies> records_;
+  // Adapter::key_rewinds(): each keyed line's key, by byte, as far as the
+  // file is indexed.
+  std::map<uint64_t, uint64_t> keyed_;
+  // The drop a line numbered no higher than the one before it makes, or none.
+  void key_rewind(std::map<uint64_t, uint64_t>::const_iterator line,
+                  std::vector<std::pair<uint64_t, uint64_t>>& drops);
 
   std::vector<OutlineEntry> outline_;
   uint64_t outline_lo_ = UINT64_MAX;  // first byte read; 0 once the start is reached

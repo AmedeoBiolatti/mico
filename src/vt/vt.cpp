@@ -421,6 +421,12 @@ void Vt::exec_csi(char final) {
   }
 }
 
+void Vt::end_osc() {
+  constexpr std::string_view kStatus = "7501;state=";
+  if (osc_.size() < kMaxOsc && std::string_view(osc_).starts_with(kStatus)) agent_status_.assign(osc_, 5);
+  osc_.clear();
+}
+
 void Vt::exec_esc(char b) {
   switch (b) {
     case '7': saved_cx_ = cx_; saved_cy_ = cy_; saved_style_ = cur_; break;
@@ -484,7 +490,12 @@ void Vt::write(std::string_view bytes) {
 
       case State::Esc: {
         if (b == '[') { state_ = State::Csi; break; }
-        if (b == ']' || b == 'P' || b == '^' || b == '_') { state_ = b == ']' ? State::Osc : State::StringIgnore; params_.clear(); break; }
+        if (b == ']' || b == 'P' || b == '^' || b == '_') {
+          state_ = b == ']' ? State::Osc : State::StringIgnore;
+          params_.clear();
+          osc_.clear();
+          break;
+        }
         // Charset designators take one more byte. Consuming it by advancing the
         // index breaks the moment the pair straddles a read.
         if (b == '(' || b == ')' || b == '*' || b == '+' || b == '%' || b == '#') {
@@ -522,13 +533,17 @@ void Vt::write(std::string_view bytes) {
 
       case State::Osc:
         // OSC 8 hyperlinks and title sets carry no cell content; skip to ST.
-        if (b == 0x07) { state_ = State::Ground; break; }
-        if (b == 0x1b) state_ = State::OscEsc;
+        // An agent's status report is kept.
+        if (b == 0x07) { end_osc(); state_ = State::Ground; break; }
+        if (b == 0x1b) { state_ = State::OscEsc; break; }
+        if (osc_.size() < kMaxOsc) osc_.push_back(char(b));
         break;
 
       case State::OscEsc:
         // ESC inside a string terminates it only when followed by a backslash;
         // anything else means the string was abandoned mid-way.
+        if (b == '\\') end_osc();
+        else osc_.clear();
         state_ = (b == '\\') ? State::Ground : State::Osc;
         if (b != '\\' && b == 0x1b) state_ = State::OscEsc;
         break;

@@ -188,7 +188,27 @@ void ChatSearch::search_file(Work& w) {
   // And what a rewind went back over is not in the chat: from the first copy
   // of the record it went back to (all of it, when that is not there) on.
   std::vector<std::pair<size_t, size_t>> gone;
-  if (rewrites && all.find("\"$rewindTo\"") != std::string_view::npos) {
+  const bool key_rewinds = rewrites && adapter->key_rewinds();
+  if (key_rewinds) {
+    // agy: a step numbered no higher than the one before it went back: every
+    // line since the last one numbered below it is gone. The lines still in
+    // the chat, kept in order, number upwards.
+    std::vector<std::pair<uint64_t, size_t>> kept;  // key, offset
+    for (size_t at = 0; at < size;) {
+      size_t nl = all.find('\n', at);
+      if (nl == std::string_view::npos) nl = size;
+      if (const uint64_t key = adapter->record_key(all.substr(at, nl - at))) {
+        size_t from = at;
+        while (!kept.empty() && kept.back().first >= key) {
+          from = kept.back().second;
+          kept.pop_back();
+        }
+        if (from < at) gone.emplace_back(from, at);
+        kept.emplace_back(key, at);
+      }
+      at = nl + 1;
+    }
+  } else if (rewrites && all.find("\"$rewindTo\"") != std::string_view::npos) {
     std::unordered_map<uint64_t, size_t> first;
     for (size_t at = 0; at < size;) {
       size_t nl = all.find('\n', at);
@@ -206,7 +226,7 @@ void ChatSearch::search_file(Work& w) {
   const auto confirm = [&](size_t a, size_t b) {
     for (const auto& [from, to] : gone)
       if (a >= from && a < to) return;
-    const uint64_t key = rewrites ? adapter->record_key(all.substr(a, b - a)) : 0;
+    const uint64_t key = rewrites && !key_rewinds ? adapter->record_key(all.substr(a, b - a)) : 0;
     if (!key) return find_in(a, b);
     if (auto it = copies.find(key); it != copies.end()) {
       std::erase_if(w.hits, [&](const SearchHit& h) { return h.offset == it->second.offset; });

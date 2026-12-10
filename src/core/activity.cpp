@@ -452,15 +452,15 @@ ToolKind classify_tool(std::string_view tool, std::string_view command, std::str
     return named(ToolKind::Edit);
   if (one_of(t, {"read", "grep", "glob", "ls", "view", "read_file", "list_files", "list_dir", "search",
                  "find", "view_image", "imageview", "toolsearch", "grep_search", "list_directory",
-                 "read_many_files", "search_file_content"}))
+                 "read_many_files", "search_file_content", "view_file", "list_dir"}))
     return named(ToolKind::Read);
-  if (one_of(t, {"webfetch", "websearch", "web_search", "fetch", "web_fetch", "google_web_search"}))
+  if (one_of(t, {"webfetch", "websearch", "web_search", "fetch", "web_fetch", "google_web_search", "search_web", "read_url_content"}))
     return named(ToolKind::Network);
-  if (one_of(t, {"task", "agent", "spawn_agent", "subagent", "hub", "invoke_agent"})) return named(ToolKind::Agent);
-  if (one_of(t, {"askuserquestion", "request_user_input", "exitplanmode", "ask", "ask_user", "exit_plan_mode"}))
+  if (one_of(t, {"task", "agent", "spawn_agent", "subagent", "hub", "invoke_agent", "invoke_subagent"})) return named(ToolKind::Agent);
+  if (one_of(t, {"askuserquestion", "request_user_input", "exitplanmode", "ask", "ask_user", "exit_plan_mode", "ask_question"}))
     return named(ToolKind::Wait);
   if (one_of(t, {"bash", "shell", "exec_command", "local_shell", "container.exec", "commandexecution",
-                 "unified_exec", "run_terminal_cmd", "terminal", "exec", "run_shell_command"}) && !command.empty())
+                 "unified_exec", "run_terminal_cmd", "terminal", "exec", "run_shell_command", "run_command"}) && !command.empty())
     return classify_shell(command, group, shown_from);
   return named(ToolKind::Other);
 }
@@ -541,7 +541,7 @@ struct Reader final : ToolSink {
     if (groups.empty()) return;
     int64_t at = 0;
     js::scan_object(raw, [&](std::string_view k, const js::Value& v) {
-      if (k == "timestamp" && v.is_string()) {
+      if ((k == "timestamp" || k == "created_at") && v.is_string()) {
         at = parse_time(v.body());
         return false;
       }
