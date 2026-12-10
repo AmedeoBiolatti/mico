@@ -10,6 +10,7 @@
 
 #include "adapters/cmdline.h"
 #include "adapters/gemini/gemini.h"
+#include "adapters/hooked.h"
 #include "base/fs.h"
 #include "base/json.h"
 #include "base/path.h"
@@ -60,13 +61,7 @@ std::string hex(uint64_t v) {
   return b;
 }
 
-// Writes `data` to `path` unless it is there already.
-bool keep(const std::string& path, std::string_view data) {
-  std::string buf;
-  if (fs::read_prefix(path, data.size() + 1, buf) == data) return true;
-  fs::make_dirs(path.substr(0, path.rfind('/')));
-  return write_file_atomic(path, data);
-}
+bool keep(const std::string& path, std::string_view data) { return keep_file(path, data); }
 
 // gemini's rule for a folder, as its own regex reads it: "*" is anything,
 // and "/*" is nothing or "/" and anything, so "/a/*" takes "/a/" and
@@ -228,9 +223,7 @@ void add_gemini_extension(Launch& l, const LaunchExtras& x) {
   if (x.mcp_exe.empty()) l.env.push_back("MICO_MCP_TOOLS=0");
 }
 
-std::string gemini_hook_file(long session_leader) {
-  return state_dir() + "/gemini/sessions/" + std::to_string(session_leader);
-}
+std::string gemini_hook_file(long session_leader) { return hook_session_file("gemini", session_leader); }
 
 // The hook: what gemini says on stdin, kept for the terminal session it runs
 // in, which is the one mico started the agent in.
@@ -242,37 +235,13 @@ int run_gemini_hook() {
     else if (k == "session_id" && v.is_string()) js::unescape_append(v.body(), id);
     return true;
   });
-  if (!id.empty()) {
-    const std::string file = gemini_hook_file(long(getsid(0)));
-    const std::string dir = file.substr(0, file.rfind('/'));
-    fs::make_dirs(dir);
-    write_file_atomic(file, path + "\n" + id + "\n");
-    // Those of sessions long gone.
-    const time_t old = time(nullptr) - 7 * 24 * 3600;
-    fs::list_dir(dir, false, [&](const std::string& name) {
-      struct stat st{};
-      const std::string p = dir + "/" + name;
-      if (stat(p.c_str(), &st) == 0 && st.st_mtime < old) unlink(p.c_str());
-    });
-  }
+  record_hooked_session("gemini", path, id);
   fputs("{}\n", stdout);
   return 0;
 }
 
 bool gemini_hooked_session(long session_leader, int64_t since, std::string& path, std::string& id) {
-  const std::string file = gemini_hook_file(session_leader);
-  struct stat st{};
-  // A file from before this agent started is another's, whose process
-  // number this one has been given again.
-  if (session_leader <= 0 || stat(file.c_str(), &st) != 0 || int64_t(st.st_mtime) + 5 < since) return false;
-  std::string buf;
-  const std::string_view s = fs::read_prefix(file, 8192, buf);
-  const size_t nl = s.find('\n');
-  if (nl == std::string_view::npos) return false;
-  path = std::string(s.substr(0, nl));
-  id = std::string(s.substr(nl + 1));
-  while (!id.empty() && id.back() == '\n') id.pop_back();
-  return !id.empty();
+  return hooked_session("gemini", session_leader, since, path, id);
 }
 
 }  // namespace mico

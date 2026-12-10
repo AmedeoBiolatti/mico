@@ -22,6 +22,8 @@
 #include "adapters/pi/form.h"
 #include "base/json_write.h"
 #include "adapters/pi/pi.h"
+#include "adapters/antigravity/antigravity.h"
+#include "base/time.h"
 #include "adapters/gemini/gemini.h"
 #include "core/answers.h"
 #include "adapters/screen.h"
@@ -434,6 +436,203 @@ void gemini_selftest() {
   }
 }
 
+// Antigravity CLI: its steps, a rewind (a step number met again), and its
+// screens, as agy 1.5 drew them.
+void agy_selftest() {
+  const Adapter& g = agy_adapter();
+  check(adapter_for("agy") == &g, "agy: found by its command");
+  Arena a;
+  std::vector<Event> ev;
+  g.parse(R"({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nlook at the folder\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::User && a.view(ev[0].text) == "look at the folder",
+        "agy: a prompt reads as typed, without what agy wraps it in");
+  ev.clear();
+  g.parse(R"({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","model":"m","content":"I'll list.","thinking":"look first","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls -la","toolSummary":"List files"}}]})", a, ev);
+  check(ev.size() == 3 && ev[0].kind == EventKind::Thinking && ev[1].kind == EventKind::Assistant && ev[2].kind == EventKind::ToolCall,
+        "agy: thinking, text and a call from one step");
+  const uint64_t call = ev.size() == 3 ? ev[2].tool_id : 0;
+  if (ev.size() == 3) check_str(a.view(ev[2].summary), "ls -la", "agy: a command shows what it runs");
+  ev.clear();
+  g.parse(R"({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t","content":"Created At: x\nCompleted At: y\nCommand exited with code 0.\r\n\r\nREADME.md\r\n"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::ToolResult && ev[0].tool_id == call && ev[0].ok,
+        "agy: the next step is the call's result");
+  if (ev.size() == 1)
+    check_str(a.view(ev[0].text), "Command exited with code 0.\n\nREADME.md", "agy: a result without agy's header and \\r");
+  ev.clear();
+  g.parse(R"({"step_index":4,"source":"MODEL","type":"GENERIC","status":"INVALID","error":"unknown tool: \"x\"","created_at":"t","content":"Created At: x\nError invalid tool call"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::ToolResult && !ev[0].ok, "agy: a call that failed is a failed result");
+  ev.clear();
+  g.parse(R"({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"mico","ToolName":"plot","Arguments":{"type":"bar","labels":["a"],"series":[{"name":"n","y":[1]}]}}}]})", a, ev);
+  check(!ev.empty() && ev.back().kind == EventKind::Chart, "agy: mico's plot, called through call_mcp_tool, is a chart");
+  ev.clear();
+  g.parse(R"({"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Which name?","options":["demo","sample"]}]}}]})", a, ev);
+  g.parse(R"({"step_index":8,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"t","content":"Created At: x\nCompleted At: y\nDuration: 12s\nA1: sample"})", a, ev);
+  check(ev.size() == 2 && ev[0].kind == EventKind::Question && a.view(ev[1].text) == "A1: sample",
+        "agy: ask_question is a question card, its answer without the wait it took");
+  ev.clear();
+  g.parse(R"({"step_index":9,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents have been stopped.\n</SYSTEM_MESSAGE>"})", a, ev);
+  check(ev.empty(), "agy: its low priority notes to the model draw nothing");
+  g.parse(R"({"step_index":9,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=system priority=MESSAGE_PRIORITY_HIGH content=Quota low.\nSave work.\n</SYSTEM_MESSAGE>"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::Notice && a.view(ev[0].text) == "Quota low.\nSave work.",
+        "agy: a note to the model shows what it says, unwrapped");
+  check(classify_tool("run_command", "ls", nullptr) != ToolKind::Other && classify_tool("edit_file", "", nullptr) == ToolKind::Edit &&
+            classify_tool("ask_question", "", nullptr) == ToolKind::Wait,
+        "agy: its tools classify");
+  check(agy_completed_at("Created At: 2026-12-10T13:53:11+01:00\\nCompleted At: 2026-12-10T13:53:22+01:00\\nok") ==
+            parse_time("2026-12-10T12:53:22Z"),
+        "agy: when a tool finished, its offset from UTC taken off");
+  {
+    AgyCall c;
+    c.name = "call_mcp_tool";
+    c.args = js::Value{R"({"ServerName":"mico","ToolName":"plot"})", js::Type::Object};
+    check_str(agy_tool_name(c), "mcp__mico__plot", "agy: an MCP tool is named by its server and tool");
+  }
+  check(g.record_key(R"({"step_index":12,"type":"GENERIC"})") == 13 && g.record_key("{}") == 0,
+        "agy: a step's key is its number");
+
+  // A rewind writes nothing: the prompt after it reuses the step number it
+  // went back to, which drops the steps from there to it.
+  {
+    char tmpl[] = "/tmp/mico-selftest-agy-XXXXXX";
+    if (mkdtemp(tmpl)) {
+      const std::string path = std::string(tmpl) + "/transcript_full.jsonl";
+      const std::string lines =
+          R"({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nfirst\n</USER_REQUEST>"})" "\n"
+          R"({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"One."})" "\n"
+          R"({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nsecond\n</USER_REQUEST>"})" "\n"
+          R"({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"Two."})" "\n"
+          R"({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nthird\n</USER_REQUEST>"})" "\n"
+          R"({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"Three."})" "\n";
+      if (FILE* f = fopen(path.c_str(), "wb")) {
+        fwrite(lines.data(), 1, lines.size(), f);
+        fclose(f);
+      }
+      Conversation c;
+      check(c.open(path, &g), "agy: a transcript opens");
+      c.grow_backwards(100);
+      std::string said;
+      for (const Event& e : c.events())
+        if (e.kind == EventKind::User || e.kind == EventKind::Assistant) said += std::string(c.arena().view(e.text)) + ";";
+      check_str(said, "first;One.;third;Three.;", "agy: a rewind drops the steps from where it went back to");
+      // Then back to the start: everything before goes.
+      if (FILE* f = fopen(path.c_str(), "ab")) {
+        const std::string more =
+            R"({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nfourth\n</USER_REQUEST>"})" "\n"
+            R"({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"Four."})" "\n";
+        fwrite(more.data(), 1, more.size(), f);
+        fclose(f);
+      }
+      Conversation d;
+      d.open(path, &g);
+      d.grow_backwards(100);
+      said.clear();
+      for (const Event& e : d.events())
+        if (e.kind == EventKind::User || e.kind == EventKind::Assistant) said += std::string(d.arena().view(e.text)) + ";";
+      check_str(said, "fourth;Four.;", "agy: a rewind to the first step drops all before it");
+      // Live: the prompt after a rewind, then its reply, read as they come.
+      if (FILE* f = fopen(path.c_str(), "ab")) {
+        const std::string more =
+            R"({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nfifth\n</USER_REQUEST>"})" "\n";
+        fwrite(more.data(), 1, more.size(), f);
+        fclose(f);
+      }
+      const auto live = [&] {
+        if (d.refresh() && d.take_rewound()) {
+          d.reanchor(d.file().line_count());
+          d.grow_backwards(100);
+        } else {
+          d.grow_forwards();
+        }
+        std::string out;
+        for (const Event& e : d.events())
+          if (e.kind == EventKind::User || e.kind == EventKind::Assistant) out += std::string(d.arena().view(e.text)) + ";";
+        return out;
+      };
+      check_str(live(), "fourth;Four.;fifth;", "agy: a prompt after the reply it follows is read live");
+      if (FILE* f = fopen(path.c_str(), "ab")) {
+        const std::string more =
+            R"({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nsixth\n</USER_REQUEST>"})" "\n"
+            R"({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"Six."})" "\n";
+        fwrite(more.data(), 1, more.size(), f);
+        fclose(f);
+      }
+      check_str(live(), "fourth;Four.;sixth;Six.;", "agy: a rewind read live drops what it went back over");
+      unlink(path.c_str());
+      rmdir(tmpl);
+    }
+  }
+
+  // Its own report, over OSC 7501.
+  {
+    Vt v;
+    v.resize(80, 10);
+    check(agy_status(v).empty(), "agy: no report, no status");
+    v.write("\x1b]7501;state=blocked:kind=permission:app=antigravity\x07");
+    std::string kind;
+    check(agy_status(v, &kind) == "blocked" && kind == "permission", "agy: its OSC 7501 report is read");
+    v.write("\x1b]7501;state=working:app=antigravity\x1b\\");
+    Liveness l{v};
+    check(agy_status(v, &kind) == "working" && kind.empty() && g.busy(l), "agy: working, ended by ST too");
+  }
+
+  std::string line;
+  for (int i = 0; i < 100; i++) line += "\xE2\x94\x80";
+  {
+    Vt v;
+    gemini_screen(v, {"> look at the folder", "  I'll list the files.", "Command", line, "Requesting permission for:", "   ls -la",
+                      "Run this command?", "> 1. Yes, run command",
+                      "  2. Yes, and always allow in this conversation for commands that start with 'ls'",
+                      "  3. Yes, and always allow for commands that start with 'ls' (Persist to settings.json)",
+                      "  4. No, cancel", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 tab Amend",
+                      "esc to cancel                                         Gemini 3.1 Pro"});
+    PermissionPrompt p;
+    check(g.permission_prompt(v, p), "agy: a command waiting to be allowed is a permission prompt");
+    check(p.question == "Run this command?" && p.options.size() == 4 && p.cursor == 0 && p.options[3] == "No, cancel",
+          "agy: the permission's question and choices");
+    check(p.title.size() == 1 && p.title[0] == "ls -la", "agy: the permission's heading is what it runs");
+    check(g.awaits_input(v) && !g.input_ready(v), "agy: a permission waits for you");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"MCP", line, "", "mico/plot", "", "Allow calling this tool?", "> 1. Yes, allow tool call",
+                      "  2. Yes, and always allow tool 'mico/plot' in this conversation", "  4. No, deny tool call",
+                      "", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 tab Amend", "esc to cancel"});
+    PermissionPrompt p;
+    // Numbered 1, 2, 4: not a menu agy drew.
+    check(!g.permission_prompt(v, p), "agy: choices out of order are no menu");
+    Vt w;
+    gemini_screen(w, {"MCP", line, "", "mico/plot", "", "Allow calling this tool?", "> 1. Yes, allow tool call",
+                      "  2. Yes, and always allow tool 'mico/plot' in this conversation", "  3. No, deny tool call",
+                      "", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 tab Amend", "esc to cancel"});
+    check(g.permission_prompt(w, p) && p.title.size() == 1 && p.title[0] == "mico/plot" && p.options.size() == 3,
+          "agy: an MCP tool waiting to be allowed is a permission prompt");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"Question", line, "Question 1/1: Which name should the project have?", "> 1. Yes",
+                      "  2. sample", "  3. Write-in...", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 enter Select \xC2\xB7 esc Skip",
+                      "esc to cancel"});
+    PermissionPrompt p;
+    check(g.awaits_input(v) && !g.permission_prompt(v, p), "agy: a question waits for you, and asks no permission");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"Accessing workspace:", "", "/w/proj", "", "Do you trust the contents of this project?", "",
+                      "Antigravity CLI requires permission to read, edit, and execute files here.", "",
+                      "> Yes, I trust this folder", "  No, exit", "", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 enter Confirm",
+                      "                                                     Gemini 3.1 Pro"});
+    bool confirms = false;
+    check(g.startup_prompt(v) && g.startup_answer(v, &confirms) == "\r" && confirms,
+          "agy: the folder trust question is answered: trust it");
+  }
+  {
+    Vt v;
+    gemini_screen(v, {"      Antigravity CLI 1.5.28", line, ">", line, "? for shortcuts                       Gemini 3.1 Pro"});
+    Liveness l{v};
+    check(g.input_ready(v) && !g.awaits_input(v) && !g.busy(l), "agy: idle at its input box");
+  }
+}
+
 }  // namespace
 
 int run_selftest() {
@@ -441,6 +640,7 @@ int run_selftest() {
   set_render_settings(RenderSettings{}, false);
   printf("mico selftest\n\n");
   gemini_selftest();
+  agy_selftest();
   // Copying now owns the desktop's X clipboard. A test that copies must not
   // take the real one from whoever runs the tests.
   unsetenv("DISPLAY");
@@ -3444,6 +3644,31 @@ int run_selftest() {
               gs.hits()[0].offset == lg.find('\n') + 1,
           "gemini: a message written twice is one search hit, at its newest copy; one undone is none");
     unlink(g.c_str());
+
+    // agy: steps a rewind went back over are not found, the ones after it are.
+    const std::string y = "/tmp/mico_search_agy.jsonl";
+    const std::string ly =
+        R"({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nfind the needle\n</USER_REQUEST>"})" "\n"
+        R"({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"needle one"})" "\n"
+        R"({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"needle undone"})" "\n"
+        R"({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"needle again"})" "\n"
+        R"({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"needle kept"})" "\n";
+    if (FILE* f = fopen(y.c_str(), "wb")) {
+      fwrite(ly.data(), 1, ly.size(), f);
+      fclose(f);
+    }
+    std::vector<Project> yp(1);
+    yp[0].name = "proj";
+    yp[0].sessions.push_back(SessionRef{"sy", y, "Chat Y", "agy", "/x", 300, ly.size()});
+    ChatSearch ys;
+    ys.start(yp, store, "needle");
+    for (int i = 0; i < 100 && !ys.step(20); i++) {}
+    std::string found;
+    for (const auto& h : ys.hits()) found += h.snippet + ";";
+    check(ys.complete() && ys.total_hits() == 3 && found.find("undone") == std::string::npos &&
+              found.find("needle one") == std::string::npos && found.find("kept") != std::string::npos,
+          "agy: a search finds no step a rewind went back over");
+    unlink(y.c_str());
   }
 
   // A multi-select card toggles with Space and commits from its Submit row.

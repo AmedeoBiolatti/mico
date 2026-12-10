@@ -164,6 +164,11 @@ class Adapter {
   // {"$rewindTo": id}): that record's key. It and everything after it, up to
   // this line, is dropped. 0 for any other line.
   virtual uint64_t rewinds_to(std::string_view raw) const { return 0; }
+  // A record met again is not written again but rewound to: agy numbers its
+  // steps, and the prompt after a rewind takes the number of the step it went
+  // back to. Each line of a key then drops everything from the key's line
+  // before it up to itself.
+  virtual bool key_rewinds() const { return false; }
 
   // Fills `st` with the fields this agent reports, values left empty. Lets the
   // chip bar appear before the first turn, so model/effort can be set on a

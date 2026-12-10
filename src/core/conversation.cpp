@@ -73,7 +73,7 @@ void parse_question_card(std::string_view json, QuestionCard& card) {
     js::scan_object(qv.raw, [&](std::string_view k, const js::Value& v) {
       if (k == "question" || k == "title") q.text = unescape_str(v);
       else if (k == "header") q.header = unescape_str(v);
-      else if ((k == "multiSelect" || k == "multi") && v.type == js::Type::Bool)
+      else if ((k == "multiSelect" || k == "multi" || k == "is_multi_select") && v.type == js::Type::Bool)
         q.multi = v.is_true();
       else if (k == "recommended" && v.type == js::Type::Number)
         q.recommended = std::atoi(std::string(v.raw).c_str());
@@ -149,6 +149,7 @@ void Conversation::clear() {
   dropped_.clear();
   rewinds_.clear();
   records_.clear();
+  keyed_.clear();
   rewound_ = false;
 }
 
@@ -317,7 +318,17 @@ void Conversation::find_copies(size_t a, size_t b, std::vector<std::pair<uint64_
     const uint64_t at = file_.line_offset(i);
     if (key || back) lines.push_back(Line{at, at + line.size() + 1, key, back});
   }
+  const bool rewinds = adapter_->key_rewinds();
   for (const Line& l : lines) {
+    if (l.key && rewinds) {
+      // The index grows at both ends: a line's neighbour can be indexed
+      // before it, or after.
+      const auto [it, fresh] = keyed_.emplace(l.at, l.key);
+      if (!fresh) continue;
+      key_rewind(it, drops);
+      if (auto next = std::next(it); next != keyed_.end()) key_rewind(next, drops);
+      continue;
+    }
     if (l.key) {
       auto [it, fresh] = records_.try_emplace(l.key, Copies{l.at, l.at, l.end});
       if (fresh) continue;
@@ -340,6 +351,26 @@ void Conversation::find_copies(size_t a, size_t b, std::vector<std::pair<uint64_
     // Gemini forgets everything when the record is not there at all.
     const uint64_t from = it == records_.end() ? 0 : it->second.first;
     if (from < l.at) drops.emplace_back(from, l.at);
+  }
+}
+
+// A line numbered no higher than the line before it went back: every line
+// since the last one numbered below it is gone (agy reuses the number of the
+// step it went back to). Lines before it not yet indexed are indexed first.
+void Conversation::key_rewind(std::map<uint64_t, uint64_t>::const_iterator line,
+                              std::vector<std::pair<uint64_t, uint64_t>>& drops) {
+  if (line == keyed_.begin() || std::prev(line)->second < line->second) return;
+  const uint64_t at = line->first, key = line->second;
+  for (;;) {
+    auto it = keyed_.find(at);
+    uint64_t from = it->first;
+    while (it != keyed_.begin() && std::prev(it)->second >= key) from = (--it)->first;
+    // At the first line indexed: what is older may hold the one below it.
+    // Nothing below it in the whole file: all of it before is gone.
+    if (it != keyed_.begin() || file_.complete() || extend_index() == 0) {
+      drops.emplace_back(from, at);
+      return;
+    }
   }
 }
 
@@ -499,10 +530,22 @@ bool Conversation::question_answers(uint64_t id, std::vector<std::string>& out) 
 
   if (card.form) return form_answers(card, arena_.view(result->text), out);
 
+  const std::string_view text = arena_.view(result->text);
+  // agy numbers them, one to a line: "A1: <answer>".
+  if (text.starts_with("A1: ")) {
+    for (size_t qi = 0; qi < card.questions.size(); qi++) {
+      const std::string key = "A" + std::to_string(qi + 1) + ": ";
+      size_t at = text.starts_with(key) ? 0 : text.find("\n" + key);
+      if (at == std::string_view::npos) return false;
+      at += at ? key.size() + 1 : key.size();
+      const size_t nl = text.find('\n', at);
+      out.emplace_back(text.substr(at, nl == std::string_view::npos ? std::string_view::npos : nl - at));
+    }
+    return true;
+  }
   // claude writes each one as "<question>"="<answer>", a multi-select's labels
   // joined by ", ", and follows the closing quote with punctuation or with
   // notes and a preview — never with more of the answer.
-  const std::string_view text = arena_.view(result->text);
   for (const QuestionSpec& q : card.questions) {
     const std::string key = "\"" + q.text + "\"=\"";
     const size_t at = text.find(key);

@@ -40,6 +40,11 @@ class Vt {
   bool sgr_mouse() const { return sgr_mouse_; }
   bool app_cursor_keys() const { return app_cursor_; }
   bool bracketed_paste() const { return bracketed_paste_; }
+  // What the agent last reported of itself over OSC 7501, the terminal
+  // status Antigravity CLI sends ("state=working:app=antigravity",
+  // "state=blocked:kind=permission:app=antigravity:msg=<base64>"); empty
+  // until it does.
+  const std::string& agent_status() const { return agent_status_; }
   void handoff(Handoff& h);
 
  private:
@@ -77,6 +82,9 @@ class Vt {
   void exec_sgr();
   void set_mode(bool on);
   void exec_esc(char b);
+  // An OSC string has ended: the one kept is an agent's status report.
+  void end_osc();
+  static constexpr size_t kMaxOsc = 1024;
   int param(size_t i, int fallback) const;
 
   int w_ = 80, h_ = 24;
@@ -102,6 +110,8 @@ class Vt {
 
   State state_ = State::Ground;
   std::string params_;
+  std::string osc_;  // the OSC string being read, while it is short enough to be wanted
+  std::string agent_status_;
   std::string intermediates_;
   std::vector<int> nums_;
   std::string utf8_;  // partial multi-byte character across write() calls

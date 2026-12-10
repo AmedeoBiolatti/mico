@@ -8,6 +8,7 @@
 
 #include "adapters/cmdline.h"
 #include "adapters/gemini/gemini.h"
+#include "adapters/hooked.h"
 #include "adapters/listing.h"
 #include "base/fs.h"
 #include "base/text.h"
@@ -327,34 +328,6 @@ bool GeminiAdapter::find_transcript(const TranscriptQuery& q, FoundTranscript& o
 
 namespace {
 
-// True when a gemini runs in `cwd` outside the process session `leader`
-// leads: one started elsewhere, by mico or not. gemini holds no transcript
-// open between writes, so who wrote a new one cannot be read off its file.
-bool other_gemini_in(const std::string& cwd, pid_t leader) {
-  const std::string real = real_path(cwd);
-  bool found = false;
-  fs::list_dir("/proc", true, [&](const std::string& name) {
-    if (found || name.empty() || name.find_first_not_of("0123456789") != std::string::npos) return;
-    const pid_t pid = pid_t(std::strtol(name.c_str(), nullptr, 10));
-    if (getsid(pid) == leader) return;
-    char target[PATH_MAX];
-    const ssize_t n = readlink(("/proc/" + name + "/cwd").c_str(), target, sizeof target - 1);
-    if (n <= 0 || std::string_view(target, size_t(n)) != real) return;
-    std::string buf;
-    std::string_view cmd = fs::read_prefix("/proc/" + name + "/cmdline", 4096, buf);
-    // node /…/bin/gemini, or /…/@google/gemini-cli/bundle/gemini.js
-    for (size_t at = 0; at < cmd.size();) {
-      size_t end = cmd.find('\0', at);
-      if (end == std::string_view::npos) end = cmd.size();
-      const std::string_view arg = cmd.substr(at, end - at);
-      const std::string_view base = arg.substr(arg.rfind('/') + 1);
-      if (base == "gemini" || base == "gemini.js") found = true;
-      at = end + 1;
-    }
-  });
-  return found;
-}
-
 }  // namespace
 
 // /clear starts a new session in the same process: a new transcript in the
@@ -374,7 +347,7 @@ bool GeminiAdapter::find_replacement_transcript(const TranscriptQuery& q, FoundT
   next.origin.clear();
   next.forked = false;
   FoundTranscript found;
-  if (!find_transcript(next, found) || q.pid <= 0 || other_gemini_in(q.cwd, q.pid)) return false;
+  if (!find_transcript(next, found) || q.pid <= 0 || agent_runs_in(q.cwd, q.pid, {"gemini", "gemini.js"})) return false;
   // The same session in another file is not another session: /clear and
   // /resume change the id.
   if (!q.session_id.empty() && found.session_id == q.session_id) return false;

@@ -79,6 +79,7 @@ add_library(mico_adapters STATIC
   src/adapters/changes.cpp
   src/adapters/tool_calls.cpp
   src/adapters/usage_scan.cpp
+  src/adapters/hooked.cpp
   src/adapters/claude/transcript.cpp
   src/adapters/claude/session.cpp
   src/adapters/claude/screen.cpp
@@ -105,6 +106,12 @@ add_library(mico_adapters STATIC
   src/adapters/gemini/screen.cpp
   src/adapters/gemini/commands.cpp
   src/adapters/gemini/extension.cpp
+  src/adapters/antigravity/transcript.cpp
+  src/adapters/antigravity/records.cpp
+  src/adapters/antigravity/session.cpp
+  src/adapters/antigravity/screen.cpp
+  src/adapters/antigravity/commands.cpp
+  src/adapters/antigravity/workspace.cpp
   src/adapters/pi/transcript.cpp
   src/adapters/pi/form.cpp
   src/adapters/pi/session.cpp
