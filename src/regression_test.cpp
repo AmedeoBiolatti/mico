@@ -1499,7 +1499,8 @@ int run_regression_tests() {
             app.set_folded(App::fold_key(project, "web"), true);
             app.set_folded(App::fold_key(project), true);
             app.close_session(busy);
-            app.workspace().reap([](LiveSession*) {});
+            // Reaped as the App does it, which forgets the chat it had selected.
+            app.service();
           }
           // Kept with the view; the view file is put back as it was after.
           const std::string view_path = config_dir() + "/view";
@@ -1561,7 +1562,8 @@ int run_regression_tests() {
           list->render(small, true);
           check(at_end != at_start && screen(lsf) == at_start, "fold: the scrollbar is pressed and dragged to scroll");
           app.close_session(inside);
-          app.workspace().reap([](LiveSession*) {});
+          // Reaped as the App does it, which forgets the chat it had selected.
+          app.service();
           check(st.remove_subproject(project, "web/api"), "fold: the nested one removed again");
           app.select_sub("web");
         }
