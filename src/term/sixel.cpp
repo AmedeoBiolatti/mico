@@ -231,7 +231,7 @@ const std::string& encoded(const Image& im, const CacheKey& k, int cw, int ch) {
   std::string data = im.rgba.empty()
                          ? sixel(im.alpha.data() + corner, im.w, k.w * cw, k.h * ch, k.fg, k.bg)
                          : sixel_rgba(im.rgba.data() + corner * 4, im.w, k.w * cw, k.h * ch, k.bg);
-  constexpr size_t kEntries = 48, kBytes = 24u << 20;
+  constexpr size_t kEntries = 256, kBytes = 24u << 20;
   cache.insert(cache.begin(), Cached{k, std::move(data)});
   size_t total = 0, keep = 0;
   while (keep < cache.size() && keep < kEntries && total + cache[keep].data.size() <= kBytes)
@@ -242,43 +242,90 @@ const std::string& encoded(const Image& im, const CacheKey& k, int cw, int ch) {
 
 }  // namespace
 
+namespace {
+
+// One showing of a picture: the cells where it sits at one offset, so that
+// screen (x, y) shows its cell (x - dx, y - dy). A picture can show in
+// several pieces — a bar chart with several series puts a blank row between
+// categories, and two charts with the same numbers share a picture — and a
+// box around all of them would cover what lies between, and fit no crop.
+struct Piece {
+  uint32_t id;
+  int dx, dy;
+  int x0, y0, x1, y1;
+  int ax, ay;  // its first cell: a menu may be covering the box's corner
+  bool dirty;
+};
+
+uint32_t image_id(const Cell& c) { return uint32_t(c.st.fg) & 0xFFFFFF; }
+int image_row(const Cell& c) { return int(c.cp >> 16); }
+int image_col(const Cell& c) { return int(c.cp & 0xFFFF); }
+
+}  // namespace
+
 void sixel_pass(const Surface& back, Surface& front, std::string& out) {
   if (front.width() != back.width() || front.height() != back.height()) return;
-  std::vector<uint32_t> dirty;
+  std::vector<Piece> pieces;
+  size_t last = 0;  // neighbouring cells are almost always the same piece
+  const auto piece_of = [&](const Cell& c, int x, int y) -> Piece& {
+    const uint32_t id = image_id(c);
+    const int dx = x - image_col(c), dy = y - image_row(c);
+    const auto same = [&](const Piece& p) { return p.id == id && p.dx == dx && p.dy == dy; };
+    if (last < pieces.size() && same(pieces[last])) return pieces[last];
+    for (last = 0; last < pieces.size(); last++)
+      if (same(pieces[last])) return pieces[last];
+    pieces.push_back(Piece{id, dx, dy, x, y, x, y, x, y, false});
+    return pieces.back();
+  };
   for (int y = 0; y < back.height(); y++)
     for (int x = 0; x < back.width(); x++) {
       const Cell& c = back.at(x, y);
-      if (!(c.st.a & attr::kImage) || front.at(x, y) == c) continue;
-      const uint32_t id = uint32_t(c.st.fg) & 0xFFFFFF;
-      if (std::find(dirty.begin(), dirty.end(), id) == dirty.end()) dirty.push_back(id);
+      if (!(c.st.a & attr::kImage)) continue;
+      Piece& p = piece_of(c, x, y);
+      p.x0 = std::min(p.x0, x);
+      p.y0 = std::min(p.y0, y);
+      p.x1 = std::max(p.x1, x);
+      p.y1 = std::max(p.y1, y);
+      if (!(front.at(x, y) == c)) p.dirty = true;
     }
-  if (dirty.empty()) return;
+  // Drawing one piece covers its whole box, so another piece whose box
+  // overlaps it (rare: their cells never do) is drawn again too.
+  const auto overlap = [](const Piece& a, const Piece& b) {
+    return a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
+  };
+  bool any = false;
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (const Piece& p : pieces) {
+      if (!p.dirty) continue;
+      any = true;
+      for (Piece& q : pieces)
+        if (!q.dirty && overlap(p, q)) q.dirty = grew = true;
+    }
+  }
+  if (!any) return;
 
   const size_t mark = out.size();
   out += "\x1b[?2026h";
   const Color fg = config().fg;
-  for (uint32_t id : dirty) {
-    const Image* im = find(id);
-    // Where the image shows: its cells' bounding box, and which of its own
-    // cells sits at the box's corner (read off any one cell: a menu may be
-    // covering the corner itself).
-    int x0 = back.width(), y0 = back.height(), x1 = -1, y1 = -1, ax = -1, ay = -1;
-    for (int y = 0; y < back.height(); y++)
-      for (int x = 0; x < back.width(); x++) {
-        const Cell& c = back.at(x, y);
-        if (!(c.st.a & attr::kImage) || (uint32_t(c.st.fg) & 0xFFFFFF) != id) continue;
-        x0 = std::min(x0, x);
-        y0 = std::min(y0, y);
-        x1 = std::max(x1, x);
-        y1 = std::max(y1, y);
-        if (ax < 0) { ax = x; ay = y; }
-      }
-    if (!im || x1 < 0 || im->cols <= 0 || im->rows <= 0) continue;
-    const Cell& anchor = back.at(ax, ay);
-    const int r0 = int(anchor.cp >> 16) - (ay - y0), c0 = int(anchor.cp & 0xFFFF) - (ax - x0);
-    const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
-    if (r0 < 0 || c0 < 0 || r0 + bh > im->rows || c0 + bw > im->cols) continue;
+  for (const Piece& p : pieces) {
+    if (!p.dirty) continue;
+    const Image* im = find(p.id);
+    const int r0 = p.y0 - p.dy, c0 = p.x0 - p.dx;
+    const int bw = p.x1 - p.x0 + 1, bh = p.y1 - p.y0 + 1;
+    // Not drawable: its cells stay blank, as the text pass left them.
+    if (!im || im->cols <= 0 || im->rows <= 0 || r0 < 0 || c0 < 0 || r0 + bh > im->rows ||
+        c0 + bw > im->cols) {
+      for (int y = p.y0; y <= p.y1; y++)
+        for (int x = p.x0; x <= p.x1; x++) {
+          const Cell& c = back.at(x, y);
+          if ((c.st.a & attr::kImage) && image_id(c) == p.id && x - image_col(c) == p.dx && y - image_row(c) == p.dy)
+            front.at(x, y) = c;
+        }
+      continue;
+    }
     const int cw = im->w / im->cols, ch = im->h / im->rows;
+    const Color bg = back.at(p.ax, p.ay).st.bg;
 
     // In tiles of at most 1000 pixels a side, split on cell boundaries:
     // xterm drops a whole sixel larger than that (its maxGraphicSize).
@@ -287,21 +334,22 @@ void sixel_pass(const Surface& back, Surface& front, std::string& out) {
       for (int tx = 0; tx < bw; tx += tw) {
         const int w = std::min(tw, bw - tx), h = std::min(th, bh - ty);
         char cup[24];
-        snprintf(cup, sizeof cup, "\x1b[%d;%dH", y0 + ty + 1, x0 + tx + 1);
+        snprintf(cup, sizeof cup, "\x1b[%d;%dH", p.y0 + ty + 1, p.x0 + tx + 1);
         out += cup;
-        out += encoded(*im, CacheKey{id, r0 + ty, c0 + tx, w, h, fg, anchor.st.bg}, cw, ch);
+        out += encoded(*im, CacheKey{p.id, r0 + ty, c0 + tx, w, h, fg, bg}, cw, ch);
       }
 
     // The picture covered its whole box; whatever else is in the box (a menu
-    // over it, text beside an inline equation) goes back on top.
-    for (int y = y0; y <= y1; y++)
-      for (int x = x0; x <= x1; x++) {
+    // over it, text beside an inline equation, a value after a short bar)
+    // goes back on top.
+    for (int y = p.y0; y <= p.y1; y++)
+      for (int x = p.x0; x <= p.x1; x++) {
         const Cell& c = back.at(x, y);
-        if ((c.st.a & attr::kImage) && (uint32_t(c.st.fg) & 0xFFFFFF) == id) {
-          front.at(x, y) = c;
-          continue;
+        if (c.st.a & attr::kImage) {
+          if (image_id(c) == p.id && x - image_col(c) == p.dx && y - image_row(c) == p.dy) front.at(x, y) = c;
+          continue;  // another piece: its own turn
         }
-        if (c.st.a & attr::kImage) continue;  // another image: its own turn
+        if (c.width == 0) continue;
         encode_cell_at(c, x, y, out);
         front.at(x, y) = c;
       }

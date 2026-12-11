@@ -6205,6 +6205,66 @@ int run_selftest() {
       math::sixel_pass(back, front, o2);
       check(o1.find("\x1bP0;1;0q") != std::string::npos && o2.empty(),
             "math: the sixel pass draws a changed image once");
+
+      // One picture shown in pieces: a bar chart with several series leaves a
+      // blank row between categories, and a chart with the same numbers shows
+      // the same picture again further down. Each piece is drawn where it
+      // is, from its own rows.
+      math::Image bars;
+      bars.cols = 4;
+      bars.rows = 4;
+      bars.w = 4 * 8;
+      bars.h = 4 * 16;
+      bars.alpha.assign(size_t(bars.w) * size_t(bars.h), 255);
+      const math::Image* b = math::store("selftest:bars", std::move(bars));
+      Surface pb, pf;
+      pb.resize(12, 8);
+      pf.resize(12, 8);
+      const auto piece = [&](int x, int y, int row, int cols) {
+        for (int c = 0; c < cols; c++)
+          pb.at(x + c, y) = Cell{char32_t(uint32_t(row) << 16 | uint32_t(c)),
+                                 Style{Color(b->id), 0x171D25, attr::kImage}, 1};
+      };
+      piece(1, 0, 0, 4);
+      piece(1, 1, 1, 2);
+      piece(1, 3, 2, 3);  // after the gap
+      piece(1, 4, 3, 4);
+      piece(6, 6, 0, 4);  // the same picture again
+      piece(6, 7, 1, 4);
+      std::string op;
+      math::sixel_pass(pb, pf, op);
+      size_t pictures = 0;
+      for (size_t at = op.find("\x1bP0;1;0q"); at != std::string::npos; at = op.find("\x1bP0;1;0q", at + 1))
+        pictures++;
+      check(pictures == 3 && op.find("\x1b[1;2H\x1bP") != std::string::npos &&
+                op.find("\x1b[4;2H\x1bP") != std::string::npos && op.find("\x1b[7;7H\x1bP") != std::string::npos,
+            "math: a picture shown in pieces is drawn piece by piece");
+
+      // Under a picture the terminal holds blanks, not what was there
+      // before: a picture that cannot be drawn, or that a terminal drops,
+      // leaves no stale text showing.
+      Surface eb, ef;
+      eb.resize(12, 8);
+      Vt ev;
+      ev.resize(12, 8);
+      ev.write("\x1b[1;1Hstale text!\x1b[2;1Hstale text!");
+      piece(1, 0, 0, 4);
+      for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 12; x++) eb.at(x, y) = pb.at(x, y);
+      std::string oe;
+      encode_frame(eb, ef, oe, true, ImageMode::Sixel);
+      ev.write(oe);
+      bool blank = true;
+      for (int y = 0; y < 2; y++)
+        for (int x = 1; x < 5; x++)
+          if (eb.at(x, y).st.a & attr::kImage) {
+            const char32_t cp = ev.row(ev.total_rows() - 8 + y)[size_t(x)].cp;
+            blank &= cp == U' ' || cp == 0;
+          }
+      std::string os;
+      math::sixel_pass(eb, ef, os);
+      check(blank && os.find("\x1bP0;1;0q") != std::string::npos,
+            "math: in sixel mode the cells under a picture are blanked, then the picture drawn");
     }
 
     // Deflate: round trips, and an image-like buffer shrinks.
