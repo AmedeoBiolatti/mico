@@ -193,10 +193,21 @@ bool encode_frame(const Surface& back, Surface& front, std::string& out, bool fu
 
   for (int y = 0; y < back.height(); y++) {
     for (int x = 0; x < back.width(); x++) {
-      const Cell& c = back.at(x, y);
-      if (c.width == 0) continue;  // trailing half of a wide glyph
-      if (front.at(x, y) == c) continue;
-      if (mode == ImageMode::Sixel && (c.st.a & attr::kImage)) continue;  // the sixel pass's
+      const Cell& cell = back.at(x, y);
+      if (cell.width == 0) continue;  // trailing half of a wide glyph
+      if (front.at(x, y) == cell) continue;
+      // A sixel picture is the sixel pass's to draw, and the cell stays
+      // changed for it. The cell is blanked first: a picture the terminal
+      // drops, or cannot be drawn, then leaves the background showing, never
+      // whatever text the cell held before.
+      const bool sixel_cell = mode == ImageMode::Sixel && (cell.st.a & attr::kImage);
+      Cell blank;
+      if (sixel_cell) {
+        blank.cp = U' ';
+        blank.st = Style{kDefaultColor, cell.st.bg, 0};
+        blank.width = 1;
+      }
+      const Cell& c = sixel_cell ? blank : cell;
 
       // A short hop is cheaper to walk than to jump: a cursor address costs
       // about seven bytes, so re-emitting a few unchanged cells wins — but only
@@ -232,6 +243,7 @@ bool encode_frame(const Surface& back, Surface& front, std::string& out, bool fu
       if (unsure_width(c)) cx = cy = -1;  // nowhere known: the next cell is addressed
       else cx += c.width;
 
+      if (sixel_cell) continue;
       front.at(x, y) = c;
       if (c.width == 2 && x + 1 < back.width()) front.at(x + 1, y) = back.at(x + 1, y);
     }
