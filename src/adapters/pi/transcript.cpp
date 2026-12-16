@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 #include "adapters/pi/form.h"
@@ -40,8 +42,9 @@ namespace {
 
 // content is an array of {"type":"text","text":...} blocks (images and other
 // block types are skipped; a chat pane has nowhere to put them yet).
-Str add_content(Arena& arena, const js::Value& content) {
-  if (content.is_string()) return arena.add_json(content);
+// At most `cap` bytes: a tool's output is capped, a message is not.
+Str add_content(Arena& arena, const js::Value& content, size_t cap = Arena::kMaxText) {
+  if (content.is_string()) return arena.add_json(content, cap);
   uint32_t off = arena.open();
   if (content.is_array()) {
     bool first = true;
@@ -50,11 +53,11 @@ Str add_content(Arena& arena, const js::Value& content) {
       js::scan_object(b.raw, [&](std::string_view k, const js::Value& v) {
         if (k != "text" || !v.is_string()) return true;
         if (!first) arena.put("\n");
-        arena.put_json(v);
+        arena.put_json(v, cap);
         first = false;
         return false;
       });
-      return arena.since(off) < Arena::kMaxText;
+      return arena.since(off) < cap;
     });
   }
   return arena.close(off);
@@ -250,9 +253,107 @@ bool irc_turn(Arena& arena, std::string_view text, std::vector<Event>& out) {
   return any;
 }
 
-// The one line a displayed omp custom_message gets, or false when it is not
-// one mico shows: background jobs finishing (async-result), and other agents'
-// messages (irc:incoming). A guest's prompt (collab-prompt, attributed to
+// "15s", "2m 05s", "1h 02m": how long a job took.
+std::string job_duration(int64_t s) {
+  char buf[32];
+  if (s >= 3600) snprintf(buf, sizeof buf, "%dh %02dm", int(s / 3600), int(s / 60 % 60));
+  else if (s >= 60) snprintf(buf, sizeof buf, "%dm %02ds", int(s / 60), int(s % 60));
+  else snprintf(buf, sizeof buf, "%ds", int(s));
+  return buf;
+}
+
+std::string unescaped(const js::Value& v) {
+  std::string out;
+  if (v.is_string()) js::unescape_append(v.body(), out);
+  return out;
+}
+
+// Each object of the array `key` holds in `obj`.
+void for_each_in(const js::Value& obj, std::string_view key, const std::function<void(const js::Value&)>& fn) {
+  if (!obj.is_object()) return;
+  js::scan_object(obj.raw, [&](std::string_view k, const js::Value& v) {
+    if (k != key || !v.is_array()) return true;
+    js::scan_array(v.raw, [&](const js::Value& item) {
+      if (item.is_object()) fn(item);
+      return true;
+    });
+    return false;
+  });
+}
+
+// One line for each background job an async-result's details list: its id,
+// how it ended, what it was for and how long it took. omp puts the job's
+// command in its own sentence, so a command that says "failed" made a job
+// that completed read as failed; the details say how it ended. False when
+// they list none but those in `told`, the subagents whose reports were shown.
+bool job_lines(Arena& arena, const js::Value& details, const std::vector<std::string>& told, std::vector<Event>& out) {
+  bool any = false;
+  for_each_in(details, "jobs", [&](const js::Value& job) {
+    std::string id, status, what, label;
+    int64_t ms = -1, exit_code = 0;
+    js::scan_object(job.raw, [&](std::string_view k, const js::Value& v) {
+      if (k == "jobId") id = unescaped(v);
+      else if (k == "status") status = unescaped(v);
+      else if (k == "intent") what = unescaped(v);
+      else if (k == "label") label = unescaped(v);
+      else if (k == "durationMs" && v.type == js::Type::Number) ms = std::strtoll(std::string(v.raw).c_str(), nullptr, 10);
+      else if (k == "exitCode" && v.type == js::Type::Number) exit_code = std::strtoll(std::string(v.raw).c_str(), nullptr, 10);
+      return true;
+    });
+    if (id.empty() || std::find(told.begin(), told.end(), id) != told.end()) return;
+    if (what.empty()) what = label;
+    Event e;
+    e.kind = EventKind::TaskStatus;
+    e.ok = status.empty() || status == "completed";
+    std::string line = "Background job " + id + " " + (status.empty() ? std::string("finished") : status);
+    if (!what.empty() && what != id) line += ": " + what;
+    if (exit_code != 0) line += " (exit " + std::to_string(exit_code) + ")";
+    if (ms >= 1000) line += " \xC2\xB7 " + job_duration(ms / 1000);
+    e.text = arena.add(line);
+    out.push_back(e);
+    any = true;
+  });
+  return any;
+}
+
+// What a watched background job's output matched while it ran
+// (async-notify): the job, the pattern, and the lines.
+bool watch_reports(Arena& arena, const js::Value& details, std::vector<Event>& out) {
+  bool any = false;
+  for_each_in(details, "reports", [&](const js::Value& report) {
+    std::string id, pattern, lines;
+    int64_t omitted = 0;
+    bool stopped = false;
+    js::scan_object(report.raw, [&](std::string_view k, const js::Value& v) {
+      if (k == "id") id = unescaped(v);
+      else if (k == "pattern") pattern = unescaped(v);
+      else if (k == "stopped") stopped = v.is_true();
+      else if (k == "omitted" && v.type == js::Type::Number) omitted = std::strtoll(std::string(v.raw).c_str(), nullptr, 10);
+      else if (k == "lines" && v.is_array())
+        js::scan_array(v.raw, [&](const js::Value& l) {
+          if (!l.is_string()) return true;
+          if (!lines.empty()) lines += "\n";
+          js::unescape_append(l.body(), lines);
+          return lines.size() < Arena::kMaxText;
+        });
+      return true;
+    });
+    if (id.empty()) return;
+    if (omitted > 0) lines += "\n\xE2\x80\xA6 " + std::to_string(omitted) + " more";
+    Event e;
+    e.kind = EventKind::Peer;
+    e.name = arena.add("Background job " + id + (pattern.empty() ? std::string() : " matched /" + pattern + "/") +
+                       (stopped ? " \xC2\xB7 stopped" : ""));
+    e.text = arena.add(lines.empty() ? std::string("(no lines)") : lines);
+    out.push_back(e);
+    any = true;
+  });
+  return any;
+}
+
+// What a displayed omp custom_message shows, or false when it is not one mico
+// shows: background jobs finishing (async-result), a watched job's output
+// matching (async-notify), and other agents' messages (irc:incoming). A guest's prompt (collab-prompt, attributed to
 // the user) is a user turn. A subagent finishing is a message from it: its
 // name, how it ended and how long it took, then what it reported.
 bool custom_message(Arena& arena, std::string_view raw, std::vector<Event>& out) {
@@ -288,18 +389,20 @@ bool custom_message(Arena& arena, std::string_view raw, std::vector<Event>& out)
     return true;
   }
   if (attribution == "user") {
-    e.text = add_content(arena, content);
+    e.text = add_content(arena, content, Arena::kWhole);
     if (e.text.empty()) return false;
     e.kind = EventKind::User;
     out.push_back(e);
     return true;
   }
+  if (kind == "async-notify") return watch_reports(arena, details, out);
   thread_local std::string text;
   text.clear();
   if (kind == "async-result") {
     if (!content.is_string()) return false;
     js::unescape_append(content.body(), text);
     bool reported = false;
+    std::vector<std::string> told;
     for_each_element(text, "task-result", [&](std::string_view open, std::string_view body) {
       const std::string_view id = attr_of(open, "id"), status = attr_of(open, "status"),
                              took = attr_of(open, "duration");
@@ -315,9 +418,10 @@ bool custom_message(Arena& arena, std::string_view raw, std::vector<Event>& out)
       r.text = arena.add(output.empty() ? body : output);
       r.ok = status.empty() || status == "completed";
       out.push_back(r);
+      told.emplace_back(id);
       reported = true;
     });
-    if (reported) return true;
+    if (job_lines(arena, details, told, out) || reported) return true;
     // "<system-notice>\nBackground job X has completed. Resume your work …":
     // the sentence before the instructions.
     size_t at = text.find("<system-notice>");
@@ -327,7 +431,11 @@ bool custom_message(Arena& arena, std::string_view raw, std::vector<Event>& out)
     std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
     if (const size_t cut = line.find(" Resume your work"); cut != std::string::npos) line.resize(cut);
     if (line.empty()) return false;
-    e.ok = line.find("failed") == std::string::npos && line.find("cancelled") == std::string::npos;
+    // How it ended is said after the job's command, "(…) has failed.": the
+    // command may say anything.
+    const size_t paren = line.rfind(')');
+    const std::string_view ending = std::string_view(line).substr(paren == std::string::npos ? 0 : paren + 1);
+    e.ok = ending.find("failed") == std::string_view::npos && ending.find("cancelled") == std::string_view::npos;
     e.text = arena.add(line);
   } else if (kind == "irc:incoming") {
     // details carries the sender and the message, without the envelope.
@@ -458,22 +566,27 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     out.push_back(e);
     return;
   }
-  if (type == "custom_message") {
-    if (custom_message(arena, raw, out)) {
-      js::scan_object(raw, [&](std::string_view k, const js::Value& v) {
+  // omp writes a custom message as a record of its own or, since 19, as a
+  // message with role "custom": the same fields either way.
+  const auto custom = [&](std::string_view obj) {
+    if (custom_message(arena, obj, out)) {
+      js::scan_object(obj, [&](std::string_view k, const js::Value& v) {
         if (k == "content") warn_content(arena, out, id(), v);
         return true;
       });
-    } else {
-      bool display = false;
-      std::string_view kind;
-      js::scan_object(raw, [&](std::string_view k, const js::Value& v) {
-        if (k == "display") display = v.is_true();
-        else if (k == "customType") kind = v.body();
-        return true;
-      });
-      if (display) translation_warning(arena, out, id(), "custom message " + std::string(kind), raw);
+      return;
     }
+    bool display = false;
+    std::string_view kind;
+    js::scan_object(obj, [&](std::string_view k, const js::Value& v) {
+      if (k == "display") display = v.is_true();
+      else if (k == "customType") kind = v.body();
+      return true;
+    });
+    if (display) translation_warning(arena, out, id(), "custom message " + std::string(kind), raw);
+  };
+  if (type == "custom_message") {
+    custom(raw);
     return;
   }
   if (type != "message") {
@@ -490,14 +603,20 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
   }
 
   std::string_view role, stop_reason, attribution;
-  js::Value content{};
+  js::Value content{}, error{};
   js::scan_object(message.raw, [&](std::string_view k, const js::Value& v) {
     if (k == "role") role = v.body();
     else if (k == "stopReason") stop_reason = v.body();
     else if (k == "content") content = v;
     else if (k == "attribution") attribution = v.body();
+    else if (k == "errorMessage") error = v;
     return true;
   });
+
+  if (role == "custom") {
+    custom(message.raw);
+    return;
+  }
 
   if (role == "fileMention") {
     js::Value files{};
@@ -544,7 +663,7 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     if (content.type == js::Type::Null) return;
     warn_content(arena, out, id(), content);
     Event e;
-    e.text = add_content(arena, content);
+    e.text = add_content(arena, content, Arena::kWhole);
     if (e.text.empty()) return;
     // Another agent's message, handed to this one as a turn.
     if (attribution == "agent") {
@@ -585,7 +704,7 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
   if (content.is_string()) {
     Event e;
     e.kind = EventKind::Assistant;
-    e.text = arena.add_json(content);
+    e.text = arena.add_json(content, Arena::kWhole);
     if (!e.text.empty()) out.push_back(e);
   } else if (!content.is_array()) {
     translation_warning(arena, out, id(), "assistant content", message.raw);
@@ -608,12 +727,12 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     Event e;
     if (itype == "text") {
       if (!text.is_string()) { translation_warning(arena, out, this->id(), "text block", item.raw); return true; }
-      e.text = arena.add_json(text);
+      e.text = arena.add_json(text, Arena::kWhole);
       if (e.text.empty()) return true;
       e.kind = EventKind::Assistant;
     } else if (itype == "thinking") {
       if (!thinking.is_string()) { translation_warning(arena, out, this->id(), "thinking block", item.raw); return true; }
-      e.text = arena.add_json(thinking);
+      e.text = arena.add_json(thinking, Arena::kWhole);
       if (e.text.empty()) return true;
       e.kind = EventKind::Thinking;
     } else if (itype == "toolCall") {
@@ -642,6 +761,16 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     out.push_back(e);
     return true;
   });
+  // What the turn ended on, as omp's chat shows it: "Error: 403 …".
+  if (stop_reason == "error" && error.is_string() && !error.body().empty()) {
+    Event e;
+    e.kind = EventKind::Notice;
+    const uint32_t at = arena.open();
+    arena.put("Error: ");
+    arena.put_json(error, 2000);
+    e.text = arena.close(at);
+    out.push_back(e);
+  }
   if (stop_reason == "stop" || stop_reason == "error" || stop_reason == "aborted") {
     Event end;
     end.kind = EventKind::TurnEnd;

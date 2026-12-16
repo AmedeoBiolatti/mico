@@ -2462,9 +2462,9 @@ int App::run() {
     // and an idle UI costs nothing.
     fds.clear();
     fds.push_back(pollfd{term_.input_fd(), POLLIN, 0});
-    for (auto& live : ws_.live())
-      fds.push_back(pollfd{live->pty().fd(), POLLIN, 0});
-    if (const int x = x11clip::fd(); x >= 0) fds.push_back(pollfd{x, POLLIN, 0});
+    std::vector<int> session_fds;
+    collect_session_fds(session_fds);  // the agents, their transcripts, the clipboard
+    for (int fd : session_fds) fds.push_back(pollfd{fd, POLLIN, 0});
 
     int timeout = idle_timeout_ms();
     if (term_.pending_escape()) timeout = 25;

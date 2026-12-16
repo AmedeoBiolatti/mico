@@ -34,7 +34,6 @@ class AntigravityAdapter final : public Adapter {
   void parse(std::string_view raw, Arena& arena, std::vector<Event>& out) const override;
   void observe(std::string_view raw, SessionState& st) const override;
   void seed_state(SessionState& st) const override;
-  bool rewrites_records() const override { return true; }
   bool key_rewinds() const override { return true; }
   uint64_t record_key(std::string_view raw) const override;
   std::string tool_description(std::string_view line, uint64_t tool_id) const override;
@@ -48,6 +47,8 @@ class AntigravityAdapter final : public Adapter {
 
   // session.cpp
   void list_sessions(const std::function<void(SessionRef&&)>& add) const override;
+  void call_subagents(const std::string& path, std::string_view line, uint64_t tool_id,
+                      std::vector<SubagentRun>& out) const override;
   void prepare(Launch& l, const LaunchExtras& x) const override;
   bool continue_session(Launch& l, std::string_view id, bool fork, std::string* note) const override;
   bool can_fork() const override { return false; }
@@ -110,6 +111,12 @@ uint64_t agy_call_id(int64_t step, int nth);
 // A tool result's text: what agy told the model, without the header it puts
 // on every result ("Created At: …", "Completed At: …").
 std::string agy_result_text(std::string_view content);
+// True for a conversation's id: a lowercase UUID.
+bool agy_conversation_id(std::string_view s);
+// A background task's or the system's news to the model, in one line:
+// "Background task task-34 finished · 2m42s · exit 0". `ok` false when the
+// command it ran failed.
+std::string agy_task_line(std::string_view text, bool* ok);
 // What the user typed, out of the prompt agy sent: the <USER_REQUEST> it is
 // wrapped in, without the metadata after it. Empty for a prompt that has none.
 std::string agy_user_request(std::string_view content);
@@ -123,10 +130,6 @@ int run_agy_hook();
 
 // Reading its screen (screen.cpp).
 
-// agy's own report of itself, over OSC 7501: "working", "idle", "done",
-// "blocked", "failed"; empty when it has sent none. `kind` is what a blocked
-// agy waits for: "permission", "question", "auth".
-std::string agy_status(const Vt& vt, std::string* kind = nullptr);
 // A choice of numbered options under its input box, the focused one led by
 // "> ": a permission, a question, folder trust, a picker.
 bool screen_awaits_agy_input(const Vt& vt);

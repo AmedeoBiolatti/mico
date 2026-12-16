@@ -405,6 +405,7 @@ void LiveSession::discover_transcript() {
     continued_ = true;  // read the new chat's first records, including its first prompt
   }
   transcript_ = std::move(found.path);
+  sent_unlinked_.clear();
   if (!found.session_id.empty()) session_id_ = std::move(found.session_id);
   claimed_transcripts()[transcript_] = this;
   MLOG("transcript linked: %s -> %s", agent_.c_str(), transcript_.c_str());
@@ -680,8 +681,13 @@ bool LiveSession::send_parts(const std::vector<MessagePart>& parts, std::string_
   used_at_ = int64_t(time(nullptr));
   bool has_image = false;
   for (const auto& p : parts) has_image |= p.image;
-  const int pause = driver().enter_after_paste_ms();
-  if (first.empty() && !has_image && !answer_sending() && takes_input() && pause == 0) {
+  if (transcript_.empty() && adapter_) {
+    std::string said;
+    for (const auto& p : parts) said += p.image ? std::string("[image]") : p.text;
+    // A command ("/model") is the agent's own business, not a turn.
+    if (!said.empty() && said[0] != '/') sent_unlinked_.push_back(std::move(said));
+  }
+  if (first.empty() && !has_image && !answer_sending() && takes_input()) {
     std::string all;
     for (const auto& p : parts) all += p.text;
     delivering();
@@ -694,7 +700,7 @@ bool LiveSession::send_parts(const std::vector<MessagePart>& parts, std::string_
   std::vector<Step> steps;
   if (!first.empty()) steps.push_back({std::string(first), 300});
   for (const auto& p : parts)
-    steps.push_back({std::string(kPasteStep) + p.text, std::max(p.image ? 400 : 120, pause)});
+    steps.push_back({std::string(kPasteStep) + p.text, p.image ? 400 : 120});
   steps.push_back({"\r", 0});
   return send_message(std::move(steps));
 }

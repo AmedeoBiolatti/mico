@@ -108,8 +108,17 @@ void PiFamilyAdapter::for_each_subagent(const std::string& path,
                                         const std::function<void(const std::string&)>& fn) {
   if (!fs::has_suffix(path, ".jsonl")) return;
   const std::string dir = path.substr(0, path.size() - 6);
+  // The folder holds more than the runs: omp's log of the edits its agents
+  // made (changes.jsonl) is one. A run opens with its session record, after
+  // the title record omp may put first.
+  std::string buf;
   fs::list_dir(dir, false, [&](const std::string& name) {
-    if (fs::has_suffix(name, ".jsonl")) fn(dir + "/" + name);
+    if (!fs::has_suffix(name, ".jsonl")) return;
+    const std::string sub = dir + "/" + name;
+    const std::string_view head = fs::read_prefix(sub, 4 << 10, buf);
+    if (head.starts_with("{\"type\":\"session\"") || (head.starts_with("{\"type\":\"title\"") &&
+                                                       head.find("\n{\"type\":\"session\"") != std::string_view::npos))
+      fn(sub);
   });
 }
 

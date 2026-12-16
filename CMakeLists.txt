@@ -39,6 +39,7 @@ add_library(mico_base STATIC
   src/base/records.cpp
   src/base/log.cpp
   src/base/process.cpp
+  src/base/watch.cpp
 )
 target_include_directories(mico_base PUBLIC src)
 # The index passes read files on worker threads.
@@ -100,12 +101,6 @@ add_library(mico_adapters STATIC
   src/adapters/codex/usage.cpp
   src/adapters/codex/commands.cpp
   src/adapters/codex/background.cpp
-  src/adapters/gemini/transcript.cpp
-  src/adapters/gemini/records.cpp
-  src/adapters/gemini/session.cpp
-  src/adapters/gemini/screen.cpp
-  src/adapters/gemini/commands.cpp
-  src/adapters/gemini/extension.cpp
   src/adapters/antigravity/transcript.cpp
   src/adapters/antigravity/records.cpp
   src/adapters/antigravity/session.cpp

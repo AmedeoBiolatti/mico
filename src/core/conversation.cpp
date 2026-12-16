@@ -148,7 +148,6 @@ void Conversation::clear() {
   outline_orphans_.clear();
   dropped_.clear();
   rewinds_.clear();
-  records_.clear();
   keyed_.clear();
   rewound_ = false;
 }
@@ -292,7 +291,7 @@ void Conversation::find_rewinds(size_t a, size_t b) {
   // By byte, not by line: working one out can index older history, which
   // moves every line number.
   std::vector<std::pair<uint64_t, uint64_t>> drops;
-  if (adapter_->rewrites_records()) find_copies(a, b, drops);
+  if (adapter_->key_rewinds()) find_key_rewinds(a, b, drops);
   const std::string_view needle = adapter_->rewind_needle();
   if (!needle.empty()) {
     std::vector<std::pair<uint64_t, int>> found;
@@ -306,51 +305,17 @@ void Conversation::find_rewinds(size_t a, size_t b) {
   add_drops(drops);
 }
 
-void Conversation::find_copies(size_t a, size_t b, std::vector<std::pair<uint64_t, uint64_t>>& drops) {
-  struct Line {
-    uint64_t at, end, key, back;
-  };
-  std::vector<Line> lines;
-  for (size_t i = a; i < b; i++) {
-    const std::string_view line = file_.line(i);
-    const uint64_t key = adapter_->record_key(line);
-    const uint64_t back = key ? 0 : adapter_->rewinds_to(line);
-    const uint64_t at = file_.line_offset(i);
-    if (key || back) lines.push_back(Line{at, at + line.size() + 1, key, back});
-  }
-  const bool rewinds = adapter_->key_rewinds();
-  for (const Line& l : lines) {
-    if (l.key && rewinds) {
-      // The index grows at both ends: a line's neighbour can be indexed
-      // before it, or after.
-      const auto [it, fresh] = keyed_.emplace(l.at, l.key);
-      if (!fresh) continue;
-      key_rewind(it, drops);
-      if (auto next = std::next(it); next != keyed_.end()) key_rewind(next, drops);
-      continue;
-    }
-    if (l.key) {
-      auto [it, fresh] = records_.try_emplace(l.key, Copies{l.at, l.at, l.end});
-      if (fresh) continue;
-      Copies& c = it->second;
-      c.first = std::min(c.first, l.at);
-      // An older slab of the file is indexed after the newer ones: a copy can
-      // turn up on either side of the newest known.
-      if (l.at > c.newest) {
-        drops.emplace_back(c.newest, c.newest_end);
-        c.newest = l.at;
-        c.newest_end = l.end;
-      } else if (l.at < c.newest) {
-        drops.emplace_back(l.at, l.end);
-      }
-      continue;
-    }
-    // A rewind names a record that may be in history not indexed yet.
-    auto it = records_.find(l.back);
-    while (it == records_.end() && !file_.complete() && extend_index() > 0) it = records_.find(l.back);
-    // Gemini forgets everything when the record is not there at all.
-    const uint64_t from = it == records_.end() ? 0 : it->second.first;
-    if (from < l.at) drops.emplace_back(from, l.at);
+void Conversation::find_key_rewinds(size_t a, size_t b, std::vector<std::pair<uint64_t, uint64_t>>& drops) {
+  std::vector<std::pair<uint64_t, uint64_t>> lines;  // by byte, its key
+  for (size_t i = a; i < b; i++)
+    if (const uint64_t key = adapter_->record_key(file_.line(i))) lines.emplace_back(file_.line_offset(i), key);
+  for (const auto& [at, key] : lines) {
+    // The index grows at both ends: a line's neighbour can be indexed
+    // before it, or after.
+    const auto [it, fresh] = keyed_.emplace(at, key);
+    if (!fresh) continue;
+    key_rewind(it, drops);
+    if (auto next = std::next(it); next != keyed_.end()) key_rewind(next, drops);
   }
 }
 

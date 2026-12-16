@@ -28,7 +28,7 @@ std::string tool_key(uint64_t id) {
 
 bool terminal_tool(std::string_view name) {
   return name == "Bash" || name == "bash" || name == "shell" || name == "exec" || name == "exec_command" ||
-         name == "run_shell_command" || name == "run_command" || name == "Monitor" || name == "monitor" || name.ends_with(".exec_command");
+         name == "run_command" || name == "Monitor" || name == "monitor" || name.ends_with(".exec_command");
 }
 
 std::string progress_text(const BackgroundTask& t) {
@@ -130,7 +130,8 @@ void WorkSet::refresh(const Conversation& conv, const LiveSession* live, const W
     }
     const auto name = arena.view(e.name);
     if (!conv.adapter() || (name != "Agent" && name != "Task" && name != "task" &&
-        name != "spawn_agent" && name != "agent" && !name.ends_with(".spawn_agent"))) continue;
+        name != "spawn_agent" && name != "agent" && name != "invoke_subagent" && !name.ends_with(".spawn_agent")))
+      continue;
     std::vector<SubagentRun> runs;
     conv.adapter()->call_subagents(conv.path(), conv.file().line(e.src_line), e.tool_id, runs);
     for (const auto& r : runs) {

@@ -174,6 +174,7 @@ class SessionPane final : public Pane {
       if (s_->busy()) draft_until_ = now + std::chrono::seconds(3);
       chat_.set_draft(!showing_raw() && s_->adapter() && now < draft_until_ ? screen_draft() : std::string_view());
     }
+    if (s_->transcript().empty()) chat_.set_unlinked(s_->sent_unlinked());
     // A question's answer stops once its result lands; a permission answer
     // has no transcript result to wait for and runs to its last key.
     if (answering_question_ && s_->answer_sending() && !chat_.has_pending_question())
@@ -252,7 +253,11 @@ class SessionPane final : public Pane {
     chat_.set_activity_bar(act_h > 0);
     int ch = std::max(1, p.height() - footer_rows - act_h - body_top_);
     Painter body = p.sub(Rect{0, body_top_, p.width(), ch});
-    if (s_->transcript().empty()) {
+    if (s_->transcript().empty() && !s_->sent_unlinked().empty() && !s_->exited()) {
+      // Sent, and the agent's transcript not written yet: what was sent and
+      // the reply as it is written.
+      chat_.render(body, th, app_->filters());
+    } else if (s_->transcript().empty()) {
       body.clear(Style{th.text, th.panel});
       std::string msg;
       bool err = false;

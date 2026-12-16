@@ -34,6 +34,13 @@ bool row_is_status(const VtRow& r);
 // answered.
 bool screen_awaits_input(const Vt& vt);
 
+// What the agent last reported of itself over OSC 7501 (agy, omp): "working",
+// "blocked", "idle", "done", "failed"; empty when it has reported nothing, or
+// taken its report back ("clear"). `kind` is what a blocked agent waits for:
+// "permission", "question", "auth", omp's "user" (a picker opened from its
+// own command).
+std::string reported_state(const Vt& vt, std::string* kind = nullptr);
+
 // Claude's permission dialog, as the screen shows it: what a tool wants to do
 // ("Bash command", "touch x"), the question ("Do you want to proceed?"), and
 // the numbered choices. Read off the screen rather than predicted, because

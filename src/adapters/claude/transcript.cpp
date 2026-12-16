@@ -8,15 +8,16 @@ namespace {
 
 // Joins a `content` field, which is either a string or an array of blocks, into
 // one arena run. Only text-bearing blocks contribute.
-Str add_content(Arena& arena, const js::Value& content) {
-  if (content.is_string()) return arena.add_json(content);
+// At most `cap` bytes: a tool's output is capped, a message is not.
+Str add_content(Arena& arena, const js::Value& content, size_t cap = Arena::kMaxText) {
+  if (content.is_string()) return arena.add_json(content, cap);
   uint32_t off = arena.open();
   if (content.is_array()) {
     bool first = true;
     js::scan_array(content.raw, [&](const js::Value& b) {
       if (b.is_string()) {
         if (!first) arena.put("\n");
-        arena.put_json(b);
+        arena.put_json(b, cap);
         first = false;
         return true;
       }
@@ -24,11 +25,11 @@ Str add_content(Arena& arena, const js::Value& content) {
       js::scan_object(b.raw, [&](std::string_view k, const js::Value& v) {
         if (k != "text" || !v.is_string()) return true;
         if (!first) arena.put("\n");
-        arena.put_json(v);
+        arena.put_json(v, cap);
         first = false;
         return false;
       });
-      return arena.since(off) < Arena::kMaxText;
+      return arena.since(off) < cap;
     });
   }
   return arena.close(off);
@@ -322,7 +323,7 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
     if (queued && prompt.is_string() && !prompt.body().starts_with("<")) {
       Event e;
       e.kind = EventKind::User;
-      e.text = add_content(arena, prompt);
+      e.text = add_content(arena, prompt, Arena::kWhole);
       if (!e.text.empty()) out.push_back(e);
     }
     return;
@@ -335,7 +336,7 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
     if (add && !queue_text.is_string()) return;
     Event e;
     e.kind = add ? EventKind::QueueAdd : EventKind::QueueTake;
-    if (queue_text.is_string()) e.text = arena.add_json(queue_text);
+    if (queue_text.is_string()) e.text = arena.add_json(queue_text, Arena::kWhole);
     out.push_back(e);
     return;
   }
@@ -389,7 +390,7 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
     if (had_result) return;
 
     Event e;
-    e.text = add_content(arena, content);
+    e.text = add_content(arena, content, Arena::kWhole);
     if (e.text.empty()) return;
     e.kind = is_meta ? EventKind::Meta : classify_user_text(arena, e.text);
     if (e.kind == EventKind::User) task_notification(arena, e);
@@ -417,10 +418,10 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
     Event e;
     if (bt == "text" && text.is_string() && !text.body().empty()) {
       e.kind = EventKind::Assistant;
-      e.text = arena.add_json(text);
+      e.text = arena.add_json(text, Arena::kWhole);
     } else if (bt == "thinking" && thinking.is_string() && !thinking.body().empty()) {
       e.kind = EventKind::Thinking;
-      e.text = arena.add_json(thinking);
+      e.text = arena.add_json(thinking, Arena::kWhole);
     } else if (bt == "tool_use" && name.body() == "SubagentHandback" && input.is_object()) {
       // A subagent's report to its caller: its answer, in markdown.
       js::Value report{};
@@ -430,7 +431,7 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
       });
       if (!report.is_string() || report.body().empty()) return true;
       e.kind = EventKind::Assistant;
-      e.text = arena.add_json(report);
+      e.text = arena.add_json(report, Arena::kWhole);
     } else if (bt == "tool_use") {
       e.kind = EventKind::ToolCall;
       e.name = name.is_string() ? arena.add_json(name) : arena.add("?");

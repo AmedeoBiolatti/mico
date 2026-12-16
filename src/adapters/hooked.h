@@ -23,14 +23,14 @@ void record_hooked_session(std::string_view agent, const std::string& path, cons
 bool hooked_session(std::string_view agent, long session_leader, int64_t since, std::string& path, std::string& id,
                     int64_t* at_ms = nullptr);
 
-// Writes `data` to `path`, its folders made, unless it holds that already.
 // True when a program named one of `names` (the base name of an argument
-// of its command line: node runs gemini as a script) runs in `cwd` outside
-// the process session `leader` leads: one started elsewhere, by mico or not.
-// An agent that holds no transcript open between writes cannot be told apart
-// from another by its files.
+// of its command line, as for an agent run as a script by node) runs in `cwd`
+// outside the process session `leader` leads: one started elsewhere, by mico
+// or not. An agent that holds no transcript open between writes cannot be told
+// apart from another by its files.
 bool agent_runs_in(const std::string& cwd, long leader, std::initializer_list<std::string_view> names);
 
+// Writes `data` to `path`, its folders made, unless it holds that already.
 bool keep_file(const std::string& path, std::string_view data);
 
 }  // namespace mico

@@ -128,21 +128,6 @@ bool trust_dialog(const Vt& vt, Menu& m) {
 
 }  // namespace
 
-std::string agy_status(const Vt& vt, std::string* kind) {
-  std::string_view s = vt.agent_status();
-  std::string state;
-  if (kind) kind->clear();
-  while (!s.empty()) {
-    const size_t colon = s.find(':');
-    const std::string_view field = s.substr(0, colon);
-    if (field.starts_with("state=")) state = std::string(field.substr(6));
-    else if (kind && field.starts_with("kind=")) *kind = std::string(field.substr(5));
-    if (colon == std::string_view::npos) break;
-    s.remove_prefix(colon + 1);
-  }
-  return state;
-}
-
 bool screen_awaits_agy_input(const Vt& vt) {
   Menu m;
   if (read_menu(vt, m, true)) return true;
@@ -176,7 +161,7 @@ bool parse_agy_permission_prompt(const Vt& vt, PermissionPrompt& out) {
 }
 
 bool AntigravityAdapter::busy(const Liveness& l) const {
-  const std::string state = agy_status(l.vt);
+  const std::string state = reported_state(l.vt);
   if (!state.empty()) return state == "working";
   // Not reported: its footer while a turn runs, when no choice waits.
   const int bottom = bottom_row(l.vt);
@@ -185,7 +170,7 @@ bool AntigravityAdapter::busy(const Liveness& l) const {
 
 bool AntigravityAdapter::awaits_input(const Vt& vt) const {
   std::string kind;
-  if (agy_status(vt, &kind) == "blocked" && (kind == "permission" || kind == "question")) return true;
+  if (reported_state(vt, &kind) == "blocked" && (kind == "permission" || kind == "question")) return true;
   return screen_awaits_agy_input(vt);
 }
 
