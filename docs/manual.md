@@ -5,19 +5,17 @@ every key, every tab, and why the code is shaped the way it is.
 
 A visibility and interaction layer over terminal coding agents. Not a harness:
 mico never touches a model API, never owns an agent loop, and never writes into
-`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`, or `~/.omp`, with two narrow
-exceptions: Claude's folder trust flag (see **New sessions in a new folder**
-below) and a Gemini CLI extension that only the sessions mico starts load (see
-**Agents** under Settings). If mico dies, your
-agents keep running. Supported agents: **Claude Code**, **Codex**, **Gemini
-CLI** (`gemini`), **Antigravity CLI** (`agy`), **pi**
+`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `~/.pi`, or `~/.omp`,
+with one narrow exception: Claude's folder trust flag (see **New sessions in a
+new folder** below). If mico dies, your
+agents keep running. Supported agents: **Claude Code**, **Codex**,
+**Antigravity CLI** (`agy`), **pi**
 (`@earendil-works/pi-coding-agent`), and **Oh My Pi** (`omp`) — pi and omp
 share one adapter, since omp is built on pi's engine and writes the same
 session format.
 
 Each agent's sessions are looked for where the agent itself keeps them:
-`$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `$GEMINI_CLI_HOME` (its `.gemini`),
-`~/.gemini/antigravity-cli` (agy),
+`$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `~/.gemini/antigravity-cli` (agy),
 `$PI_CODING_AGENT_DIR` (pi and omp), an
 omp profile (`$OMP_PROFILE`, `~/.omp/profiles/<name>/agent`) or omp's
 `$XDG_DATA_HOME/omp`, and the flat folder `$PI_CODING_AGENT_SESSION_DIR` or a
@@ -77,7 +75,7 @@ open. Typing or pasting directly in an agent's raw terminal also keeps it open.
 | `q` | detach — agents keep running (not while a raw pane has focus) |
 | `F2` | toggle raw ↔ chat for the focused agent |
 | `F3` | next pane · `F4` new Claude · `F5` new Codex · `F6` fork |
-| `F7` | new agent — pick `claude`, `codex`, `gemini`, `agy`, `pi`, `omp` or type any command, then pick the folder |
+| `F7` | new agent — pick `claude`, `codex`, `agy`, `pi`, `omp` or type any command, then pick the folder |
 | `ctrl-k` · `F12` | go to any chat, in any folder, by name (`F12` works over a raw pane too) |
 | `ctrl-g` | outline of the chat on screen: go to any message, edit, failure or question in it |
 | `alt-↑` / `alt-↓` | step to the previous / next message you wrote |
@@ -94,7 +92,7 @@ Testing hooks, so the TUI can be exercised without a tty:
 mico --dump [w h] [--project N --session N --density 0|1|2 --scroll N]
 mico --vt FILE [--dump w h]     replay captured pty bytes through the emulator
 mico --spawn 'CMD'              run any command as a pane (no adapter)
-mico --spawn-agent claude|codex|gemini|agy|pi|omp  start an agent at launch
+mico --spawn-agent claude|codex|agy|pi|omp  start an agent at launch
 mico --math 'TEX' out.png [--inline] [--cell W H]   draw one equation to a PNG
 mico --chart 'JSON' out.png [--cols N] [--cell W H]   draw one chart to a PNG
 ```
@@ -476,19 +474,6 @@ writer stays in that process session rather than the CLI's shared background
 server. Older versions receive no unsupported flag. An explicit `--remote`
 connection keeps its server choice; a server outside the local process session
 has only the raw terminal view.
-Gemini CLI takes `--session-id` too; its file is
-`chats/session-<time>-<first 8 of the id>.jsonl` in the project's folder under
-`~/.gemini/tmp`, matched by that suffix and the id inside. A fork is gemini's
-`--session-file <the original>`, which imports a copy under a new id: mico
-takes the new file that names the original in its "Imported session from"
-note. Gemini writes a message again, whole, each time it changes (its text,
-then its tool calls, then their results), and goes back with a `$rewindTo`
-record: mico reads only the newest copy of each message and drops what a
-rewind went back over. Its `/clear` and `/resume` start another session in the
-same process, which mico follows: mico's gemini extension (below) has a
-`SessionStart` hook that records, for each agent's terminal session, the
-transcript it is on. Without the hook (a folder gemini does not trust runs no
-hooks) mico follows a new file only when no other gemini runs in the folder.
 Antigravity CLI (`agy`) cannot be told the id to use, and makes a
 conversation only at its first prompt. Its transcript is
 `brain/<conversation id>/.system_generated/logs/transcript_full.jsonl` under
@@ -929,7 +914,7 @@ command.
 :folder          track another folder
 :outline         the chat's outline (Ctrl+G)
 :expand  :collapse   open or close every tool call in the chats on screen
-:claude [dir]    :codex [dir]   :gemini [dir]   :agy [dir]   :pi [dir]   :omp [dir]
+:claude [dir]    :codex [dir]   :agy [dir]   :pi [dir]   :omp [dir]
 :fork  :resume   act on the selected chat
 :commit <hash>   the chat that made a commit
 :blame <file>:<line>   the chat that last changed a line
@@ -1056,20 +1041,7 @@ line; a file from when each part was `on` or `off` still reads as it meant.
   pictures; elsewhere they are drawn in text.
 - **Agents:** the agent hints (the note on what mico draws, added to their
   system prompt) and the plot tool (mico's MCP server), off or on. These apply
-  to agents started from then on. Gemini CLI takes neither on its command
-line, nor from a settings file it does not own (its system settings must be
-root's), so mico installs a gemini extension, `mico`, in
-`~/.gemini/extensions/mico` (under `$GEMINI_CLI_HOME` when that is set) the
-first time it starts gemini. It is turned off everywhere in gemini's
-`extension-enablement.json`, so a gemini you run yourself never loads it, and
-mico turns it on for its own sessions with `-e mico,<your other extensions
-active in the folder>` (a command line that already names extensions gets
-`-e mico` added; `-e none` gets nothing). The extension runs `mico --mcp`,
-whose instructions carry the hints (gemini puts an MCP server's instructions
-in the model's context), with the plot tool when it is on and the hints as a
-resource when it is off; and the `SessionStart` hook above. gemini does not let
-an extension approve its own tools, so a plot asks once: "Allow tool for this
-session" answers it for the rest of the session. Antigravity CLI reads a
+  to agents started from then on. Antigravity CLI reads a
 workspace folder's `.agents/`, so mico writes nothing in
 `~/.gemini/antigravity-cli`: it keeps a folder of its own,
 `$XDG_STATE_HOME/mico/agy/workspace-<hash>`, adds it to the session with
@@ -1367,10 +1339,13 @@ toggles a row, shift-click extends.
 
 ### Subagents
 
-Subagents' runs (omp's `task`, Claude's `Agent`) are not in the chat list:
-each belongs to the chat of the session that started it, and opens from
-there. An omp run resumed on its own is a running agent like any other, and
-listed while it runs.
+Subagents' runs (omp's `task`, Claude's `Agent`, agy's `invoke_subagent`) are
+not in the chat list: each belongs to the chat of the session that started
+it, and opens from there. An omp run resumed on its own is a running agent
+like any other, and listed while it runs. agy keeps a subagent as a
+conversation of its own; mico finds it from the step output agy saves for the
+call (`.system_generated/steps/<n>/output.txt`, its `conversationId`) and
+from the parent's `.system_generated/subagents/`, which gives its role.
 
 In the session's chat, the call that started them stays in view at every
 density but Minimal, even when the rest of the turn's steps fold away, with a
@@ -1378,8 +1353,12 @@ row for each subagent under it: its name and the agent it runs as (`↳
 MarketReview  reviewer`), a spinner while it runs. A click on one opens its
 chat. What passes between the agents is drawn as messages rather than as
 tool output or as turns of yours: a session's message to a subagent (omp's
-`<irc>` envelope), a subagent's message back, and an omp subagent's result
-when it finishes (`✉ MarketReview · completed · 4m49s`, then its report).
+`<irc>` envelope, agy's message from another conversation), a subagent's
+message back, and an omp subagent's result when it finishes (`✉ MarketReview
+· completed · 4m49s`, then its report). A background command's news is one
+line: omp's job finishing as its details say (`Background job bash-3
+completed: make · 1m 05s`, failed only when the job did) and its watched output
+matching a pattern, agy's task still running or finished with its exit code.
 Each is shown whole up to eight lines, at every density but Minimal, which
 keeps the conversation alone; a click opens a longer one. omp's
 `write` to `agent://<name>` reads as `→ <name>: <message>`.
@@ -1671,11 +1650,16 @@ their output, and injected reminders as *user* messages; on this machine that
 was 8 of 28 apparent user rows. Command output and bare reminders are demoted to
 machinery, a slash-command collapses to the one line it was (`/model`), and a
 reminder injected into a real turn is stripped out of it.
-omp keeps its own notices in `custom_message` records and marks the ones it
-displays: a background job finishing and a message from another agent each
-become a one-line notice, a collab guest's prompt is a user turn, and the
-reminders it hides stay hidden. Its `compaction` records are a divider, as
-claude's and codex's are.
+omp keeps its own notices in `custom_message` records (or, lately, messages
+with role `custom`) and marks the ones it displays: a background job finishing
+and a message from another agent each become a one-line notice, a collab
+guest's prompt is a user turn, and the reminders it hides stay hidden. Its
+`compaction` records are a divider, as claude's and codex's are, and a turn
+that ended on an error (`403 …`) shows it. The `changes.jsonl` omp keeps
+beside a session's subagent runs is no run. agy's notes to the model are
+sorted by who sent them: another conversation's is its message, a background
+task's or the system's is one line, and a compaction (agy's `CHECKPOINT`) is a
+divider.
 When codex rolls back turns (backtracking to edit an earlier message), they
 stay in its rollout but not in the conversation, and mico leaves them out the
 same way: a one-line "Rolled back 2 turns" notice takes their place, and an
@@ -1685,6 +1669,11 @@ Codex sometimes stops writing a record partway and writes the whole record
 again on the next line. A line that opens a record and never closes it holds
 nothing complete, so mico skips it rather than warning that it cannot display
 it; a line that is not a record at all is still shown as malformed.
+
+**Long messages.** A message is shown whole, however long: a prompt you
+pasted a log into, a long answer, thinking (at Full density), another agent's
+message once opened. Only a tool's output is cut: three lines until you open
+it, then the first two hundred rows, ending in `… N more lines`.
 
 **Answers and the work before them.** What an agent writes between its tool
 calls ("Let me check the tests first") and what it answers at the end look
@@ -1783,8 +1772,13 @@ line shows above its input box, or while its transcript has a turn open
 moments that line is off screen; typing into it or its startup redraws are
 not work. It needs you when a dialog (a command to approve, the folder trust
 question) has taken its input box's place, not when its reply happens to ask
-something. Other agents currently use recent terminal output to estimate
-activity.
+something. omp and agy say it themselves: each reports working, blocked on
+you or idle with an OSC 7501 sequence (omp by default, agy with
+`AGY_CLI_OSC7501=on`, which mico sets), and mico goes by that report while
+there is one. Without it, omp needs you only when a list with its `❯` cursor
+shows near the bottom: the `❯` that heads its finished tool calls, or a reply
+that happens to ask "(y/n)", is not one. Other agents currently use recent
+terminal output to estimate activity.
 
 The right side of the activity row shows elapsed time for the current thinking
 phase or tool call (`8s`, `1m 05s`, `1h 02m 03s`). A new tool call resets it,
@@ -1824,7 +1818,15 @@ rules) or status bar (omp's), under the user's message or a tool's box, each
 in a background of its own, or the grey italic of thinking. Claude draws a
 thinking block that has text in it as a reply line over the tool it leads to;
 that text is in the transcript as thinking, which holds it just as a reply
-does, so it is not drawn a second time under the chat. `Esc` in the chat prompt still
+does, so it is not drawn a second time under the chat. Codex's dim
+`Worked for 6s • 12:17 PM` under a finished reply is its footer, not part of
+the reply. pi and omp write their transcript file only once the first reply
+is complete; until then the chat shows the messages you sent, as your turns,
+with the reply being written under them, and the transcript takes over as soon
+as it exists. A transcript is watched (inotify) as well as read on each frame:
+a block the agent writes wakes mico at once, not at its next tick (120 ms
+while the agent works, a second when it is idle). Antigravity's reply is not
+read off its screen yet: its chat shows a reply when the transcript step lands. `Esc` in the chat prompt still
 reaches the agent, because interrupting has to keep working when the agent's
 own "esc to interrupt" hint is not the thing on screen. This is why both planes are always running even though only one
 is painted.

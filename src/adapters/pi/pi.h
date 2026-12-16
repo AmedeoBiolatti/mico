@@ -115,6 +115,13 @@ class OmpAdapter final : public PiFamilyAdapter {
   ChipControl chip_control(std::string_view key) const override;
   bool resumes_subagents() const override { return true; }
 
+  // screen.cpp: omp reports itself over OSC 7501 — working, blocked on a
+  // dialog, idle — and that is read first; its screen when it has said
+  // nothing (an omp with programStatus off, or one mico took over from
+  // another daemon, until it next reports).
+  bool busy(const Liveness& l) const override;
+  bool awaits_input(const Vt& vt) const override;
+
   // background.cpp
   void read_background(std::string_view raw, uint64_t offset, BackgroundTasks& t) const override;
 
@@ -126,6 +133,13 @@ class OmpAdapter final : public PiFamilyAdapter {
   bool find_transcript(const TranscriptQuery& q, FoundTranscript& out) const override;
   bool find_replacement_transcript(const TranscriptQuery& q, FoundTranscript& out) const override;
 };
+
+// omp's screen read for a dialog, for when it has not said: a list whose
+// focused row is led by its cursor ("❯ ") at the left edge or just inside a
+// box's left border, with an option unfocused beside it. omp's chat leads a
+// finished bash call with the same glyph ("❯ Title" in its box's top border or
+// a column in) and an eval with ▶: neither is a list.
+bool screen_awaits_omp_input(const Vt& vt);
 
 // The files an edit script touches: omp's "[path#hash]" headers, or
 // apply_patch's "*** Update File: path" and its kin, joined by ", ". Empty for

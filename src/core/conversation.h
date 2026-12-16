@@ -199,7 +199,7 @@ class Conversation {
   void find_rewinds(size_t a, size_t b);
   // The copies among lines [a, b) that newer ones replace, and the records a
   // rewind to a record drops: byte ranges into `drops`.
-  void find_copies(size_t a, size_t b, std::vector<std::pair<uint64_t, uint64_t>>& drops);
+  void find_key_rewinds(size_t a, size_t b, std::vector<std::pair<uint64_t, uint64_t>>& drops);
   // Leaves byte ranges out of the window from now on.
   void add_drops(std::vector<std::pair<uint64_t, uint64_t>>& drops);
   // Where the turns the rewind on the line at byte `marker` drops begin:
@@ -231,12 +231,6 @@ class Conversation {
   std::vector<std::pair<uint64_t, uint64_t>> dropped_;
   std::unordered_map<uint64_t, uint64_t> rewinds_;
   bool rewound_ = false;
-  // Adapter::rewrites_records(): each record's first line and its newest, by
-  // byte, as far as the file is indexed.
-  struct Copies {
-    uint64_t first = 0, newest = 0, newest_end = 0;
-  };
-  std::unordered_map<uint64_t, Copies> records_;
   // Adapter::key_rewinds(): each keyed line's key, by byte, as far as the
   // file is indexed.
   std::map<uint64_t, uint64_t> keyed_;

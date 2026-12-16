@@ -601,6 +601,11 @@ unsigned Workspace::service(bool usage_wanted) {
     logs::Doing doing("pumping session", s->crumb());
     if (s->pump()) changed |= kSessions;
   }
+  watched_.clear();
+  for (const auto& s : live_)
+    if (!s->transcript().empty() && !s->exited()) watched_.push_back(s->transcript());
+  transcripts_.watch(watched_);
+  if (transcripts_.drain()) changed |= kSessions;
   if (remember_running_) note_running();
   watch_memory();
   for (auto& s : live_) {
@@ -681,6 +686,7 @@ int Workspace::idle_timeout_ms(bool usage_wanted) const {
 
 void Workspace::collect_fds(std::vector<int>& out) const {
   for (const auto& s : live_) out.push_back(s->pty().fd());
+  if (transcripts_.fd() >= 0) out.push_back(transcripts_.fd());
   side_threads_.collect_fds(out);
 }
 

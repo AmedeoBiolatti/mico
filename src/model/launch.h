@@ -34,8 +34,8 @@ struct LaunchExtras {
   // mico's tools as an extension file, for an agent that loads those rather
   // than MCP servers (pi, omp): set with mcp_exe, empty without it.
   std::string tool_extension;
-  // mico itself, whatever is on: for an agent that reports back to it (a
-  // gemini hook naming the session it is on). Empty when it is not known.
+  // mico itself, whatever is on: for an agent that reports back to it (agy's
+  // hook naming the conversation it is on). Empty when it is not known.
   std::string mico_exe;
 };
 

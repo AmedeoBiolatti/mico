@@ -221,11 +221,82 @@ std::string agy_conversation_of(std::string_view transcript) {
   return std::string(transcript.substr(from, end == std::string_view::npos ? std::string_view::npos : end - from));
 }
 
+// invoke_subagent's result names the conversation it made, and agy keeps each
+// step's output beside the transcript: steps/<n>/output.txt. The subagent's
+// transcript is its conversation's, in the same brain/ folder; its role and
+// its type name it.
+void AntigravityAdapter::call_subagents(const std::string& path, std::string_view line, uint64_t tool_id,
+                                        std::vector<SubagentRun>& out) const {
+  if (line.find("\"invoke_subagent\"") == std::string_view::npos) return;
+  const size_t logs = path.rfind("/.system_generated/logs/");
+  const size_t brain = path.rfind("/brain/", logs);
+  if (logs == std::string::npos || brain == std::string::npos) return;
+  AgyStep s;
+  if (!read_agy_step(line, s)) return;
+  int nth = 0;
+  for_each_agy_call(s.tool_calls, [&](const AgyCall& c) {
+    const int at = nth++;
+    if (c.name != "invoke_subagent" || agy_call_id(s.index, at) != tool_id) return;
+    std::string buf;
+    const std::string output = path.substr(0, logs) + "/.system_generated/steps/" + std::to_string(s.index + 1 + at) +
+                               "/output.txt";
+    const std::string_view said = fs::read_prefix(output, 4 << 10, buf);
+    const size_t key = said.find("\"conversationId\":");
+    if (key == std::string_view::npos) return;
+    const size_t open = said.find('"', key + 17);
+    if (open == std::string_view::npos) return;
+    const std::string_view id = said.substr(open + 1, 36);
+    if (!agy_conversation_id(id)) return;
+    SubagentRun r;
+    r.id = std::string(id);
+    const auto arg = [&](std::string_view k) {
+      std::string v;
+      js::scan_object(c.args.raw, [&](std::string_view key, const js::Value& value) {
+        if (key == k && value.is_string()) js::unescape_append(value.body(), v);
+        return key != k;
+      });
+      return v;
+    };
+    r.name = c.args.is_object() ? arg("Role") : std::string();
+    if (r.name.empty()) r.name = "subagent " + r.id.substr(0, 8);
+    r.kind = c.args.is_object() ? arg("TypeName") : std::string();
+    r.path = path.substr(0, brain + 7) + r.id + std::string(kLogs);
+    out.push_back(std::move(r));
+  });
+}
+
 void AntigravityAdapter::list_sessions(const std::function<void(SessionRef&&)>& add) const {
   const auto history = read_history();
   std::unordered_map<std::string, std::string> cached;
   bool cached_read = false;
+  // A subagent's conversation has no folder of its own: agy records it in its
+  // parent's, .system_generated/subagents/<id>.json, with its role. It is
+  // listed under its parent, in the parent's folder.
+  struct Child {
+    std::string parent, role;
+  };
+  std::unordered_map<std::string, Child> children;
+  std::vector<SessionRef> listed;
+  std::unordered_map<std::string, size_t> index;  // into `listed`, by conversation
+  std::vector<SessionRef> orphans;
+  std::string buf;
   for_each_transcript([&](const std::string& conv, const std::string& path) {
+    const std::string subagents = agy_dir() + "/brain/" + conv + "/.system_generated/subagents";
+    fs::list_dir(subagents, false, [&](const std::string& name) {
+      if (!name.ends_with(".json")) return;
+      const std::string child = name.substr(0, name.size() - 5);
+      if (!agy_conversation_id(child)) return;
+      std::string role;
+      js::scan_object(read_up_to(subagents + "/" + name, 16u << 10, buf), [&](std::string_view k, const js::Value& v) {
+        if (k != "subagentDescriptor" || !v.is_object()) return true;
+        js::scan_object(v.raw, [&](std::string_view dk, const js::Value& dv) {
+          if (dk == "role" && dv.is_string()) role = unescape(dv.body());
+          return true;
+        });
+        return false;
+      });
+      children[child] = Child{conv, std::move(role)};
+    });
     SessionRef s;
     s.agent = id();
     s.id = conv;
@@ -236,14 +307,38 @@ void AntigravityAdapter::list_sessions(const std::function<void(SessionRef&&)>& 
       if (!cached_read) cached = read_cached_folders(), cached_read = true;
       if (auto c = cached.find(conv); c != cached.end()) s.cwd = c->second;
     }
-    // Neither: a subagent's conversation, which its parent's chat shows.
-    if (s.cwd.empty()) return;
     s.mtime = fs::mtime(s.path, &s.bytes);
     s.title = annotated_title(conv);
     if (s.title.empty()) s.title = first_prompt(path);
     if (s.title.empty() && h != history.end()) s.title = text::oneline(h->second.first, 200);
-    add(std::move(s));
+    if (s.cwd.empty()) {
+      orphans.push_back(std::move(s));
+      return;
+    }
+    index.emplace(conv, listed.size());
+    listed.push_back(std::move(s));
   });
+  // Under their parents, a subagent's own subagents too; one whose parent is
+  // not known is left out, as before.
+  for (bool placed = true; placed && !orphans.empty();) {
+    placed = false;
+    std::erase_if(orphans, [&](SessionRef& s) {
+      const auto c = children.find(s.id);
+      if (c == children.end()) return true;
+      const auto p = index.find(c->second.parent);
+      if (p == index.end()) return false;
+      const SessionRef& parent = listed[p->second];
+      s.cwd = parent.cwd;
+      s.parent = parent.path;
+      s.subagent = c->second.role.empty() ? "subagent " + s.id.substr(0, 8) : c->second.role;
+      s.title = "\xE2\x86\xB3 " + s.subagent + (parent.title.empty() ? std::string() : " \xC2\xB7 " + parent.title);
+      index.emplace(s.id, listed.size());
+      listed.push_back(std::move(s));
+      placed = true;
+      return true;
+    });
+  }
+  for (SessionRef& s : listed) add(std::move(s));
 }
 
 void AntigravityAdapter::prepare(Launch& l, const LaunchExtras& x) const {

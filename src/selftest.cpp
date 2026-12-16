@@ -17,6 +17,7 @@
 
 #include "adapters/adapters.h"
 #include "base/fs.h"
+#include "base/watch.h"
 #include "adapters/claude/claude.h"
 #include "adapters/codex/codex.h"
 #include "adapters/pi/form.h"
@@ -24,7 +25,6 @@
 #include "adapters/pi/pi.h"
 #include "adapters/antigravity/antigravity.h"
 #include "base/time.h"
-#include "adapters/gemini/gemini.h"
 #include "core/answers.h"
 #include "adapters/screen.h"
 #include "base/json.h"
@@ -234,8 +234,8 @@ js::Value member(std::string_view obj, std::string_view key) {
 // awkward cases get pinned down here rather than discovered as corrupted chat.
 namespace {
 
-// A screen of plain rows, as a tmux capture of gemini's is without its colors.
-void gemini_screen(Vt& v, std::initializer_list<std::string_view> rows) {
+// A screen of plain rows, as a tmux capture is without its colors.
+void plain_screen(Vt& v, std::initializer_list<std::string_view> rows) {
   v.resize(100, 30);
   std::string all;
   for (size_t i = 0; i < 30 - rows.size(); i++) all += "\r\n";
@@ -246,194 +246,6 @@ void gemini_screen(Vt& v, std::initializer_list<std::string_view> rows) {
     all += r;
   }
   v.write(all);
-}
-
-std::string gemini_rule(const char* glyph) {
-  std::string s;
-  for (int i = 0; i < 100; i++) s += glyph;
-  return s;
-}
-
-// Gemini CLI: its transcript, which writes a message again whole each time it
-// changes, and its screens.
-void gemini_selftest() {
-  const Adapter& g = gemini_adapter();
-  check(adapter_for("gemini") == &g, "gemini: found by its command");
-  Arena a;
-  std::vector<Event> ev;
-
-  // What only the model sees is not the conversation: the session's opening
-  // context, and the tool responses gemini sends back as the user's.
-  g.parse(R"({"id":"u0","timestamp":"t","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI."}]})", a, ev);
-  g.parse(R"({"id":"u1","timestamp":"t","type":"user","content":[{"functionResponse":{"id":"c1","name":"x","response":{"output":"y"}}}]})", a, ev);
-  g.parse(R"({"sessionId":"s","projectHash":"h","startTime":"t","lastUpdated":"t","kind":"main"})", a, ev);
-  g.parse(R"({"$set":{"lastUpdated":"t"}})", a, ev);
-  check(ev.empty(), "gemini: context, tool responses and metadata draw nothing");
-
-  g.parse(R"({"id":"u2","timestamp":"t","type":"user","content":[{"text":"@a.txt look"},{"text":"\n--- a.txt ---\nbody"}],"displayContent":[{"text":"@a.txt look"}]})", a, ev);
-  check(ev.size() == 1 && ev[0].kind == EventKind::User && a.view(ev[0].text) == "@a.txt look",
-        "gemini: a prompt reads as the user typed it, not as expanded");
-
-  ev.clear();
-  g.parse(R"({"id":"m1","timestamp":"t","type":"gemini","content":"Listing.","thoughts":[{"subject":"Plan","description":"look first","timestamp":"t"}],)"
-          R"("toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls","description":"List"},"status":"success","timestamp":"t",)"
-          R"("result":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"<untrusted_context>\nOutput: README\n</untrusted_context>"}}}],)"
-          R"("resultDisplay":[[{"text":"README     ","bold":false}],[{"text":"","bold":false}]]}],"model":"gemini-x","tokens":{"input":10,"output":2,"cached":4,"thoughts":1,"tool":0,"total":13}})", a, ev);
-  check(ev.size() == 4 && ev[0].kind == EventKind::Thinking && ev[1].kind == EventKind::Assistant &&
-            ev[2].kind == EventKind::ToolCall && ev[3].kind == EventKind::ToolResult,
-        "gemini: thinking, text, a call and its result from one message");
-  if (ev.size() == 4) {
-    check_str(a.view(ev[2].summary), "ls", "gemini: a shell call shows its command");
-    check_str(a.view(ev[3].text), "README", "gemini: a command's output is what its terminal showed");
-    check(ev[2].tool_id == ev[3].tool_id && ev[3].ok, "gemini: the result is its call's");
-  }
-
-  ev.clear();
-  g.parse(R"({"id":"m2","timestamp":"t","type":"gemini","content":"","toolCalls":[{"id":"c2","name":"replace","args":{"file_path":"a.txt","old_string":"beta","new_string":"gamma"},"status":"success","timestamp":"t",)"
-          R"("resultDisplay":{"fileDiff":"Index: a.txt\n===\n--- a.txt\tCurrent\n+++ a.txt\tProposed\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n","fileName":"a.txt","filePath":"/w/a.txt","isNewFile":false}}]})", a, ev);
-  check(ev.size() == 2 && ev[1].kind == EventKind::ToolResult &&
-            a.view(ev[1].detail) == "@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma",
-        "gemini: an edit's result carries its diff, headers off");
-  check(classify_tool("replace", "a.txt", nullptr, nullptr) == ToolKind::Edit &&
-            classify_tool("run_shell_command", "cmake --build build", nullptr, nullptr) == ToolKind::Build,
-        "gemini: its tools classify as edits and commands");
-
-  ev.clear();
-  g.parse(R"({"id":"m3","timestamp":"t","type":"gemini","content":"","toolCalls":[{"id":"c3","name":"ask_user","args":{"questions":[{"question":"Which?","header":"Pick","type":"choice","options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]},)"
-          R"("status":"success","timestamp":"t","result":[{"functionResponse":{"id":"c3","name":"ask_user","response":{"output":"{\"answers\":{\"0\":\"B\"}}"}}}],"resultDisplay":"**User answered:**"}]})", a, ev);
-  check(ev.size() == 2 && ev[0].kind == EventKind::Question && a.view(ev[1].text).find("\"Which?\"=\"B\"") != std::string_view::npos,
-        "gemini: ask_user is a question card, answered as claude's are");
-
-  // Each copy of a message replaces the one before; a rewind drops what came
-  // after the message it goes back to.
-  {
-    char tmpl[] = "/tmp/mico-selftest-gemini-XXXXXX";
-    if (mkdtemp(tmpl)) {
-      const std::string path = std::string(tmpl) + "/session-x.jsonl";
-      const std::string lines =
-          R"({"sessionId":"s","projectHash":"h","startTime":"t","lastUpdated":"t","kind":"main"})" "\n"
-          R"({"id":"u1","timestamp":"t","type":"user","content":[{"text":"first"}]})" "\n"
-          R"({"id":"m1","timestamp":"t","type":"gemini","content":"One."})" "\n"
-          R"({"id":"m1","timestamp":"t","type":"gemini","content":"One.","toolCalls":[{"id":"c1","name":"read_file","args":{"file_path":"a"},"status":"scheduled","timestamp":"t"}]})" "\n"
-          R"({"id":"m1","timestamp":"t","type":"gemini","content":"One.","toolCalls":[{"id":"c1","name":"read_file","args":{"file_path":"a"},"status":"success","timestamp":"t","resultDisplay":"read"}]})" "\n"
-          R"({"id":"u2","timestamp":"t","type":"user","content":[{"text":"second"}]})" "\n"
-          R"({"id":"m2","timestamp":"t","type":"gemini","content":"Two."})" "\n"
-          R"({"$rewindTo":"u2"})" "\n"
-          R"({"id":"u3","timestamp":"t","type":"user","content":[{"text":"third"}]})" "\n";
-      if (FILE* f = fopen(path.c_str(), "wb")) {
-        fwrite(lines.data(), 1, lines.size(), f);
-        fclose(f);
-      }
-      Conversation c;
-      check(c.open(path, &g), "gemini: a transcript opens");
-      c.grow_backwards(100);
-      int users = 0, calls = 0, results = 0, texts = 0;
-      std::string said;
-      for (const Event& e : c.events()) {
-        if (e.kind == EventKind::User) {
-          users++;
-          said += std::string(c.arena().view(e.text)) + ";";
-        }
-        calls += e.kind == EventKind::ToolCall;
-        results += e.kind == EventKind::ToolResult;
-        texts += e.kind == EventKind::Assistant;
-      }
-      check(texts == 1 && calls == 1 && results == 1, "gemini: a message written three times shows once, as it ended");
-      check(users == 2 && said == "first;third;", "gemini: a rewind drops the turns after where it went back to");
-      unlink(path.c_str());
-      rmdir(tmpl);
-    }
-  }
-
-  // mico's extension: off everywhere in gemini's own rules, the user's kept;
-  // on only where mico names it.
-  {
-    std::string out;
-    check(with_extension_disabled("", out) && out == R"({"mico":{"overrides":["!/*"]}})",
-          "gemini extension: turned off in a new enablement file");
-    check(with_extension_disabled(R"({"theirs":{"overrides":["/w/*"]},"mico":{"overrides":["/x/"]}})", out) &&
-              out == R"({"theirs":{"overrides":["/w/*"]},"mico":{"overrides":["!/*"]}})",
-          "gemini extension: turned off again, the others' rules kept");
-    check(!with_extension_disabled("// note\n{}", out), "gemini extension: an enablement file mico cannot read is left alone");
-    const std::string rules = R"({"a":{"overrides":["!/w/*"]},"b":{"overrides":["!/*","/w/p/"]},"mico":{"overrides":["!/*"]}})";
-    check(!gemini_extension_enabled(rules, "a", "/w/p") && gemini_extension_enabled(rules, "a", "/wx/p") &&
-              gemini_extension_enabled(rules, "b", "/w/p") && !gemini_extension_enabled(rules, "b", "/w/p/q") &&
-              gemini_extension_enabled(rules, "c", "/w") && !gemini_extension_enabled(rules, "mico", "/"),
-          "gemini extension: enablement rules read as gemini reads them");
-    // A server with the tools off offers the hints as a resource: gemini
-    // refuses one that offers nothing.
-    setenv("MICO_MCP_TOOLS", "0", 1);
-    const std::string init = mcp_handle(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})", "/tmp");
-    const std::string tools = mcp_handle(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})", "/tmp");
-    const std::string res = mcp_handle(R"({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mico://hints"}})", "/tmp");
-    unsetenv("MICO_MCP_TOOLS");
-    check(init.find("\"resources\"") != std::string::npos && init.find("\"tools\"") == std::string::npos &&
-              tools.find("\"tools\":[]") != std::string::npos && res.find("\"text\":") != std::string::npos,
-          "mico --mcp: its tools off, the hints come as a resource");
-  }
-
-  // Screens: working, a permission, a question, the folder trust dialog.
-  const std::string top = gemini_rule("\xE2\x96\x84"), bottom = gemini_rule("\xE2\x96\x80");
-  {
-    Vt v;
-    gemini_screen(v, {"\xE2\x9C\xA6 Let me check.", "", " \xE2\xA0\xB4 Thinking... (esc to cancel, 1s)        ? for shortcuts",
-                      std::string(80, '-'), " Shift+Tab to accept edits", top, " >   Type your message or @path/to/file", bottom,
-                      " workspace (/directory)        sandbox       /model"});
-    check(screen_shows_gemini_activity(v), "gemini: the working line is activity");
-    check(g.input_ready(v) && !g.awaits_input(v), "gemini: its input box takes input while it works");
-    check(g.screen_reply(v) == "Let me check.", "gemini: the reply being written is read off the screen");
-    Vt idle;
-    gemini_screen(idle, {"\xE2\x9C\xA6 Done.", "", "                       ? for shortcuts", std::string(80, '-'),
-                         " Shift+Tab to accept edits", top, " >   Type your message or @path/to/file", bottom, " workspace"});
-    check(!screen_shows_gemini_activity(idle) && g.input_ready(idle), "gemini: idle at its input box");
-  }
-  {
-    Vt v;
-    gemini_screen(v, {"\xE2\x95\xAD" + std::string(40, '-') + "\xE2\x95\xAE",
-                      "\xE2\x94\x82 ? Shell  sleep 8; echo hello            \xE2\x94\x82",
-                      "\xE2\x94\x82 \xE2\x95\xAD" + std::string(30, '-') + "\xE2\x95\xAE \xE2\x94\x82",
-                      "\xE2\x94\x82 \xE2\x94\x82 sleep 8; echo hello  \xE2\x94\x82 \xE2\x94\x82",
-                      "\xE2\x94\x82 \xE2\x95\xB0" + std::string(30, '-') + "\xE2\x95\xAF \xE2\x94\x82",
-                      "\xE2\x94\x82 Allow execution of [Shell]?            \xE2\x94\x82",
-                      "\xE2\x94\x82                                        \xE2\x94\x82",
-                      "\xE2\x94\x82 \xE2\x97\x8F 1. Allow once                     \xE2\x94\x82",
-                      "\xE2\x94\x82   2. Allow for this session          \xE2\x94\x82",
-                      "\xE2\x94\x82   3. No, suggest changes (esc)       \xE2\x94\x82",
-                      "\xE2\x95\xB0" + std::string(40, '-') + "\xE2\x95\xAF"});
-    PermissionPrompt p;
-    check(g.permission_prompt(v, p), "gemini: a tool waiting to be allowed is a permission prompt");
-    check(p.question == "Allow execution of [Shell]?" && p.options.size() == 3 && p.cursor == 0 &&
-              p.options[2] == "No, suggest changes",
-          "gemini: the permission's question and choices, keys left off");
-    check(p.title.size() == 1 && p.title[0] == "Shell  sleep 8; echo hello", "gemini: the permission's heading, once");
-    check(g.awaits_input(v) && !g.input_ready(v) && !screen_shows_gemini_activity(v), "gemini: a dialog waits for you");
-  }
-  {
-    Vt v;
-    gemini_screen(v, {"\xE2\x94\x82 Answer Questions                       \xE2\x94\x82",
-                      "\xE2\x94\x82 Which color?                           \xE2\x94\x82",
-                      "\xE2\x94\x82                                        \xE2\x94\x82",
-                      "\xE2\x94\x82 \xE2\x97\x8F 1.  Red                           \xE2\x94\x82",
-                      "\xE2\x94\x82       warm                             \xE2\x94\x82",
-                      "\xE2\x94\x82   2.  Blue                           \xE2\x94\x82",
-                      "\xE2\x94\x82       cool                             \xE2\x94\x82",
-                      "\xE2\x94\x82   3.  Enter a custom value           \xE2\x94\x82",
-                      "\xE2\x94\x82                                        \xE2\x94\x82",
-                      "\xE2\x94\x82 Enter to select \xC2\xB7 \xE2\x86\x91/\xE2\x86\x93 to navigate  \xE2\x94\x82"});
-    PermissionPrompt p;
-    check(g.awaits_input(v) && !g.permission_prompt(v, p), "gemini: a question waits for you, and asks no permission");
-  }
-  {
-    Vt v;
-    gemini_screen(v, {"\xE2\x94\x82 Do you trust the files in this folder?  \xE2\x94\x82",
-                      "\xE2\x94\x82                                        \xE2\x94\x82",
-                      "\xE2\x94\x82 \xE2\x97\x8F 1. Trust folder (proj)          \xE2\x94\x82",
-                      "\xE2\x94\x82   2. Trust parent folder (src)     \xE2\x94\x82",
-                      "\xE2\x94\x82   3. Don't trust                   \xE2\x94\x82"});
-    bool confirms = false;
-    check(g.startup_prompt(v) && g.startup_answer(v, &confirms) == "\r" && confirms,
-          "gemini: the folder trust question is answered: this folder");
-  }
 }
 
 // Antigravity CLI: its steps, a rewind (a step number met again), and its
@@ -475,6 +287,40 @@ void agy_selftest() {
   g.parse(R"({"step_index":9,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=system priority=MESSAGE_PRIORITY_HIGH content=Quota low.\nSave work.\n</SYSTEM_MESSAGE>"})", a, ev);
   check(ev.size() == 1 && ev[0].kind == EventKind::Notice && a.view(ev[0].text) == "Quota low.\nSave work.",
         "agy: a note to the model shows what it says, unwrapped");
+  // Other agents' messages are theirs; a background command's news is one line.
+  ev.clear();
+  g.parse(R"({"step_index":10,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=ae9ce05c-61cb-4dfa-b0c8-9893f4bfecb3 priority=MESSAGE_PRIORITY_HIGH content=# Review\nAll good.\n</SYSTEM_MESSAGE>"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::Peer && a.view(ev[0].name) == "agent ae9ce05c" &&
+            a.view(ev[0].text) == "# Review\nAll good.",
+        "agy: a subagent's message is a message from it");
+  ev.clear();
+  g.parse(R"({"step_index":11,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=84db295a-fd39-4229-b87c-c616f542881c/task-34 priority=MESSAGE_PRIORITY_HIGH content=Task id \"84db295a-fd39-4229-b87c-c616f542881c/task-34\" finished with result:\nDuration: 2m42s\nCommand exited with code 2.\n\nCommand output:\nfailed: x\n</SYSTEM_MESSAGE>"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::TaskStatus && !ev[0].ok &&
+            a.view(ev[0].text) == "Background task task-34 finished \xC2\xB7 2m42s \xC2\xB7 exit 2",
+        "agy: a background command finishing is one line, failed by its exit code");
+  ev.clear();
+  g.parse(R"({"step_index":12,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=84db295a-fd39-4229-b87c-c616f542881c/task-34 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: make\n</SYSTEM_MESSAGE>"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::TaskStatus && ev[0].ok &&
+            a.view(ev[0].text) == "Background command is still running after 60s: make",
+        "agy: a background command still running is news, not a failure");
+  ev.clear();
+  g.parse(R"({"step_index":12,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=system priority=MESSAGE_PRIORITY_HIGH content=Subagent f990194b-b928-412e-b279-b43b8a516fcd has gone idle. This was the subagent's most recent response:\n# Report\n</SYSTEM_MESSAGE>"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::TaskStatus &&
+            a.view(ev[0].text) == "Subagent f990194b-b928-412e-b279-b43b8a516fcd has gone idle.",
+        "agy: a subagent gone idle is one line");
+  ev.clear();
+  g.parse(R"({"step_index":13,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"t","content":"Tool is running as a background task with task id: x/task-34"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::ToolResult && ev[0].ok, "agy: a call sent to the background did not fail");
+  ev.clear();
+  g.parse(R"({"step_index":14,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"t","content":"# Resuming from a compaction\n\nlong"})", a, ev);
+  check(ev.size() == 1 && ev[0].kind == EventKind::Notice && a.view(ev[0].text) == "Conversation compacted",
+        "agy: a compaction is a notice");
+  ev.clear();
+  g.parse(R"({"step_index":15,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"Read"},{"status":"in_progress","title":"Fix the bug"},{"status":"pending","title":"Test"}]}},{"name":"manage_task","args":{"Action":"status","TaskId":"84db295a-fd39-4229-b87c-c616f542881c/task-34"}}]})", a, ev);
+  check(ev.size() == 2 && a.view(ev[0].summary) == "1/3 done \xC2\xB7 Fix the bug" &&
+            a.view(ev[0].detail).starts_with("\xE2\x9C\x93 Read\n\xE2\x97\x90 Fix the bug\n") &&
+            a.view(ev[1].summary) == "status task-34",
+        "agy: a plan shows how far it is; a task call names its task");
   check(classify_tool("run_command", "ls", nullptr) != ToolKind::Other && classify_tool("edit_file", "", nullptr) == ToolKind::Edit &&
             classify_tool("ask_question", "", nullptr) == ToolKind::Wait,
         "agy: its tools classify");
@@ -489,6 +335,55 @@ void agy_selftest() {
   }
   check(g.record_key(R"({"step_index":12,"type":"GENERIC"})") == 13 && g.record_key("{}") == 0,
         "agy: a step's key is its number");
+
+  // invoke_subagent: the conversation it made, and so the subagent's chat,
+  // from the step's output agy keeps; listed under its parent.
+  {
+    char tmpl[] = "/tmp/mico-selftest-agyhome-XXXXXX";
+    if (mkdtemp(tmpl)) {
+      const char* had = getenv("HOME");
+      const std::string saved = had ? had : "";
+      setenv("HOME", tmpl, 1);
+      const std::string parent = "11111111-2222-3333-4444-555555555555",
+                        child = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+      const std::string brain = std::string(tmpl) + "/.gemini/antigravity-cli/brain/";
+      const std::string logs = "/.system_generated/logs/transcript_full.jsonl";
+      const std::string call =
+          R"({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/w/a"}},{"name":"invoke_subagent","args":{"Prompt":"Review it","Role":"Code reviewer","TypeName":"reviewer"}}]})";
+      fs::make_dirs(brain + parent + "/.system_generated/logs");
+      put_file(brain + parent + logs,
+               R"({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t","content":"<USER_REQUEST>\nreview\n</USER_REQUEST>"})"
+               "\n" + call + "\n");
+      fs::make_dirs(brain + parent + "/.system_generated/steps/5");
+      put_file(brain + parent + "/.system_generated/steps/5/output.txt",
+               "Created At: x\n{\n  \"conversationId\": \"" + child + "\"\n}\n");
+      fs::make_dirs(brain + parent + "/.system_generated/subagents");
+      put_file(brain + parent + "/.system_generated/subagents/" + child + ".json",
+               R"({"subagentDescriptor":{"role":"Code reviewer","typeName":"reviewer"}})");
+      fs::make_dirs(brain + child + "/.system_generated/logs");
+      put_file(brain + child + logs,
+               R"({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"t","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=11111111-2222-3333-4444-555555555555 priority=MESSAGE_PRIORITY_HIGH content=Review it\n</SYSTEM_MESSAGE>"})" "\n");
+      fs::make_dirs(std::string(tmpl) + "/.gemini/antigravity-cli");
+      put_file(std::string(tmpl) + "/.gemini/antigravity-cli/history.jsonl",
+               R"({"display":"review","conversationId":")" + parent + R"(","workspace":"/w"})" "\n");
+      std::vector<SubagentRun> runs;
+      g.call_subagents(brain + parent + logs, call, agy_call_id(3, 1), runs);
+      check(runs.size() == 1 && runs[0].id == child && runs[0].name == "Code reviewer" && runs[0].kind == "reviewer" &&
+                runs[0].path == brain + child + logs,
+            "agy: invoke_subagent names the subagent's conversation");
+      runs.clear();
+      g.call_subagents(brain + parent + logs, call, agy_call_id(3, 0), runs);
+      check(runs.empty(), "agy: another call of the step starts none");
+      std::map<std::string, SessionRef> refs;
+      g.list_sessions([&](SessionRef&& r) { refs[r.id] = std::move(r); });
+      check(refs.size() == 2 && refs[child].parent == brain + parent + logs && refs[child].cwd == "/w" &&
+                refs[child].subagent == "Code reviewer" && refs[parent].parent.empty(),
+            "agy: a subagent's conversation is listed under its parent");
+      if (had) setenv("HOME", saved.c_str(), 1);
+      else unsetenv("HOME");
+      if (system(("rm -rf '" + std::string(tmpl) + "'").c_str()) != 0) {}
+    }
+  }
 
   // A rewind writes nothing: the prompt after it reuses the step number it
   // went back to, which drops the steps from there to it.
@@ -566,20 +461,20 @@ void agy_selftest() {
   {
     Vt v;
     v.resize(80, 10);
-    check(agy_status(v).empty(), "agy: no report, no status");
+    check(reported_state(v).empty(), "agy: no report, no status");
     v.write("\x1b]7501;state=blocked:kind=permission:app=antigravity\x07");
     std::string kind;
-    check(agy_status(v, &kind) == "blocked" && kind == "permission", "agy: its OSC 7501 report is read");
+    check(reported_state(v, &kind) == "blocked" && kind == "permission", "agy: its OSC 7501 report is read");
     v.write("\x1b]7501;state=working:app=antigravity\x1b\\");
     Liveness l{v};
-    check(agy_status(v, &kind) == "working" && kind.empty() && g.busy(l), "agy: working, ended by ST too");
+    check(reported_state(v, &kind) == "working" && kind.empty() && g.busy(l), "agy: working, ended by ST too");
   }
 
   std::string line;
   for (int i = 0; i < 100; i++) line += "\xE2\x94\x80";
   {
     Vt v;
-    gemini_screen(v, {"> look at the folder", "  I'll list the files.", "Command", line, "Requesting permission for:", "   ls -la",
+    plain_screen(v, {"> look at the folder", "  I'll list the files.", "Command", line, "Requesting permission for:", "   ls -la",
                       "Run this command?", "> 1. Yes, run command",
                       "  2. Yes, and always allow in this conversation for commands that start with 'ls'",
                       "  3. Yes, and always allow for commands that start with 'ls' (Persist to settings.json)",
@@ -594,14 +489,14 @@ void agy_selftest() {
   }
   {
     Vt v;
-    gemini_screen(v, {"MCP", line, "", "mico/plot", "", "Allow calling this tool?", "> 1. Yes, allow tool call",
+    plain_screen(v, {"MCP", line, "", "mico/plot", "", "Allow calling this tool?", "> 1. Yes, allow tool call",
                       "  2. Yes, and always allow tool 'mico/plot' in this conversation", "  4. No, deny tool call",
                       "", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 tab Amend", "esc to cancel"});
     PermissionPrompt p;
     // Numbered 1, 2, 4: not a menu agy drew.
     check(!g.permission_prompt(v, p), "agy: choices out of order are no menu");
     Vt w;
-    gemini_screen(w, {"MCP", line, "", "mico/plot", "", "Allow calling this tool?", "> 1. Yes, allow tool call",
+    plain_screen(w, {"MCP", line, "", "mico/plot", "", "Allow calling this tool?", "> 1. Yes, allow tool call",
                       "  2. Yes, and always allow tool 'mico/plot' in this conversation", "  3. No, deny tool call",
                       "", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 tab Amend", "esc to cancel"});
     check(g.permission_prompt(w, p) && p.title.size() == 1 && p.title[0] == "mico/plot" && p.options.size() == 3,
@@ -609,7 +504,7 @@ void agy_selftest() {
   }
   {
     Vt v;
-    gemini_screen(v, {"Question", line, "Question 1/1: Which name should the project have?", "> 1. Yes",
+    plain_screen(v, {"Question", line, "Question 1/1: Which name should the project have?", "> 1. Yes",
                       "  2. sample", "  3. Write-in...", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 enter Select \xC2\xB7 esc Skip",
                       "esc to cancel"});
     PermissionPrompt p;
@@ -617,7 +512,7 @@ void agy_selftest() {
   }
   {
     Vt v;
-    gemini_screen(v, {"Accessing workspace:", "", "/w/proj", "", "Do you trust the contents of this project?", "",
+    plain_screen(v, {"Accessing workspace:", "", "/w/proj", "", "Do you trust the contents of this project?", "",
                       "Antigravity CLI requires permission to read, edit, and execute files here.", "",
                       "> Yes, I trust this folder", "  No, exit", "", "  \xE2\x86\x91/\xE2\x86\x93 Navigate \xC2\xB7 enter Confirm",
                       "                                                     Gemini 3.1 Pro"});
@@ -627,7 +522,7 @@ void agy_selftest() {
   }
   {
     Vt v;
-    gemini_screen(v, {"      Antigravity CLI 1.5.28", line, ">", line, "? for shortcuts                       Gemini 3.1 Pro"});
+    plain_screen(v, {"      Antigravity CLI 1.5.28", line, ">", line, "? for shortcuts                       Gemini 3.1 Pro"});
     Liveness l{v};
     check(g.input_ready(v) && !g.awaits_input(v) && !g.busy(l), "agy: idle at its input box");
   }
@@ -639,8 +534,41 @@ int run_selftest() {
   // Every rendering part on, whatever this machine's Settings say.
   set_render_settings(RenderSettings{}, false);
   printf("mico selftest\n\n");
-  gemini_selftest();
   agy_selftest();
+
+  // A transcript's growth wakes the loop: the watch says so once per write,
+  // and picks up a file the agent creates later.
+  {
+    char tmpl[] = "/tmp/mico-selftest-watch-XXXXXX";
+    if (mkdtemp(tmpl)) {
+      const std::string dir = tmpl, a = dir + "/a.jsonl", b = dir + "/b.jsonl";
+      put_file(a, "{}\n");
+      FileWatch w;
+      check(w.fd() >= 0, "watch: an inotify descriptor");
+      w.watch({a, b});
+      check(!w.drain(), "watch: nothing written, nothing to say");
+      if (FILE* f = fopen(a.c_str(), "ab")) {
+        fputs("{\"type\":\"x\"}\n", f);
+        fclose(f);
+      }
+      check(w.drain() && !w.drain(), "watch: an append is seen once");
+      put_file(b, "{}\n");
+      usleep(300 * 1000);  // past the retry for a file that was missing
+      w.watch({a, b});
+      if (FILE* f = fopen(b.c_str(), "ab")) {
+        fputs("{}\n", f);
+        fclose(f);
+      }
+      check(w.drain(), "watch: a file created later is watched once it exists");
+      w.watch({b});
+      if (FILE* f = fopen(a.c_str(), "ab")) {
+        fputs("{}\n", f);
+        fclose(f);
+      }
+      check(!w.drain(), "watch: a file no longer asked for is not watched");
+      if (system(("rm -rf '" + dir + "'").c_str()) != 0) {}
+    }
+  }
   // Copying now owns the desktop's X clipboard. A test that copies must not
   // take the real one from whoever runs the tests.
   unsetenv("DISPLAY");
@@ -2144,6 +2072,29 @@ int run_selftest() {
                 "apply_patch headers name the files too");
     }
 
+    // When omp waits for you: what it reports over OSC 7501, else a list on
+    // screen. Its tool headers and chat rows start with the same ❯.
+    {
+      const Adapter& o = omp_adapter();
+      Vt v;
+      plain_screen(v, {"\xE2\x95\xAD\xE2\x94\x80\xE2\x94\x80 \xE2\x9D\xAF Bash: run the tests \xE2\x94\x80\xE2\x94\x80\xE2\x95\xAE",
+                       "\xE2\x94\x82 ok                         \xE2\x94\x82",
+                       " \xE2\x9D\xAF Read: src/a.cpp", "   Do you want to keep going? (y/n)", "",
+                       "\xE2\x95\xB0\xE2\x94\x80 "});
+      Liveness l{v};
+      check(!o.awaits_input(v), "omp: a tool header's \xE2\x9D\xAF is no menu");
+      Vt w;
+      plain_screen(w, {"Allow this command?", "", "\xE2\x94\x82 \xE2\x9D\xAF Allow once", "\xE2\x94\x82   Always allow",
+                       "\xE2\x94\x82   Deny"});
+      check(o.awaits_input(w), "omp: a list with its cursor waits for you");
+      w.write("\x1b]7501;state=idle:app=omp\x1b\\");
+      check(!o.awaits_input(w), "omp: idle by its own report, whatever the screen shows");
+      v.write("\x1b]7501;state=blocked:kind=question:app=omp\x1b\\");
+      check(o.awaits_input(v) && !o.busy(l), "omp: blocked by its own report waits for you");
+      v.write("\x1b]7501;state=working:app=omp\x1b\\");
+      check(!o.awaits_input(v) && o.busy(l), "omp: working by its own report is busy");
+    }
+
     // What omp shows of its own messages: a compaction, finished background
     // jobs, other agents' messages, a collab guest's prompt — not reminders.
     {
@@ -2251,6 +2202,64 @@ int run_selftest() {
           R"("display":false,"attribution":"agent"})",
           a, ev);
       check(ev.empty(), "omp hidden reminders stay hidden");
+
+      // A bash job's end, from what the details say of it: not from its
+      // command, which may say "failed" in a job that completed.
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"custom_message","customType":"async-result","content":"<system-notice>\nBackground job )"
+          R"(bash-3 (grep failed log) has completed. Resume your work using the result below.\n</system-notice>",)"
+          R"("display":true,"details":{"jobs":[{"jobId":"bash-3","type":"bash","status":"completed",)"
+          R"("label":"grep failed log","durationMs":65000}]},"attribution":"agent"})",
+          a, ev);
+      check(ev.size() == 1 && ev[0].kind == EventKind::TaskStatus && ev[0].ok &&
+                a.view(ev[0].text) == "Background job bash-3 completed: grep failed log \xC2\xB7 1m 05s",
+            "omp: a job's end is what its details say");
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"custom_message","customType":"async-result","content":"x","display":true,)"
+          R"("details":{"jobs":[{"jobId":"bash-4","status":"failed","label":"make","exitCode":2}]}})",
+          a, ev);
+      check(ev.size() == 1 && !ev[0].ok && a.view(ev[0].text) == "Background job bash-4 failed: make (exit 2)",
+            "omp: a job that failed, and its exit code");
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"custom_message","customType":"async-result","content":"<system-notice>\nBackground job )"
+          R"(bash-5 (echo failed) has completed. Resume your work.","display":true})",
+          a, ev);
+      check(ev.size() == 1 && ev[0].ok, "omp: without details, a command saying failed does not fail its job");
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"custom_message","customType":"async-notify","content":"<system-notice>…","display":true,)"
+          R"("details":{"reports":[{"id":"bash-6","type":"bash","pattern":"ERROR","lines":["ERROR one","ERROR two"],)"
+          R"("omitted":3,"running":true,"stopped":false}]}})",
+          a, ev);
+      check(ev.size() == 1 && ev[0].kind == EventKind::Peer && a.view(ev[0].name) == "Background job bash-6 matched /ERROR/" &&
+                a.view(ev[0].text) == "ERROR one\nERROR two\n\xE2\x80\xA6 3 more",
+            "omp: a watched job's matching lines");
+      // Custom messages written as messages, role "custom".
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"message","message":{"role":"custom","customType":"eval-state-context","content":"state",)"
+          R"("display":false,"attribution":"agent"}})",
+          a, ev);
+      check(ev.empty(), "omp: a hidden custom message as a message stays hidden");
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"message","message":{"role":"custom","customType":"irc:incoming","content":"<irc>",)"
+          R"("display":true,"details":{"from":"Fixer","message":"Done."}}})",
+          a, ev);
+      check(ev.size() == 1 && ev[0].kind == EventKind::Peer && a.view(ev[0].name) == "Fixer",
+            "omp: a custom message as a message reads as one");
+      // A turn that ended on an error says it.
+      ev.clear();
+      omp_adapter().parse(
+          R"({"type":"message","message":{"role":"assistant","content":[],"stopReason":"error",)"
+          R"("errorMessage":"403 forbidden"}})",
+          a, ev);
+      check(ev.size() == 2 && ev[0].kind == EventKind::Notice && a.view(ev[0].text) == "Error: 403 forbidden" &&
+                ev[1].kind == EventKind::TurnEnd,
+            "omp: an error that ended a turn is shown");
     }
 
     // Where pi and omp keep things, as their environments say, and omp's
@@ -2296,11 +2305,14 @@ int run_selftest() {
                R"({"type":"message","message":{"role":"user","content":[{"type":"text","text":"Complete assignment"}]}})" "\n");
       std::map<std::string, std::string> titles;
       std::map<std::string, SessionRef> refs;
+      // omp's record of the files it changed is no subagent's run.
+      put_file(slug + "/2026-09-30T17-21-31-812Z_p1/changes.jsonl",
+               R"({"type":"change","path":"/work/a","op":"update"})" "\n");
       omp.list_sessions([&](SessionRef&& r) {
         titles[r.id] = r.title;
         refs[r.id] = std::move(r);
       });
-      check(titles.size() == 2, "omp lists a session and its subagent run");
+      check(titles.size() == 2, "omp lists a session and its subagent run, not its changes");
       check(refs["s1"].parent == parent && refs["s1"].subagent == "MarketReview" && refs["p1"].parent.empty(),
             "omp: a subagent run knows its session");
       // The task call that started it names it, and so where it writes.
@@ -2953,6 +2965,117 @@ int run_selftest() {
               shown.find("Email + password, Magic links") != std::string::npos && !done.question_active(),
           "omp form: answered, the card shows what was chosen");
     std::remove(path.c_str());
+  }
+
+  // A message is shown whole, however long: past the 24 KB a tool's output
+  // keeps, and past the rows one lays out.
+  {
+    std::string body;
+    for (int i = 0; i < 1500; i++) body += "line " + std::to_string(i) + " of a long message, kept whole\\n";
+    body += "the very end";
+    const std::string user = R"({"type":"message","message":{"role":"user","content":[{"type":"text","text":")" + body +
+                             R"("}]}})";
+    const std::string reply = R"({"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":")" +
+                              body + R"("},{"type":"text","text":")" + body + R"("}],"stopReason":"stop"}})";
+    Arena a;
+    std::vector<Event> ev;
+    pi_adapter().parse(user, a, ev);
+    pi_adapter().parse(reply, a, ev);
+    check(ev.size() >= 3 && ev[0].kind == EventKind::User && ev[1].kind == EventKind::Thinking &&
+              ev[2].kind == EventKind::Assistant,
+          "long messages parse");
+    if (ev.size() >= 3)
+      check(a.view(ev[0].text).size() > Arena::kMaxText && a.view(ev[0].text).ends_with("the very end") &&
+                a.view(ev[1].text).ends_with("the very end") && a.view(ev[2].text).ends_with("the very end"),
+            "a long prompt, thinking and reply are read whole");
+    Arena b;
+    ev.clear();
+    claude_adapter().parse(R"({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":")" +
+                               body + R"("}]}})",
+                           b, ev);
+    check(ev.size() == 1 && b.view(ev[0].text).ends_with("the very end"), "claude: a long reply is read whole");
+
+    Theme theme;
+    Filters filters;
+    Surface sf;
+    sf.resize(70, 30);
+    const auto bottom = [&](const std::string& line) {
+      const std::string path = "/tmp/mico_long_message_test.jsonl";
+      put_file(path, line + "\n");
+      ChatRenderer c;
+      c.open(path, &pi_adapter());
+      Painter p(sf, Rect{0, 0, 70, 30});
+      c.render(p, theme, filters);
+      std::string out;
+      for (int y = 0; y < 30; y++) {
+        for (int x = 0; x < 70; x++)
+          if (sf.at(x, y).width) text::encode(sf.at(x, y).cp ? sf.at(x, y).cp : U' ', out);
+        out += '\n';
+      }
+      std::remove(path.c_str());
+      return out;
+    };
+    std::string shown = bottom(user);
+    check(shown.find("the very end") != std::string::npos && shown.find("more lines") == std::string::npos,
+          "a long prompt is drawn to its end");
+    shown = bottom(reply);
+    check(shown.find("the very end") != std::string::npos && shown.find("more lines") == std::string::npos,
+          "a long reply is drawn to its end");
+  }
+
+  // Before the agent writes its transcript (omp and pi only do once their
+  // first reply is complete), the chat is what was sent and the reply as the
+  // screen shows it; once the transcript opens, the transcript is the chat.
+  {
+    Theme theme;
+    Filters filters;
+    Surface sf;
+    sf.resize(60, 12);
+    ChatRenderer c;
+    auto frame = [&] {
+      Painter p(sf, Rect{0, 0, 60, 12});
+      c.render(p, theme, filters);
+      std::string screen;
+      for (int y = 0; y < 12; y++) {
+        for (int x = 0; x < 60; x++) {
+          const Cell& cell = sf.at(x, y);
+          if (cell.width == 0) continue;
+          text::encode(cell.cp ? cell.cp : U' ', screen);
+        }
+        screen.push_back('\n');
+      }
+      return screen;
+    };
+    check(frame().find("no transcript yet") != std::string::npos, "nothing sent, no transcript: nothing to show");
+    c.set_unlinked({"say hi in **one** line"});
+    std::string screen = frame();
+    check(screen.find("say hi in one line") != std::string::npos && screen.find("\xE2\x96\x8C") != std::string::npos,
+          "a message sent before the transcript shows as the user's turn");
+    c.set_draft("Hi there, nice to meet you.");
+    screen = frame();
+    check(screen.find("say hi in one line") != std::string::npos &&
+              screen.find("Hi there, nice to meet you.") != std::string::npos &&
+              screen.find("say hi") < screen.find("Hi there"),
+          "the reply being written shows under it");
+    c.set_unlinked({"say hi in **one** line", "and then bye"});
+    screen = frame();
+    check(screen.find("and then bye") != std::string::npos && screen.find("and then bye") < screen.find("Hi there"),
+          "a second message goes under the first, the draft under both");
+
+    const std::string path = "/tmp/mico_unlinked_test.jsonl";
+    const std::string lines =
+        R"({"type":"message","message":{"role":"user","content":[{"type":"text","text":"from the transcript"}]}})" "\n";
+    if (FILE* f = fopen(path.c_str(), "wb")) {
+      fwrite(lines.data(), 1, lines.size(), f);
+      fclose(f);
+    }
+    c.set_draft("");
+    check(c.open(path, &pi_adapter()), "the transcript opens once written");
+    c.poll_growth();
+    screen = frame();
+    check(screen.find("from the transcript") != std::string::npos && screen.find("and then bye") == std::string::npos,
+          "once the transcript is open, it is the chat");
+    unlink(path.c_str());
   }
 
   // A model question renders as a card and, when live and single-question, is
@@ -3621,29 +3744,6 @@ int run_selftest() {
     }
     unlink(a.c_str());
     unlink(b.c_str());
-
-    // gemini writes a message again as it grows: it is one hit, its newest copy.
-    const std::string g = "/tmp/mico_search_gemini.jsonl";
-    const std::string lg =
-        R"({"id":"m1","timestamp":"t","type":"gemini","content":"a needle"})" "\n"
-        R"({"id":"m1","timestamp":"t","type":"gemini","content":"a needle","toolCalls":[]})" "\n"
-        R"({"id":"m2","timestamp":"t","type":"gemini","content":"another needle"})" "\n"
-        R"({"id":"m3","timestamp":"t","type":"gemini","content":"a needle undone"})" "\n"
-        R"({"$rewindTo":"m3"})" "\n";
-    if (FILE* f = fopen(g.c_str(), "wb")) {
-      fwrite(lg.data(), 1, lg.size(), f);
-      fclose(f);
-    }
-    std::vector<Project> gp(1);
-    gp[0].name = "proj";
-    gp[0].sessions.push_back(SessionRef{"sg", g, "Chat G", "gemini", "/x", 300, lg.size()});
-    ChatSearch gs;
-    gs.start(gp, store, "needle");
-    for (int i = 0; i < 100 && !gs.step(20); i++) {}
-    check(gs.complete() && gs.total_hits() == 2 && gs.hits().size() == 2 &&
-              gs.hits()[0].offset == lg.find('\n') + 1,
-          "gemini: a message written twice is one search hit, at its newest copy; one undone is none");
-    unlink(g.c_str());
 
     // agy: steps a rewind went back over are not found, the ones after it are.
     const std::string y = "/tmp/mico_search_agy.jsonl";
@@ -4333,7 +4433,7 @@ int run_selftest() {
           "claude commands: name, first line of the description, hint");
     check(cmds.size() == 2 && cmds[1].description == "Review \"the\" UI", "claude commands: unescaped");
     check(!builtin_commands("codex").empty() && !builtin_commands("pi").empty() &&
-              !builtin_commands("omp").empty() && !builtin_commands("gemini").empty() &&
+              !builtin_commands("omp").empty() && !builtin_commands("agy").empty() &&
               builtin_commands("no-such-agent").empty(),
           "built-in command tables");
 
@@ -4786,6 +4886,13 @@ int run_selftest() {
     check_str(reply(codex_screen, "codex"),
               "# Slow start\n\nSlow start probes the path.\n- Send: transmit up to cwnd.",
               "codex's reply is read off the screen, its bullets as markdown's");
+    // A finished turn's dim footer sits under the reply, indented like it.
+    check_str(reply("\xE2\x80\xBA say hi\r\n\r\n\x1b[2m\xE2\x80\xA2\x1b[22m Hi there.\r\n"
+                    "  Worked for nothing.\r\n\r\n"
+                    "\x1b[2m  Worked for 6s \xE2\x80\xA2 12:17 PM\x1b[22m\r\n\r\n" + rule +
+                    "\r\n\xE2\x80\xBA Ask Codex to do anything\r\n", "codex"),
+              "Hi there.\nWorked for nothing.",
+              "codex: the turn's \"Worked for\" footer is not the reply; the reply's own words are");
     // Its tool cells wear the reply's dim bullet; a bold title or the "└"
     // under it says what they are.
     const std::string explored =

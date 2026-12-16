@@ -35,7 +35,50 @@ bool reply_row(const VtRow& r) {
   return true;
 }
 
+bool glyph(char32_t c) { return c != 0 && c != U' '; }
+
+// The text column a list row's own glyphs start at: 0, or 2 inside a box's
+// left border ("│ "); -1 for a row that is neither.
+int list_column(const VtRow& r) {
+  if (r.empty()) return -1;
+  if (r[0].cp == U'\u2502' || r[0].cp == U'\u2503') return r.size() > 2 && !glyph(r[1].cp) ? 2 : -1;
+  return 0;
+}
+
+// The cell at `x`, its code point, or 0 past the row.
+char32_t cp_at(const VtRow& r, int x) { return x >= 0 && x < int(r.size()) ? r[size_t(x)].cp : 0; }
+
 }  // namespace
+
+bool screen_awaits_omp_input(const Vt& vt) {
+  int bottom = vt.total_rows() - 1;
+  while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
+  const int top = std::max(0, bottom - 18);
+  for (int y = top; y <= bottom; y++) {
+    const VtRow& r = vt.row(y);
+    const int x = list_column(r);
+    if (x < 0 || cp_at(r, x) != U'\u276F' || glyph(cp_at(r, x + 1)) || !glyph(cp_at(r, x + 2))) continue;
+    // An unfocused option beside it, its text in the same column.
+    for (int n : {y - 1, y + 1}) {
+      if (n < top || n > bottom) continue;
+      const VtRow& o = vt.row(n);
+      if (list_column(o) == x && !glyph(cp_at(o, x)) && !glyph(cp_at(o, x + 1)) && glyph(cp_at(o, x + 2))) return true;
+    }
+  }
+  return false;
+}
+
+bool OmpAdapter::busy(const Liveness& l) const {
+  const std::string state = reported_state(l.vt);
+  if (!state.empty()) return state == "working";
+  return Adapter::busy(l);
+}
+
+bool OmpAdapter::awaits_input(const Vt& vt) const {
+  const std::string state = reported_state(vt);
+  if (!state.empty()) return state == "blocked";
+  return screen_awaits_omp_input(vt);
+}
 
 // Both draw the reply one column in, under whatever came before it in the
 // turn; pi's input box is two rules at the bottom, omp's a status bar in a

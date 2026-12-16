@@ -69,6 +69,53 @@ std::string agy_result_text(std::string_view content) {
   return s;
 }
 
+bool agy_conversation_id(std::string_view s) {
+  if (s.size() != 36) return false;
+  for (size_t i = 0; i < s.size(); i++) {
+    const char c = s[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (c != '-') return false;
+    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string agy_task_line(std::string_view text, bool* ok) {
+  *ok = true;
+  std::string_view first = text.substr(0, text.find('\n'));
+  // "Subagent <id> has gone idle. This was the subagent's most recent
+  // response: …": what it said is in its chat.
+  if (const size_t cut = first.find(" This was the subagent's most recent response"); cut != std::string_view::npos)
+    first = first.substr(0, cut);
+  // 'Task id "<conversation>/task-34" finished with result:', then
+  // "Duration: 2m42s" and "Command exited with code 0.": said in one line.
+  constexpr std::string_view kTask = "Task id \"";
+  if (!first.starts_with(kTask)) return std::string(first);
+  std::string_view task = first.substr(kTask.size());
+  task = task.substr(0, task.find('"'));
+  task = task.substr(task.rfind('/') + 1);
+  std::string line = "Background task " + std::string(task) + " finished";
+  for (size_t at = 0; at < text.size();) {
+    size_t nl = text.find('\n', at);
+    if (nl == std::string_view::npos) nl = text.size();
+    const std::string_view l = text.substr(at, nl - at);
+    at = nl + 1;
+    if (l.starts_with("Duration: ")) {
+      line += " \xC2\xB7 " + std::string(l.substr(10));
+    } else if (l.starts_with("Command exited with code ")) {
+      std::string_view code = l.substr(25);
+      while (!code.empty() && (code.back() == '.' || code.back() == ' ')) code.remove_suffix(1);
+      line += " \xC2\xB7 exit " + std::string(code);
+      *ok = code == "0";
+    } else if (l == "Command output:") {
+      break;
+    }
+  }
+  return line;
+}
+
 std::string agy_user_request(std::string_view content) {
   constexpr std::string_view kOpen = "<USER_REQUEST>", kClose = "</USER_REQUEST>";
   const size_t a = content.find(kOpen);
@@ -91,6 +138,8 @@ std::string unescape(const js::Value& v) {
 
 bool blank(std::string_view s) { return s.find_first_not_of(" \t\r\n") == std::string_view::npos; }
 
+// A tool's output, or a note to the model, as far as a chat shows it; a
+// message is added whole.
 Str add_capped(Arena& arena, std::string_view s) { return arena.add(s.substr(0, Arena::kMaxText)); }
 
 js::Value member(const js::Value& obj, std::string_view key) {
@@ -104,8 +153,53 @@ js::Value member(const js::Value& obj, std::string_view key) {
   return found;
 }
 
+// update_steps' plan: how far it is, and the step under way.
+std::string steps_summary(const js::Value& steps) {
+  int done = 0, all = 0;
+  std::string now;
+  if (steps.is_array())
+    js::scan_array(steps.raw, [&](const js::Value& step) {
+      if (!step.is_object()) return true;
+      all++;
+      const std::string status = unescape(member(step, "status"));
+      if (status == "done" || status == "completed") done++;
+      else if (status == "in_progress" && now.empty()) now = unescape(member(step, "title"));
+      return true;
+    });
+  if (all == 0) return {};
+  std::string out = std::to_string(done) + "/" + std::to_string(all) + " done";
+  if (!now.empty()) out += " \xC2\xB7 " + now;
+  return tools::one_line(out, 400);
+}
+
+// The plan as a list, a mark for each step's state.
+Str steps_detail(Arena& arena, const js::Value& steps) {
+  if (!steps.is_array()) return {};
+  const uint32_t at = arena.open();
+  js::scan_array(steps.raw, [&](const js::Value& step) {
+    if (!step.is_object()) return true;
+    const std::string status = unescape(member(step, "status"));
+    arena.put(status == "done" || status == "completed" ? "\xE2\x9C\x93 "    // ✓
+              : status == "in_progress"                 ? "\xE2\x97\x90 "    // ◐
+                                                        : "\xE2\x97\x8B ");  // ○
+    arena.put(unescape(member(step, "title")));
+    arena.put("\n");
+    return true;
+  });
+  return arena.close(at);
+}
+
 // What a call works on, for its row: the command, the file, the query.
 std::string call_summary(const AgyCall& c) {
+  if (c.name == "update_steps") return steps_summary(member(c.args, "steps"));
+  if (c.name == "manage_task") {
+    // "status", "kill": and of which task, by the name after its conversation.
+    std::string task = unescape(member(c.args, "TaskId"));
+    task = task.substr(task.rfind('/') + 1);
+    return tools::one_line(unescape(member(c.args, "Action")) + (task.empty() ? "" : " " + task), 400);
+  }
+  if (c.name == "invoke_subagent")
+    if (const std::string role = unescape(member(c.args, "Role")); !role.empty()) return tools::one_line(role, 400);
   static constexpr std::string_view kByName[] = {"CommandLine", "Path",   "AbsolutePath", "query", "Url",
                                                  "Prompt",      "Message", "Description", "Action"};
   for (std::string_view k : kByName)
@@ -137,6 +231,7 @@ void put_prefixed(Arena& a, std::string_view text, char prefix, size_t max_lines
 // What an edit is about to do: a written file's content as added lines, each
 // replacement as its old lines then its new.
 Str call_detail(Arena& arena, const AgyCall& c) {
+  if (c.name == "update_steps") return steps_detail(arena, member(c.args, "steps"));
   if (c.name == "write_file") {
     const std::string content = unescape(member(c.args, "Content"));
     if (content.empty()) return {};
@@ -216,7 +311,7 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
     if (blank(typed)) return;
     Event e;
     e.kind = EventKind::User;
-    e.text = unwrap_pasted_content(arena, add_capped(arena, typed));
+    e.text = unwrap_pasted_content(arena, arena.add(typed));
     out.push_back(e);
     return;
   }
@@ -225,14 +320,14 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
     if (const std::string thought = unescape(s.thinking); !blank(thought)) {
       Event e;
       e.kind = EventKind::Thinking;
-      e.text = add_capped(arena, thought);
+      e.text = arena.add(thought);
       out.push_back(e);
     }
     const std::string text = unescape(s.content);
     if (!blank(text)) {
       Event e;
       e.kind = EventKind::Assistant;
-      e.text = add_capped(arena, text);
+      e.text = arena.add(text);
       out.push_back(e);
     }
     int nth = 0;
@@ -250,7 +345,8 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
     Event r;
     r.kind = EventKind::ToolResult;
     r.tool_id = agy_call_id(s.index - 1, 0);
-    r.ok = s.status == "DONE";
+    // A command sent to the background returns at once, still running.
+    r.ok = s.status == "DONE" || s.status == "RUNNING";
     std::string text = agy_result_text(unescape(s.content));
     if (!r.ok && text.empty()) text = unescape(s.error);
     if (text.starts_with("Encountered error in step execution: ")) text.erase(0, 37);
@@ -261,14 +357,19 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
 
   if (s.type == "SYSTEM_MESSAGE") {
     // A note agy gives the model, wrapped: "<SYSTEM_MESSAGE>\n[Message] …
-    // priority=… content=<text>\n</SYSTEM_MESSAGE>". Low priority ones are
-    // housekeeping, as the one every resume brings ("your subagents have
-    // been stopped"): agy shows none of them, nor does mico.
+    // sender=… priority=… content=<text>\n</SYSTEM_MESSAGE>". Low priority
+    // ones are housekeeping, as the one every resume brings ("your subagents
+    // have been stopped"): agy shows none of them, nor does mico.
     std::string text = unescape(s.content);
+    std::string sender;
     if (const size_t m = text.find("[Message] "); m != std::string::npos) {
       const size_t eol = text.find('\n', m);
       const std::string_view head = std::string_view(text).substr(m, eol == std::string::npos ? std::string::npos : eol - m);
       if (head.find(" priority=MESSAGE_PRIORITY_LOW ") != std::string_view::npos) return;
+      if (const size_t f = head.find(" sender="); f != std::string_view::npos) {
+        const std::string_view v = head.substr(f + 8);
+        sender = std::string(v.substr(0, v.find(' ')));
+      }
       if (const size_t c = head.find(" content="); c != std::string_view::npos) {
         std::string body(head.substr(c + 9));
         if (eol != std::string::npos) {
@@ -281,8 +382,32 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
     while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
     if (blank(text)) return;
     Event e;
+    if (agy_conversation_id(sender)) {
+      // Another agent's: a subagent's report, or the task its parent set it.
+      e.kind = EventKind::Peer;
+      e.name = arena.add("agent " + sender.substr(0, 8));
+      e.text = arena.add(text);
+    } else if (sender.find("/task-") != std::string::npos ||
+               (sender == "system" && text.starts_with("Subagent ") && text.find(" has gone idle.") != std::string::npos)) {
+      // A background command's or a subagent's news: one line. What the
+      // subagent said is in its own chat.
+      bool ok = true;
+      e.kind = EventKind::TaskStatus;
+      e.text = arena.add(agy_task_line(text, &ok));
+      e.ok = ok;
+    } else {
+      e.kind = EventKind::Notice;
+      e.text = add_capped(arena, text);
+    }
+    out.push_back(e);
+    return;
+  }
+
+  // The summary a compaction leaves the model.
+  if (s.type == "CHECKPOINT") {
+    Event e;
     e.kind = EventKind::Notice;
-    e.text = add_capped(arena, text);
+    e.text = arena.add("Conversation compacted");
     out.push_back(e);
     return;
   }

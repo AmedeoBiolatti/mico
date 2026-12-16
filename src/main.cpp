@@ -9,7 +9,6 @@
 #include "term/input.h"
 #include "adapters/adapters.h"
 #include "adapters/antigravity/antigravity.h"
-#include "adapters/gemini/gemini.h"
 #include "vt/vt.h"
 #include "base/text.h"
 #include "base/log.h"
@@ -113,7 +112,6 @@ int main(int argc, char** argv) {
   }
   // The MCP server agents start: nothing else of mico, and only JSON on stdout.
   if (argc > 1 && !strcmp(argv[1], "--mcp")) return mico::run_mcp_server();
-  if (argc > 1 && !strcmp(argv[1], "--gemini-hook")) return mico::run_gemini_hook();
   if (argc > 1 && !strcmp(argv[1], "--agy-hook")) return mico::run_agy_hook();
   if (argc > 1 && !strcmp(argv[1], "update")) {
     const bool check = argc == 3 && !strcmp(argv[2], "--check");

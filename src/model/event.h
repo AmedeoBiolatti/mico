@@ -91,16 +91,15 @@ class Arena {
 
   // Copies a JSON string body, unescaping only when it actually needs it.
   // Most transcript strings are escape-free and become a plain memcpy.
-  // Text beyond what a view could ever show is never worth copying: a chat
-  // caps one message at a couple of hundred wrapped rows, and a tool output
-  // can be a hundred kilobytes. Copying it costs the unescape pass, the
-  // memcpy, and the memory to hold it, for bytes nothing will read.
-  // A chat shows at most a couple of hundred wrapped rows of any one message,
-  // so at a wide pane that is about 24 KB. Bytes past it cannot be reached by
-  // any view, and copying them costs the unescape pass, the memcpy, and the
-  // window budget that decides how often the parse window has to be thrown
-  // away and rebuilt.
+  // A tool's output can be a hundred kilobytes, and a chat shows at most a
+  // couple of hundred wrapped rows of it, about 24 KB at a wide pane. Bytes
+  // past that cannot be reached by any view, and copying them costs the
+  // unescape pass, the memcpy, and the window budget that decides how often
+  // the parse window has to be thrown away and rebuilt.
   static constexpr size_t kMaxText = 24u << 10;
+  // A message — a prompt, a reply, thinking, another agent's message — is
+  // the conversation itself, and a chat shows all of it: copied whole.
+  static constexpr size_t kWhole = size_t(-1);
 
   void put_json(const js::Value& v, size_t cap = kMaxText) {
     std::string_view body = v.body();

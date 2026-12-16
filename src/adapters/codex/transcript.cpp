@@ -13,8 +13,9 @@
 namespace mico {
 namespace {
 
-Str add_content(Arena& arena, const js::Value& content) {
-  if (content.is_string()) return arena.add_json(content);
+// At most `cap` bytes: a tool's output is capped, a message is not.
+Str add_content(Arena& arena, const js::Value& content, size_t cap = Arena::kMaxText) {
+  if (content.is_string()) return arena.add_json(content, cap);
   uint32_t off = arena.open();
   if (content.is_array()) {
     bool first = true;
@@ -23,11 +24,11 @@ Str add_content(Arena& arena, const js::Value& content) {
       js::scan_object(b.raw, [&](std::string_view k, const js::Value& v) {
         if (k != "text" || !v.is_string()) return true;
         if (!first) arena.put("\n");
-        arena.put_json(v);
+        arena.put_json(v, cap);
         first = false;
         return false;
       });
-      return arena.since(off) < Arena::kMaxText;
+      return arena.since(off) < cap;
     });
   }
   return arena.close(off);
@@ -59,7 +60,7 @@ Str add_user_content(Arena& arena, const js::Value& content, const js::Value& me
     return true;
   });
   if (!content.is_array()) {
-    Str text = add_content(arena, content);
+    Str text = add_content(arena, content, Arena::kWhole);
     context_only = (kinds.empty() || kinds[0] != "user.text") && looks_like_preamble(arena.view(text));
     return text;
   }
@@ -71,17 +72,17 @@ Str add_user_content(Arena& arena, const js::Value& content, const js::Value& me
     js::scan_object(b.raw, [&](std::string_view k, const js::Value& v) {
       if (k != "text" || !v.is_string()) return true;
       std::string text;
-      js::unescape_append(v.body().substr(0, Arena::kMaxText), text);
+      js::unescape_append(v.body(), text);
       if (human || !looks_like_preamble(text)) {
         if (!shown.empty()) shown += '\n';
         shown += text;
       }
       return false;
     });
-    return shown.size() < Arena::kMaxText;
+    return true;
   });
   context_only = shown.empty();
-  return context_only ? add_content(arena, content) : arena.add(shown);
+  return context_only ? add_content(arena, content, Arena::kWhole) : arena.add(shown);
 }
 
 // Codex's `exec` tool takes a JavaScript snippet, so the raw input reads as
@@ -438,7 +439,7 @@ void CodexAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>&
     e.kind = EventKind::Peer;
     if (author.is_string()) e.name = arena.add_json(author);
     if (recipient.is_string()) e.summary = arena.add_json(recipient);
-    e.text = arena.add_json(content);
+    e.text = arena.add_json(content, Arena::kWhole);
     if (!e.text.empty()) out.push_back(e);
     return;
   }
@@ -677,14 +678,14 @@ void CodexAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>&
           const std::string single = "[" + std::string(block.raw) + "]";
           const js::Value blocks{single, js::Type::Array};
           warn_content(arena, out, "codex", blocks);
-          shown += arena.view(add_content(arena, blocks));
+          shown += arena.view(add_content(arena, blocks, Arena::kWhole));
         }
-        return shown.size() < Arena::kMaxText;
+        return true;
       });
       e.text = arena.add(shown);
     } else {
       warn_content(arena, out, "codex", content);
-      e.text = add_content(arena, content);
+      e.text = add_content(arena, content, Arena::kWhole);
     }
     if (e.text.empty()) return;
   } else if (pt == "message") {
@@ -698,7 +699,8 @@ void CodexAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>&
     }
     if (role == "user" || role == "assistant") warn_content(arena, out, "codex", content);
     bool context_only = false;
-    e.text = role == "user" ? add_user_content(arena, content, metadata, context_only) : add_content(arena, content);
+    e.text = role == "user" ? add_user_content(arena, content, metadata, context_only)
+                            : add_content(arena, content, Arena::kWhole);
     if (e.text.empty()) return;
     if (role == "assistant") e.kind = EventKind::Assistant;
     else if (role == "user")
@@ -731,7 +733,7 @@ void CodexAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>&
     // rare summarized reasoning is renderable.
     if (summary.type == js::Type::Null) return;
     warn_content(arena, out, "codex", summary);
-    e.text = add_content(arena, summary);
+    e.text = add_content(arena, summary, Arena::kWhole);
     if (e.text.empty()) return;
     e.kind = EventKind::Thinking;
   } else if (pt == "custom_tool_call" || pt == "function_call") {

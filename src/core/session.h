@@ -157,6 +157,11 @@ class LiveSession {
   // `first`, when given, goes before the message and is given time to land:
   // an Esc that closes a panel which would otherwise take the typing.
   bool send_parts(const std::vector<MessagePart>& parts, std::string_view first = {});
+  // What was sent before the agent's transcript was found, oldest first: omp
+  // and pi write theirs only once the first reply is complete, so until then
+  // the chat has nothing else to show of the conversation. Cleared when the
+  // transcript is linked; it holds the same turns.
+  const std::vector<std::string>& sent_unlinked() const { return sent_unlinked_; }
   // When you last used it, unix seconds: started or resumed it, or sent it a
   // message. What the chat list orders by; what the agent does meanwhile
   // does not move it.
@@ -305,6 +310,7 @@ class LiveSession {
   static constexpr int64_t kFirstInputMaxMs = 10000;
   std::vector<std::vector<MessagePart>> queue_;
   bool queue_waiting_ = false;  // the last one sent has not visibly started a turn yet
+  std::vector<std::string> sent_unlinked_;
   uint64_t queue_gen_ = 0;
   int64_t queue_sent_ms_ = 0;
   std::vector<Step> msg_steps_;

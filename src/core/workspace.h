@@ -17,6 +17,7 @@
 #include "core/side.h"
 #include "core/store.h"
 #include "core/usage.h"
+#include "base/watch.h"
 
 namespace mico {
 
@@ -188,7 +189,8 @@ class Workspace {
   // How long the event loop may sleep before service() has timed work to do.
   // Agent output wakes the loop on its own; this covers what the clock moves.
   int idle_timeout_ms(bool usage_wanted) const;
-  // Every fd whose readiness means service() has work: the agents' ptys.
+  // Every fd whose readiness means service() has work: the agents' ptys, and
+  // the watch on their transcripts.
   void collect_fds(std::vector<int>& out) const;
   // True while some agent is working.
   bool any_busy() const;
@@ -225,6 +227,10 @@ class Workspace {
   // Whether each agent was working when last looked at: when one stops, its
   // folder's git status is read again, since that is when it changes.
   std::map<LiveSession*, bool> was_busy_;
+  // The live chats' transcripts: a block written after the screen went quiet
+  // (a reply's, once complete) is drawn at once, not on the next tick.
+  FileWatch transcripts_;
+  std::vector<std::string> watched_;
   std::vector<std::unique_ptr<LiveSession>> live_;
   std::vector<LiveSession*> to_close_;
   uint64_t sessions_version_ = 1;

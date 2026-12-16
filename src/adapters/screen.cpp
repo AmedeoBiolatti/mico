@@ -138,6 +138,25 @@ bool screen_awaits_input(const Vt& vt) {
   return false;
 }
 
+std::string reported_state(const Vt& vt, std::string* kind) {
+  std::string_view s = vt.agent_status();
+  std::string state;
+  if (kind) kind->clear();
+  while (!s.empty()) {
+    const size_t colon = s.find(':');
+    const std::string_view field = s.substr(0, colon);
+    if (field.starts_with("state=")) state = std::string(field.substr(6));
+    else if (kind && field.starts_with("kind=")) *kind = std::string(field.substr(5));
+    if (colon == std::string_view::npos) break;
+    s.remove_prefix(colon + 1);
+  }
+  if (state == "clear") {
+    state.clear();
+    if (kind) kind->clear();
+  }
+  return state;
+}
+
 // A row as UTF-8 with the trailing blanks dropped.
 std::string row_text(const VtRow& r) {
   std::string out;
@@ -482,6 +501,21 @@ std::string screen_reply(const Vt& vt, ReplyLayout layout) {
       break;
     }
     end++;
+  }
+  // Codex closes a turn with a dim "Worked for 6s • 12:17 PM" under the
+  // reply, indented like it: the turn's footer, not what it said.
+  if (!claude) {
+    int last = end - 1;
+    while (last > start && row_is_blank(vt.row(last))) last--;
+    const VtRow& r = vt.row(last);
+    const std::string text = row_text(r);
+    const size_t at = text.find_first_not_of(' ');
+    const Cell* first = nullptr;
+    for (const Cell& c : r)
+      if (c.width && c.cp && c.cp != U' ') { first = &c; break; }
+    if (last > start && first && (first->st.a & attr::kDim) &&
+        std::string_view(text).substr(at).starts_with("Worked for "))
+      end = last;
   }
 
   // A panel beside the conversation (Claude's diff of a file) shares the

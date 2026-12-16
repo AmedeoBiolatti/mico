@@ -124,6 +124,13 @@ class ChatRenderer {
   }
   // True while the draft is drawn: set, and not in the transcript yet.
   bool draft_shown();
+  // Before there is a transcript to open: the messages sent so far, drawn as
+  // the chat with the draft under them. omp and pi write their transcript
+  // only once the first reply is complete, and the chat would otherwise stay
+  // empty until then. Ignored once a transcript is open.
+  void set_unlinked(const std::vector<std::string>& sent) {
+    if (sent != unlinked_) { unlinked_ = sent; unlinked_w_ = -1; }
+  }
   // A side question and its answer (claude's /btw), drawn under everything
   // else, draft included, until cleared: it never reaches the transcript, so
   // the screen is where it comes from. `status` is the line under it
@@ -422,6 +429,9 @@ class ChatRenderer {
   // the last frame, taken off again before the next one.
   std::string draft_;
   bool draft_checked_ = false, draft_committed_ = false;
+  std::vector<std::string> unlinked_;
+  int unlinked_w_ = -1;  // the width they were laid out for; -1 when not laid out
+  void layout_unlinked(int w);
   size_t draft_events_ = 0;
   size_t draft_rows_ = 0, draft_segs_ = 0, draft_scratch_ = 0;
   void drop_draft_rows();

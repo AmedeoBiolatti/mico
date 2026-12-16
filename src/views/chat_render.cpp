@@ -31,9 +31,12 @@ namespace {
 // Lines parsed per backward step. Big enough that scrolling does not stutter,
 // small enough that opening a 200 MB rollout stays instant.
 constexpr size_t kChunkLines = 512;
-// A single message can be enormous; cap what a collapsed one contributes so one
+// A tool's output can be enormous; cap what one contributes so one
 // pathological tool result cannot cost a second of layout.
 constexpr size_t kMaxRowsPerEvent = 200;
+// A message — a prompt, a reply, thinking, an agent's message opened — is
+// shown whole, however long: it is the conversation.
+constexpr size_t kWholeMessage = size_t(-1);
 constexpr size_t kCollapsedResultRows = 3;
 // An agent's message to another, before it is opened.
 constexpr size_t kCollapsedPeerRows = 8;
@@ -214,6 +217,7 @@ void ChatRenderer::check_chart_files() {
 
 void ChatRenderer::invalidate_rows() {
   draft_rows_ = 0;
+  unlinked_w_ = -1;
   chart_files_.clear();  // the layout that follows records them again
   rows_.clear();
   segs_.clear();
@@ -590,7 +594,7 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
       gap();
       // Indented behind a gutter bar, the way a quoted block reads: the turn
       // has a visible left edge for its whole height, however long it is.
-      emit_text(e.text, RowStyle::User, 2, w, kMaxRowsPerEvent, 0, true, false, Gutter::User);
+      emit_text(e.text, RowStyle::User, 2, w, kWholeMessage, 0, true, false, Gutter::User);
       break;
 
     // The answer has an edge to find it by; what the agent said on the way
@@ -598,14 +602,14 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
     case EventKind::Assistant:
       gap();
       if (roles_[index] & kAnswer)
-        emit_text(e.text, RowStyle::Assistant, 1, w, kMaxRowsPerEvent, 0, true, false, Gutter::Answer);
+        emit_text(e.text, RowStyle::Assistant, 1, w, kWholeMessage, 0, true, false, Gutter::Answer);
       else
-        emit_text(e.text, (roles_[index] & kWork) ? RowStyle::Work : RowStyle::Assistant, 0, w, kMaxRowsPerEvent,
+        emit_text(e.text, (roles_[index] & kWork) ? RowStyle::Work : RowStyle::Assistant, 0, w, kWholeMessage,
                   0, true, false);
       break;
 
     case EventKind::Thinking:
-      emit_text(e.text, RowStyle::Thinking, 2, w, 40, 0, true, false);
+      emit_text(e.text, RowStyle::Thinking, 2, w, kWholeMessage, 0, true, false);
       break;
 
     case EventKind::Image:
@@ -687,7 +691,7 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
         scratch_.put(conv_.arena().view(e.summary));
       }
       emit_scratch(scratch_.close(off), RowStyle::Tool, 2, id, 0, 0xFF);
-      emit_text(e.text, RowStyle::Work, 4, w, expanded(id) ? kMaxRowsPerEvent : kCollapsedPeerRows, id, true,
+      emit_text(e.text, RowStyle::Work, 4, w, expanded(id) ? kWholeMessage : kCollapsedPeerRows, id, true,
                 false);
       break;
     }
@@ -786,6 +790,24 @@ bool ChatRenderer::draft_shown() {
   return !draft_committed_;
 }
 
+void ChatRenderer::layout_unlinked(int w) {
+  // Laid out once for its width: what was sent, each a user turn; the draft
+  // goes under it, frame by frame, like under a transcript.
+  if (w == unlinked_w_) return;
+  invalidate_rows();
+  unlinked_w_ = w;
+  cur_line_ = 0;
+  for (const std::string& m : unlinked_) {
+    if (m.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+    rows_.push_back(Row{0, 0, cur_line_, 0, 0, RowStyle::Gap, Gutter::None});
+    const Str s = scratch_.add(m);
+    mdlines_.clear();
+    md::Out out{kWholeMessage, &scratch_, &segs_, &mdlines_, &spans_, &inline_, &md_work_};
+    md::render(m, s.off, true, std::max(4, w - 2), out);
+    flush_lines(RowStyle::User, 2, 0, Gutter::User);
+  }
+}
+
 void ChatRenderer::layout_draft(int w) {
   draft_rows_ = 0;
   // Only under the newest message: a window re-anchored further back does not
@@ -803,7 +825,7 @@ void ChatRenderer::layout_draft(int w) {
     // it from draft_, which the markdown pass does not grow under it.
     const Str s = scratch_.add(draft_);
     mdlines_.clear();
-    md::Out out{kMaxRowsPerEvent, &scratch_, &segs_, &mdlines_, &spans_, &inline_, &md_work_};
+    md::Out out{kWholeMessage, &scratch_, &segs_, &mdlines_, &spans_, &inline_, &md_work_};
     md::render(draft_, s.off, true, std::max(4, w), out);
     // Answer or not is known only once the turn ends.
     flush_lines(RowStyle::Work, 0, 0, Gutter::None);
@@ -821,7 +843,7 @@ void ChatRenderer::layout_draft(int w) {
     if (!aside_a_.empty()) {
       const Str s = scratch_.add(aside_a_);
       mdlines_.clear();
-      md::Out out{kMaxRowsPerEvent, &scratch_, &segs_, &mdlines_, &spans_, &inline_, &md_work_};
+      md::Out out{kWholeMessage, &scratch_, &segs_, &mdlines_, &spans_, &inline_, &md_work_};
       md::render(aside_a_, s.off, true, std::max(4, w - 2), out);
       flush_lines(RowStyle::Assistant, 2, 0, Gutter::None);
     }
@@ -1813,18 +1835,19 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
   selection_view_.rows.clear();
   p.clear(Style{th.text, th.panel});
 
-  if (!conv_.file().is_open()) {
+  const bool linked = conv_.file().is_open();
+  if (!linked && unlinked_.empty()) {
     p.text(1, 0, "no transcript yet", Style{th.dim, th.panel});
     return;
   }
-  if (!conv_.adapter()) {
+  if (linked && !conv_.adapter()) {
     p.text(1, 0, "no adapter for this agent — raw view only", Style{th.dim, th.panel});
     return;
   }
 
   // A call whose subagents had not shown yet, looked at once a second while
   // it runs: once they have, the chat is laid out again with them.
-  if (!awaiting_runs_.empty()) {
+  if (linked && !awaiting_runs_.empty()) {
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
     if (now - runs_checked_ms_ >= 1000) {
@@ -1846,6 +1869,8 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
   // the transcript, and the draft goes back under them.
   const size_t draft_before = draft_rows_;
   drop_draft_rows();
+  if (!linked) layout_unlinked(w);
+  else {
   check_chart_files();
   // A zoomed image fills the pane: a pane that changed height lays it out again.
   if (const int zr = std::max(8, p.height() - 2); zr != chart_env_.zoom_rows) {
@@ -1882,6 +1907,7 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
 
   resolve_moves(w, p.height(), f);
   reveal_zoomed(p.height());
+  }
   layout_draft(w);
   // Read back through the chat, the view stays put while the draft grows.
   if (scroll_ > 0) scroll_ = std::max(0, scroll_ + int(draft_rows_) - int(draft_before));
