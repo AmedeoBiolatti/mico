@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "adapters/adapter.h"
@@ -148,6 +149,10 @@ class Conversation {
   const std::vector<uint64_t>& pending_tools() const { return pending_tools_; }
   // Calls of mico's plot tool: their results say nothing worth showing.
   const std::vector<uint64_t>& chart_tools() const { return chart_tools_; }
+  // True for a call that set the agent's task list: the list is drawn under
+  // it (a Todo event), and its result only says the list changed.
+  bool todo_tool(uint64_t id) const { return id != 0 && todo_tools_.count(id) != 0; }
+  size_t todo_count() const { return todo_tools_.size(); }
   bool tool_pending(uint64_t id) const;
 
   // Optional questions in the window, oldest first. One is Open until a user
@@ -223,6 +228,7 @@ class Conversation {
   std::vector<uint64_t> questions_all_;
   std::vector<uint64_t> pending_tools_;
   std::vector<uint64_t> chart_tools_;
+  std::unordered_set<uint64_t> todo_tools_;
   std::vector<AsyncSlot> async_;
   uint64_t cards_gen_ = 0;
 

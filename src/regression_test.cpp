@@ -8,6 +8,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -445,6 +446,59 @@ int run_regression_tests() {
     check(session.exited() && dead.rank == 4 && dead.glyph == U'\u2717' && dead.color == app.theme().err &&
               std::string(dead.word) == "killed",
           "marks: a chat killed by SIGKILL is a red cross");
+  }
+
+  // A live omp chat's task list follows its transcript: picked up partway,
+  // it starts from the list the transcript last set, then takes each change
+  // omp writes; while omp works on it, the chat shows it under the messages.
+  {
+    const std::string path = base + "/.omp/agent/sessions/-todo-fixture/2026-01-01T00-00-00-000Z_todo-fixture.jsonl";
+    const auto result = [](const std::string& id, const std::string& first, const std::string& second) {
+      return R"({"type":"message","message":{"role":"toolResult","toolCallId":")" + id +
+             R"(","toolName":"todo","content":[{"type":"text","text":"ok"}],"details":{"op":"done","phases":[{"name":"Tasks","tasks":[)"
+             R"({"content":"Write the parser","status":")" + first + R"("},{"content":"Wire it in","status":")" + second +
+             R"("}]}],"storage":"session"},"isError":false}})" "\n";
+    };
+    put(path, R"({"type":"session","version":3,"id":"todo-fixture","cwd":")" + project + R"("})" "\n" +
+                  R"({"type":"message","message":{"role":"user","content":[{"type":"text","text":"build it"}]}})" "\n" +
+                  result("t1", "in_progress", "pending"));
+    App app;
+    LiveSession session;
+    LiveSession::Launch launch;
+    launch.agent = "omp"; launch.cwd = project; launch.session_id = "todo-fixture"; launch.origin = "todo-fixture";
+    launch.argv = {"/bin/cat"};
+    session.start(launch);
+    auto pane = make_session_pane(&session);
+    pane->set_app(&app);
+    Surface sf; sf.resize(80, 20);
+    Painter painter(sf, {0, 0, 80, 20});
+    pane->render(painter, true);
+    const auto pump_until = [&](const std::function<bool()>& done) {
+      for (int i = 0; i < 300 && !done(); ++i) { session.pump(); usleep(10000); }
+      return done();
+    };
+    check(pump_until([&] { return session.transcript() == path; }), "todo: a resumed omp chat finds its transcript");
+    check(pump_until([&] { return session.todo().total() == 2; }) && session.todo().closed() == 0 && session.todo().open(),
+          "todo: a chat picked up partway starts from the list it had");
+    put(path, result("t2", "completed", "in_progress"), true);
+    check(pump_until([&] { return session.todo().closed() == 1; }) && session.todo().phases[0].tasks[1].status == '>',
+          "todo: the list follows what omp writes");
+    // Working: the list is under the chat, with its bar.
+    session.pty().write("working\n");
+    pump_until([&] { return session.busy(); });
+    pane->render(painter, true);
+    const std::string shown = screen(sf);
+    check(session.busy() && shown.find("Todo ") != std::string::npos && shown.find(" 1/2") != std::string::npos &&
+              shown.find("\xE2\x98\x91 Write the parser") != std::string::npos &&
+              shown.find("\xE2\x97\x90 Wire it in") != std::string::npos,
+          "todo: a working chat shows its list under the messages");
+    put(path, result("t3", "completed", "completed"), true);
+    check(pump_until([&] { return !session.todo().open(); }), "todo: a list all done is closed");
+    session.pty().write("more\n");
+    pump_until([&] { return session.busy(); });
+    pane->render(painter, true);
+    check(screen(sf).find("Todo ") == std::string::npos, "todo: and is no longer shown under the chat");
+    session.pty().terminate();
   }
 
   {

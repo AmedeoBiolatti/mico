@@ -111,10 +111,21 @@ class ChatRenderer {
   bool in_flight_tool(std::string_view* name, std::string_view* summary, uint64_t* id = nullptr) const;
   // The work the agent runs in the background: a subagent among it is drawn
   // running under the call that started it. Stored views leave it empty.
+  // Those that report progress get a bar each under the chat.
   void set_background(const std::vector<BackgroundTask>& tasks) {
     running_agents_.clear();
-    for (const BackgroundTask& t : tasks)
+    progress_tasks_.clear();
+    for (const BackgroundTask& t : tasks) {
       if (t.kind == "agent") running_agents_.push_back(t.id);
+      if (t.fraction >= 0 && progress_tasks_.size() < kLiveProgressRows) progress_tasks_.push_back(t);
+    }
+  }
+  // The agent's task list as it stands, drawn under the chat while work on
+  // it goes on: a bar for how much is done, then the tasks. Null or empty
+  // for none. Stored views leave it unset.
+  void set_todo(const TodoList* list) {
+    if (list) live_todo_ = *list;
+    else live_todo_.clear();
   }
   // The reply the agent is still writing, as markdown (screen_reply()). It is
   // drawn under the chat as it grows, until the transcript holds a message
@@ -400,6 +411,29 @@ class ChatRenderer {
                      const std::vector<std::vector<uint8_t>>& chosen);
   void emit_scratch(Str s, RowStyle base, int indent, uint64_t tool_id, uint8_t q, uint8_t opt,
                     bool cont = false);
+  // --- task lists ----------------------------------------------------------
+  // One task: its mark, then its text wrapped under itself, at most
+  // `max_rows` rows of it (the last cut short with an ellipsis).
+  void emit_task(const TodoTask& t, RowStyle base, int indent, int w, uint64_t tool_id, size_t max_rows);
+  // A list under the call that set it: every task, by phase when it has
+  // more than one, or with `only` just those tasks ({phase, task}). At most
+  // `cap` tasks, then how many more there are.
+  void emit_todo(const TodoList& list, const std::vector<std::pair<int, int>>* only, int indent, int w,
+                 uint64_t tool_id, size_t cap);
+  // The Todo event of the call at `index`, and the call (one with a row of
+  // its own) of the Todo event at `index`; SIZE_MAX when the window has none.
+  size_t call_todo(size_t index) const;
+  size_t todo_call(size_t index, const Filters& f) const;
+  // The list the Todo event at `index` carries, as rows.
+  void layout_todo(size_t index, int w);
+  // The tasks whose status the Todo event at `index` changed, when the list
+  // before it in the window is the same tasks: an update reads as its change.
+  bool todo_update(size_t index, const TodoList& list, std::vector<std::pair<int, int>>& changed) const;
+  // What is live under the chat: background work's progress, the task list.
+  void layout_live(int w);
+  static constexpr size_t kLiveProgressRows = 3;
+  TodoList live_todo_;
+  std::vector<BackgroundTask> progress_tasks_;
   // Renders `text` into rows, capped at `cap` lines, appending a "… N more"
   // marker when it truncates. `markdown` selects prose rendering over verbatim.
   void emit_text(Str text, RowStyle base, int indent, int w, size_t cap, uint64_t tool_id,

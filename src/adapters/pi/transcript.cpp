@@ -460,6 +460,64 @@ bool custom_message(Arena& arena, std::string_view raw, std::vector<Event>& out)
   return true;
 }
 
+// omp's task list, as the details of its todo tool's result give it and as
+// its record of the user's own edit does: {"phases": [{"name": "Tasks",
+// "tasks": [{"content": "…", "status": "in_progress"}]}]}. False without a
+// task.
+bool read_phases(const js::Value& holder, TodoList& out) {
+  out.clear();
+  for_each_in(holder, "phases", [&](const js::Value& phase) {
+    TodoPhase p;
+    js::scan_object(phase.raw, [&](std::string_view k, const js::Value& v) {
+      if (k == "name") p.name = unescaped(v);
+      else if (k == "tasks" && v.is_array())
+        js::scan_array(v.raw, [&](const js::Value& task) {
+          if (!task.is_object()) return true;
+          TodoTask t;
+          js::scan_object(task.raw, [&](std::string_view tk, const js::Value& tv) {
+            if (tk == "content") t.text = unescaped(tv);
+            else if (tk == "status") t.status = todo_status(tv.body());
+            return true;
+          });
+          if (!t.text.empty()) p.tasks.push_back(std::move(t));
+          return true;
+        });
+      return true;
+    });
+    if (!p.tasks.empty()) out.phases.push_back(std::move(p));
+  });
+  return !out.empty();
+}
+
+// The list a todo call's result leaves: every op answers with the whole of
+// it. A failed call changed nothing, and says so in words alone.
+bool todo_result(const js::Value& message, TodoList& out) {
+  std::string_view role, tool;
+  js::Value details{};
+  bool is_error = false;
+  js::scan_object(message.raw, [&](std::string_view k, const js::Value& v) {
+    if (k == "role") role = v.body();
+    else if (k == "toolName") tool = v.body();
+    else if (k == "details") details = v;
+    else if (k == "isError") is_error = v.is_true();
+    return true;
+  });
+  return role == "toolResult" && tool == "todo" && !is_error && read_phases(details, out);
+}
+
+// The list as the user left it, editing it in omp's own panel: a custom
+// record, {"customType": "user_todo_edit", "data": {"phases": […]}}.
+bool user_todo_edit(std::string_view raw, TodoList& out) {
+  std::string_view custom;
+  js::Value data{};
+  js::scan_object(raw, [&](std::string_view k, const js::Value& v) {
+    if (k == "customType") custom = v.body();
+    else if (k == "data") data = v;
+    return true;
+  });
+  return custom == "user_todo_edit" && read_phases(data, out);
+}
+
 // A write to "agent://<name>" is omp's way of messaging another agent: shown
 // as who it goes to and what it says, not as a path.
 Str agent_write_summary(Arena& arena, std::string_view name, const js::Value& args) {
@@ -589,6 +647,12 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     custom(raw);
     return;
   }
+  if (type == "custom") {
+    // Its own bookkeeping, but for the task list as the user edited it.
+    if (TodoList list; raw.find("user_todo_edit") != std::string_view::npos && user_todo_edit(raw, list))
+      out.push_back(make_todo_event(arena, list, 0));
+    return;
+  }
   if (type != "message") {
     if (type != "session" && type != "session_init" && type != "title" && type != "title_change" &&
         type != "session_info" && type != "model_change" && type != "thinking_level_change" && type != "custom" &&
@@ -694,6 +758,8 @@ void PiFamilyAdapter::parse(std::string_view raw, Arena& arena, std::vector<Even
     warn_content(arena, out, id(), result);
     if (e.ok) e.detail = edit_diff(arena, message);
     out.push_back(e);
+    // A todo call's result is the list it left, drawn as one.
+    if (TodoList list; todo_result(message, list)) out.push_back(make_todo_event(arena, list, e.tool_id));
     return;
   }
 

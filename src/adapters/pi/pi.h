@@ -17,6 +17,9 @@ class PiFamilyAdapter : public Adapter {
   void parse(std::string_view raw, Arena& arena, std::vector<Event>& out) const override;
   void observe(std::string_view raw, SessionState& st) const override;
   void seed_state(SessionState& st) const override;
+  // omp's todo tool, whose result carries the list. pi has no such tool of
+  // its own; an extension's that answers in the same shape reads the same.
+  std::string_view todo_needle() const override { return "\"phases\""; }
 
   // tools.cpp
   void read_tools(std::string_view raw, uint64_t offset, ToolSink& sink) const override;
@@ -45,6 +48,8 @@ class PiFamilyAdapter : public Adapter {
 
   // screen.cpp
   std::string screen_reply(const Vt& vt) const override;
+  // A message reaches the transcript whole, with the calls it makes.
+  bool writes_whole_messages() const override { return true; }
 
   // The agent's directory in a project, for the project's prompts and skills:
   // ".pi", ".omp".
@@ -80,6 +85,12 @@ class PiFamilyAdapter : public Adapter {
   // row is reliably "work in flight". Their chat view is transcript-only; the
   // pane title and state chips already say the agent is working.
   void live_rows(const Vt&, std::vector<int>& out, int) const override { out.clear(); }
+
+ protected:
+  // Rows [start, end) of the screen that read as a reply being written: on
+  // the terminal's own background, a column in, right above the input box.
+  // False when there are none.
+  bool reply_rows(const Vt& vt, int& start, int& end) const;
 };
 
 // Sessions are ~/.pi/agent/sessions/<cwd-slug>/<timestamp>_<id>.jsonl
@@ -121,6 +132,7 @@ class OmpAdapter final : public PiFamilyAdapter {
   // another daemon, until it next reports).
   bool busy(const Liveness& l) const override;
   bool awaits_input(const Vt& vt) const override;
+  bool screen_progress(const Vt& vt, progress::Progress& out) const override;
 
   // background.cpp
   void read_background(std::string_view raw, uint64_t offset, BackgroundTasks& t) const override;

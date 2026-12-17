@@ -24,7 +24,7 @@ bool in_scope(EventKind k, const SearchScope& s) {
       return true;
     case EventKind::Thinking: return s.thinking;
     // A tool's output counts while tools are shown: opening the call shows it.
-    case EventKind::ToolCall: case EventKind::ToolResult: case EventKind::TaskStatus:
+    case EventKind::ToolCall: case EventKind::ToolResult: case EventKind::TaskStatus: case EventKind::Todo:
       return s.tools;
     case EventKind::Meta: return s.meta;
     default: return false;

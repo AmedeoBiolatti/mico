@@ -1,8 +1,11 @@
 #include "adapters/pi/pi.h"
 
 #include <algorithm>
+#include <cctype>
 
 #include "adapters/screen.h"
+#include "base/progress.h"
+#include "base/text.h"
 #include "vt/vt.h"
 
 // Reading what pi and omp draw: the reply they are writing, before their
@@ -48,6 +51,95 @@ int list_column(const VtRow& r) {
 // The cell at `x`, its code point, or 0 past the row.
 char32_t cp_at(const VtRow& r, int x) { return x >= 0 && x < int(r.size()) ? r[size_t(x)].cp : 0; }
 
+// --- omp's dock -------------------------------------------------------------
+// Between its chat and its input box omp keeps a dock: the task list, the
+// jobs it left running, a widget an extension or a job put there, progress
+// of its own. Each is drawn like a reply, a column in on the terminal's own
+// background, in blocks a blank row apart, so the bottom of a reply is told
+// from the top of the dock by what the blocks under it are.
+
+// The row without its indent.
+std::string_view body_of(const std::string& text) {
+  const size_t at = text.find_first_not_of(' ');
+  return at == std::string::npos ? std::string_view() : std::string_view(text).substr(at);
+}
+
+// A tree's own glyphs, as omp's symbol sets draw one (box drawing or ASCII).
+bool tree_glyph(char32_t c) {
+  return c == U'\u251C' || c == U'\u2502' || c == U'\u2514' || c == U'\u2570' || c == U'\u2500' ||
+         c == U'|' || c == U'`' || c == U'+';
+}
+
+// A bar drawn in blocks and shades ("██████░░░░"), eight cells or more of
+// it: a meter. Prose has none, and a table's rules are other glyphs.
+bool meter_row(const VtRow& r) {
+  int run = 0;
+  for (const Cell& c : r) {
+    if (!c.width) continue;
+    run = (c.cp >= 0x2588 && c.cp <= 0x258F) || (c.cp >= 0x2591 && c.cp <= 0x2593) ? run + 1 : 0;
+    if (run >= 8) return true;
+  }
+  return false;
+}
+
+// "12s", "3m", "1m 05s", "2h 10m": how long a job has run, as its row ends.
+bool ends_in_elapsed(std::string_view t) {
+  const auto unit_at = [&](size_t end, size_t* begin) {
+    if (end < 2 || (t[end - 1] != 's' && t[end - 1] != 'm' && t[end - 1] != 'h')) return false;
+    size_t i = end - 1;
+    while (i > 0 && std::isdigit(uint8_t(t[i - 1]))) i--;
+    if (i == end - 1) return false;
+    *begin = i;
+    return true;
+  };
+  size_t at = 0;
+  if (!unit_at(t.size(), &at)) return false;
+  if (at > 0 && t[at - 1] == ' ') {
+    size_t first = 0;
+    if (unit_at(at - 1, &first)) at = first;
+  }
+  // Set apart from the job's name by the gap that right-aligns it.
+  return at >= 2 && t[at - 1] == ' ' && t[at - 2] == ' ';
+}
+
+// A block of rows [a, b) that is the dock's, not a reply's.
+bool dock_block(const Vt& vt, int a, int b) {
+  const int width = vt.width();
+  // The task list: "TODO", then its tree. (The tree's rows may already have
+  // been taken for the title row above the status bar, leaving the heading.)
+  if (body_of(row_text(vt.row(a))) == "TODO") {
+    bool tree = true;
+    for (int y = a + 1; y < b; y++) tree &= tree_glyph(row_lead(vt.row(y)));
+    if (tree) return true;
+  }
+  bool jobs = true, aside = true;
+  for (int y = a; y < b; y++) {
+    const VtRow& r = vt.row(y);
+    // A job's widget: a meter, and whatever it says beside it.
+    if (meter_row(r)) return true;
+    const std::string text = row_text(r);
+    const std::string_view t = body_of(text);
+    // Jobs left running, each ending in how long it has run, at the edge.
+    jobs &= (int(text::str_width(text)) >= width - 3 && ends_in_elapsed(t)) || (t.starts_with("+") && t.ends_with(" more"));
+    // omp's own progress (a download, a compaction) is set against the right edge.
+    aside &= row_indent(r) >= std::max(8, width / 3);
+  }
+  return jobs || aside;
+}
+
+// Where the dock starts in rows [start, end) that read as a reply: `end`
+// when no block at their bottom is the dock's.
+int dock_top(const Vt& vt, int start, int end) {
+  while (end > start) {
+    int a = end;
+    while (a > start && !row_is_blank(vt.row(a - 1))) a--;
+    if (a == end || !dock_block(vt, a, end)) break;
+    end = a;
+    while (end > start && row_is_blank(vt.row(end - 1))) end--;
+  }
+  return end;
+}
+
 }  // namespace
 
 bool screen_awaits_omp_input(const Vt& vt) {
@@ -83,11 +175,12 @@ bool OmpAdapter::awaits_input(const Vt& vt) const {
 // Both draw the reply one column in, under whatever came before it in the
 // turn; pi's input box is two rules at the bottom, omp's a status bar in a
 // background of its own with "Working…" or the session's title above it.
-std::string PiFamilyAdapter::screen_reply(const Vt& vt) const {
+// Rows [start, end) are what reads as a reply there, omp's dock included.
+bool PiFamilyAdapter::reply_rows(const Vt& vt, int& start, int& end) const {
   const int total = vt.total_rows();
   int bottom = total - 1;
   while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
-  if (bottom < 0) return {};
+  if (bottom < 0) return false;
   const int lowest = std::max(0, bottom - 12);
 
   int floor = -1;  // the first row below the chat
@@ -101,15 +194,33 @@ std::string PiFamilyAdapter::screen_reply(const Vt& vt) const {
     for (int y = bottom; y >= lowest && floor < 0; y--)
       if (is_rule(vt.row(y)) && ++rules == 2) floor = y;
   }
-  if (floor <= 0) return {};
+  if (floor <= 0) return false;
 
-  int end = floor;
+  end = floor;
   while (end > 0 && row_is_blank(vt.row(end - 1))) end--;
-  int start = end;
+  start = end;
   while (start > 0 && reply_row(vt.row(start - 1))) start--;
   while (start < end && row_is_blank(vt.row(start))) start++;
+  return start < end;
+}
+
+std::string PiFamilyAdapter::screen_reply(const Vt& vt) const {
+  int start = 0, end = 0;
+  if (!reply_rows(vt, start, end)) return {};
+  // The dock under the reply is omp's own furniture, not what it is saying.
+  if (id() == "omp") end = dock_top(vt, start, end);
   if (start >= end) return {};
   return rows_markdown(vt, start, end, 1, vt.width() - 1);
+}
+
+// A job omp left running may have a widget in the dock, its meter a bar and
+// a count ("pages indexed  ██████░░░░  21/48"): the lowest one is read.
+bool OmpAdapter::screen_progress(const Vt& vt, progress::Progress& out) const {
+  int start = 0, end = 0;
+  if (!reply_rows(vt, start, end)) return false;
+  for (int y = end - 1; y >= dock_top(vt, start, end); y--)
+    if (meter_row(vt.row(y)) && progress::parse(row_text(vt.row(y)), out)) return true;
+  return false;
 }
 
 }  // namespace mico

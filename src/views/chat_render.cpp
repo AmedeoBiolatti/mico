@@ -2,6 +2,7 @@
 
 #include "core/settings.h"
 #include "base/json.h"
+#include "base/progress.h"
 #include "base/time.h"
 
 #include <sys/stat.h>
@@ -38,6 +39,10 @@ constexpr size_t kMaxRowsPerEvent = 200;
 // shown whole, however long: it is the conversation.
 constexpr size_t kWholeMessage = size_t(-1);
 constexpr size_t kCollapsedResultRows = 3;
+// Tasks a list shows under its call before the call is opened, and under
+// the chat while it is worked on.
+constexpr size_t kCollapsedTodoTasks = 10;
+constexpr size_t kLiveTodoTasks = 8;
 // An agent's message to another, before it is opened.
 constexpr size_t kCollapsedPeerRows = 8;
 // Ceiling on retained transcript text. Scrolling back through a 200 MB rollout
@@ -254,7 +259,10 @@ void ChatRenderer::poll_growth() {
 }
 
 void ChatRenderer::grow_forwards(size_t max_lines) {
+  const size_t lists = conv_.todo_count();
   conv_.grow_forwards(max_lines);
+  // A task list is drawn under its call, which may be laid out already.
+  if (conv_.todo_count() != lists) relayout_ = true;
   prune_answers();
   sync_cards();
   classify(0);
@@ -339,10 +347,15 @@ bool ChatRenderer::visible(size_t i, const Filters& f) const {
     case EventKind::Peer: return f.show_tools();
     // A tool's image (a screenshot) shows with tool calls; the user's always.
     case EventKind::Image: return !e.tool_id || f.show_tools();
+    // The task list as a call left it: a step like the call it is under.
+    case EventKind::Todo: return f.show_tools();
     case EventKind::ToolResult:
       // An optional question's result is only codex's receipt; the answer
       // arrives later as a message and is drawn on the card.
       if (async_slot(e.tool_id)) return false;
+      // A task list's call is answered by the list, drawn under it; what the
+      // tool said back only repeats it in words. A failure still shows.
+      if (e.ok && conv_.todo_tool(e.tool_id)) return false;
       // A chart that was drawn needs no "drawn" under it; one that could not
       // be still shows why.
       if (e.ok && std::find(conv_.chart_tools().begin(), conv_.chart_tools().end(), e.tool_id) != conv_.chart_tools().end())
@@ -635,7 +648,8 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
       }
       emit_scratch(scratch_.close(off), RowStyle::Tool, 2, e.tool_id, 0, 0xFF);
 
-      if (open && !e.summary.empty()) {
+      // Opened, a task list's call shows the whole list, not its arguments.
+      if (open && !e.summary.empty() && !conv_.todo_tool(e.tool_id)) {
         // An expanded Edit or apply_patch is a diff; show it as one, in the
         // language of the file it edits.
         const bool diff = !e.detail.empty();
@@ -651,12 +665,22 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
                   e.tool_id, false, diff);
         output_lang_ = nullptr;
       }
+      // The list this call set goes under it, whichever of the calls made
+      // with it the answer came after.
+      if (const size_t list = call_todo(index); list != SIZE_MAX) layout_todo(list, w);
       if (spawns_agents(e)) layout_runs(e);
       break;
     }
 
     case EventKind::Question:
       layout_question(e, w);
+      break;
+
+    // A task list is drawn under the call that set it, wherever in the
+    // transcript the list itself came: here only when that call is not
+    // there to draw it (out of the window, or the user's own edit).
+    case EventKind::Todo:
+      if (todo_call(index, f) == SIZE_MAX) layout_todo(index, w);
       break;
 
     case EventKind::Notice: {
@@ -775,9 +799,15 @@ bool ChatRenderer::draft_shown() {
   // Held by the transcript once a message of the current turn reads the same.
   const std::string d = reading(draft_, 8000);
   draft_committed_ = d.empty();
+  // Nothing is being written while a call of this turn waits on its result,
+  // for an agent whose message reaches the transcript with its calls: what
+  // its screen shows under the chat then is its own panel (omp's task list,
+  // its jobs).
+  const bool whole = conv_.adapter() && conv_.adapter()->writes_whole_messages() && conv_.at_tail();
   for (size_t i = conv_.events().size(); i-- > 0 && !draft_committed_;) {
     const Event& e = conv_.events()[i];
     if (e.kind == EventKind::User) break;
+    if (whole && e.kind == EventKind::ToolCall && conv_.tool_pending(e.tool_id)) draft_committed_ = true;
     // Thinking too: Claude draws a thinking block that has text in it as a
     // reply line ("● S05 is re-rendered, so…") above the tool it leads to, so
     // the screen reads it as a reply; it reaches the transcript as thinking.
@@ -808,13 +838,206 @@ void ChatRenderer::layout_unlinked(int w) {
   }
 }
 
+// --- task lists and progress ---------------------------------------------------
+
+void ChatRenderer::emit_task(const TodoTask& t, RowStyle base, int indent, int w, uint64_t tool_id,
+                             size_t max_rows) {
+  // ☑ done, ◐ being done, ☐ to do, ☒ dropped. What is finished reads as
+  // finished, as a markdown task does; what is being done stands out.
+  const std::string_view mark = t.status == 'x'   ? "\xE2\x98\x91 "
+                                : t.status == '>' ? "\xE2\x97\x90 "
+                                : t.status == '-' ? "\xE2\x98\x92 "
+                                                  : "\xE2\x98\x90 ";
+  const md::Ink mark_ink = t.status == 'x' ? md::Ink::Added : t.status == '>' ? md::Ink::Bullet : md::Ink::Text;
+  const uint8_t attr = t.closed() ? md::kAttrDim | md::kAttrStrike : t.status == '>' ? md::kAttrBold : 0;
+  const int cols = std::max(4, w - indent - 2);
+  std::string body = text::oneline(t.text, 1 << 20);
+  thread_local std::vector<text::Span> spans;
+  spans.clear();
+  text::wrap_spans(body, cols, spans, max_rows + 1);
+  if (spans.size() > max_rows) {
+    // Too long for its rows: the last one ends in an ellipsis.
+    const size_t from = spans[max_rows - 1].off;
+    body = body.substr(0, from) + text::oneline(std::string_view(body).substr(from), cols);
+    spans.resize(max_rows);
+    spans.back().len = uint32_t(body.size() - from);
+  }
+  const Str m = scratch_.add(mark);
+  const Str b = scratch_.add(body);
+  for (size_t i = 0; i < spans.size(); i++) {
+    const uint32_t first = uint32_t(segs_.size());
+    if (i == 0) segs_.push_back(md::Seg{m.off | kScratch, m.len, mark_ink, uint8_t(t.status == ' ' ? md::kAttrDim : 0)});
+    segs_.push_back(md::Seg{(b.off + spans[i].off) | kScratch, spans[i].len, md::Ink::Text, attr});
+    rows_.push_back(Row{tool_id, first, cur_line_, uint16_t(segs_.size() - first), uint8_t(indent + (i ? 2 : 0)),
+                        base, Gutter::None});
+  }
+}
+
+void ChatRenderer::emit_todo(const TodoList& list, const std::vector<std::pair<int, int>>* only, int indent,
+                             int w, uint64_t tool_id, size_t cap) {
+  const auto note = [&](const std::string& text, int at) {
+    emit_scratch(scratch_.add(text), RowStyle::Dim, at, tool_id, 0, 0xFF);
+  };
+  size_t shown = 0, total = 0;
+  if (only) {
+    total = only->size();
+    for (const auto& [p, t] : *only) {
+      if (shown == cap) break;
+      emit_task(list.phases[size_t(p)].tasks[size_t(t)], RowStyle::Work, indent, w, tool_id, 4);
+      shown++;
+    }
+  } else {
+    total = size_t(list.total());
+    const bool phased = list.phases.size() > 1;
+    for (const TodoPhase& p : list.phases) {
+      if (shown == cap) break;
+      // A phase, and how far along it is.
+      if (phased)
+        note(text::oneline(p.name.empty() ? "Tasks" : p.name, std::max(4, w - indent - 10)) + " \xC2\xB7 " +
+                 std::to_string(p.closed()) + "/" + std::to_string(p.tasks.size()),
+             indent);
+      for (const TodoTask& t : p.tasks) {
+        if (shown == cap) break;
+        emit_task(t, RowStyle::Work, indent + (phased ? 2 : 0), w, tool_id, 4);
+        shown++;
+      }
+    }
+  }
+  if (shown < total) note("\xE2\x80\xA6 " + std::to_string(total - shown) + " more", indent);
+}
+
+// How far a list may be from its call: an agent that makes its calls
+// together answers them together, the list after the last of them.
+constexpr size_t kTodoReach = 256;
+
+size_t ChatRenderer::call_todo(size_t index) const {
+  const Event& call = conv_.events()[index];
+  if (!conv_.todo_tool(call.tool_id)) return SIZE_MAX;
+  const size_t end = std::min(conv_.events().size(), index + 1 + kTodoReach);
+  for (size_t i = index + 1; i < end; i++) {
+    const Event& e = conv_.events()[i];
+    if (e.kind == EventKind::Todo && e.tool_id == call.tool_id) return i;
+  }
+  return SIZE_MAX;
+}
+
+size_t ChatRenderer::todo_call(size_t index, const Filters& f) const {
+  const Event& list = conv_.events()[index];
+  if (!list.tool_id) return SIZE_MAX;
+  for (size_t i = index, seen = 0; i-- > 0 && seen < kTodoReach; seen++) {
+    const Event& e = conv_.events()[i];
+    // A call shown in the activity row has no row of its own to draw under.
+    if (e.kind == EventKind::ToolCall && e.tool_id == list.tool_id) return visible(i, f) ? i : SIZE_MAX;
+  }
+  return SIZE_MAX;
+}
+
+// An update is drawn as what it changed — the task ticked off, the one
+// started — and the whole list when its call is opened, or when the list
+// itself is new.
+void ChatRenderer::layout_todo(size_t index, int w) {
+  const Event& e = conv_.events()[index];
+  TodoList list;
+  if (!todo_parse(conv_.arena().view(e.text), list)) return;
+  // Set by the user in the agent's own panel: no call above to name it.
+  if (!e.tool_id) emit_scratch(scratch_.add("task list edited"), RowStyle::Dim, 2, 0, 0, 0xFF);
+  const bool open = e.tool_id && expanded(e.tool_id);
+  thread_local std::vector<std::pair<int, int>> changed;
+  const bool update = !open && todo_update(index, list, changed);
+  emit_todo(list, update ? &changed : nullptr, 4, w, e.tool_id, open ? kMaxRowsPerEvent : kCollapsedTodoTasks);
+}
+
+bool ChatRenderer::todo_update(size_t index, const TodoList& list, std::vector<std::pair<int, int>>& changed) const {
+  // The list before this one, when it is near: a list in use is set again
+  // every few steps.
+  for (size_t i = index, seen = 0; i-- > 0 && seen < 4000; seen++) {
+    const Event& e = conv_.events()[i];
+    if (e.kind != EventKind::Todo) continue;
+    // In a turn folded away, its text with it: the list is shown whole.
+    if (e.bare) return false;
+    TodoList before;
+    return todo_parse(conv_.arena().view(e.text), before) && todo_changes(before, list, changed);
+  }
+  return false;
+}
+
+// Under the chat, after the draft: what the agent has running and where its
+// task list stands, each drawn by mico rather than read off the agent's own
+// panel. A bar for each background task that reports progress, then the list
+// with a bar of its own.
+void ChatRenderer::layout_live(int w) {
+  const bool todo = !live_todo_.empty();
+  if (progress_tasks_.empty() && !todo) return;
+  rows_.push_back(Row{0, 0, cur_line_, 0, 0, RowStyle::Gap, Gutter::None});
+  // A row of segments, each a piece of scratch text in its own ink.
+  struct Piece {
+    std::string text;
+    md::Ink ink;
+    uint8_t attr;
+  };
+  const auto row = [&](std::initializer_list<Piece> pieces, RowStyle base, int indent) {
+    const uint32_t first = uint32_t(segs_.size());
+    for (const Piece& p : pieces) {
+      if (p.text.empty()) continue;
+      const Str t = scratch_.add(p.text);
+      segs_.push_back(md::Seg{t.off | kScratch, t.len, p.ink, p.attr});
+    }
+    rows_.push_back(Row{0, first, cur_line_, uint16_t(segs_.size() - first), uint8_t(indent), base, Gutter::None});
+  };
+  const int bar_w = std::clamp(w / 5, 8, 24);
+
+  for (const BackgroundTask& t : progress_tasks_) {
+    // ▶ what it is, its bar, then how far and how long is left.
+    const std::string how = " " + background_progress(t, 0);
+    const int room = w - 2 - 2 - bar_w - 1 - text::str_width(how);
+    const std::string what = text::oneline(t.what.empty() ? t.id : t.what, std::max(8, room));
+    row({{"\xE2\x96\xB6 ", md::Ink::Bullet, 0},
+         {what + " ", md::Ink::Text, 0},
+         {progress::bar(std::clamp(t.fraction, 0.0, 1.0), bar_w), md::Ink::Meter, 0},
+         {how, md::Ink::Text, md::kAttrDim}},
+        RowStyle::Assistant, 2);
+  }
+  if (!todo) return;
+
+  // "Todo", the bar, the count; with phases, which one work is in.
+  const int total = live_todo_.total(), closed = live_todo_.closed();
+  const int at = live_todo_.active_phase();
+  const TodoPhase& phase = live_todo_.phases[size_t(at)];
+  std::string count = " " + std::to_string(closed) + "/" + std::to_string(total);
+  if (live_todo_.phases.size() > 1)
+    count += " \xC2\xB7 " + text::oneline(phase.name.empty() ? "Tasks" : phase.name, std::max(8, w - bar_w - 30)) + " " +
+             std::to_string(at + 1) + "/" + std::to_string(live_todo_.phases.size());
+  row({{"Todo ", md::Ink::Bold, 0},
+       {progress::bar(total ? double(closed) / total : 0, bar_w), md::Ink::Meter, 0},
+       {count, md::Ink::Text, md::kAttrDim}},
+      RowStyle::Question, 2);
+
+  // The phase work is in: a window around the first task still open when
+  // there are more than fit, saying how many lie outside it.
+  const size_t n = phase.tasks.size();
+  size_t from = 0, to = n;
+  if (n > kLiveTodoTasks) {
+    size_t open = 0;
+    while (open < n && phase.tasks[open].closed()) open++;
+    from = std::min(open > 2 ? open - 2 : 0, n - kLiveTodoTasks);
+    to = from + kLiveTodoTasks;
+  }
+  const auto more = [&](size_t count, const char* what) {
+    row({{"\xE2\x80\xA6 " + std::to_string(count) + what, md::Ink::Text, md::kAttrDim}}, RowStyle::Dim, 3);
+  };
+  if (from > 0) more(from, " earlier");
+  for (size_t i = from; i < to; i++) emit_task(phase.tasks[i], RowStyle::Assistant, 3, w, 0, 2);
+  if (to < n) more(n - to, " more");
+}
+
 void ChatRenderer::layout_draft(int w) {
   draft_rows_ = 0;
   // Only under the newest message: a window re-anchored further back does not
   // end where the draft goes.
   if (conv_.parsed_to() != conv_.file().line_count()) return;
   const bool draft = draft_shown();
-  if (!draft && aside_q_.empty()) return;
+  const bool live = !progress_tasks_.empty() || !live_todo_.empty();
+  if (!draft && !live && aside_q_.empty()) return;
   const size_t before = rows_.size();
   draft_segs_ = segs_.size();
   draft_scratch_ = scratch_.bytes();
@@ -830,6 +1053,7 @@ void ChatRenderer::layout_draft(int w) {
     // Answer or not is known only once the turn ends.
     flush_lines(RowStyle::Work, 0, 0, Gutter::None);
   }
+  if (live) layout_live(w);
   if (!aside_q_.empty()) {
     // The side question reads as an aside, not a turn: headed like a question
     // card, the answer indented under it, the keys in a hint line.
@@ -2042,7 +2266,8 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
       // draw ☐ and ☑ nearly alike.
       if (option_on) { st.fg = th.accent; st.a |= attr::kBold; }
       // Code blocks have their own surface; inline code is a chip of it.
-      st.bg = r.code || sg.ink == md::Ink::Code ? th.code_bg : bg;
+      // A meter keeps the track its ink gave it.
+      if (sg.ink != md::Ink::Meter) st.bg = r.code || sg.ink == md::Ink::Code ? th.code_bg : bg;
       if (r.tint) {
         st.a &= uint16_t(~attr::kItalic);  // code, not an aside: upright, whatever the row's style
         st.bg = (sg.attr & md::kAttrStrong) ? (r.tint == 1 ? th.added_strong : th.removed_strong) : tint_bg;

@@ -255,6 +255,36 @@ bool ClaudeAdapter::owns_images(std::string_view raw) const {
   return message && !compact_summary;
 }
 
+namespace {
+
+// The list a TodoWrite call sets: its input is the whole of it, {"todos":
+// [{"content": "Run the tests", "status": "in_progress", "activeForm": …}]}.
+bool todo_write(const js::Value& input, TodoList& out) {
+  out.clear();
+  if (!input.is_object()) return false;
+  TodoPhase phase;
+  js::scan_object(input.raw, [&](std::string_view k, const js::Value& v) {
+    if (k != "todos" || !v.is_array()) return true;
+    js::scan_array(v.raw, [&](const js::Value& item) {
+      if (!item.is_object()) return true;
+      TodoTask t;
+      js::scan_object(item.raw, [&](std::string_view tk, const js::Value& tv) {
+        if (tk == "content" && tv.is_string()) js::unescape_append(tv.body(), t.text);
+        else if (tk == "status") t.status = todo_status(tv.body());
+        return true;
+      });
+      if (!t.text.empty()) phase.tasks.push_back(std::move(t));
+      return true;
+    });
+    return false;
+  });
+  if (phase.tasks.empty()) return false;
+  out.phases.push_back(std::move(phase));
+  return true;
+}
+
+}  // namespace
+
 void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>& out) const {
   // Metadata records (mode, permission-mode, ai-title, …) write "type" as
   // their first key, so they are rejected after one member. User and
@@ -446,6 +476,9 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
       return true;
     }
     out.push_back(e);
+    // The call that sets the task list carries the list, drawn under it.
+    if (TodoList list; e.kind == EventKind::ToolCall && name.body() == "TodoWrite" && todo_write(input, list))
+      out.push_back(make_todo_event(arena, list, e.tool_id));
     return true;
   });
   if (stop_reason == "end_turn" || stop_reason == "stop_sequence") {

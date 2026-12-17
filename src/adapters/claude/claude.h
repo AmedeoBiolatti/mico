@@ -18,6 +18,7 @@ class ClaudeAdapter final : public Adapter {
   bool owns_images(std::string_view raw) const override;
   void observe(std::string_view raw, SessionState& st) const override;
   void seed_state(SessionState& st) const override;
+  std::string_view todo_needle() const override { return "\"TodoWrite\""; }
 
   // tools.cpp
   void read_tools(std::string_view raw, uint64_t offset, ToolSink& sink) const override;

@@ -6,12 +6,14 @@
 #include <string_view>
 #include <vector>
 
+#include "base/progress.h"
 #include "model/background.h"
 #include "model/changes.h"
 #include "model/commands.h"
 #include "model/event.h"
 #include "model/launch.h"
 #include "model/session_ref.h"
+#include "model/todo.h"
 #include "model/tools.h"
 #include "model/usage.h"
 #include "model/state.h"
@@ -23,6 +25,14 @@ namespace mico {
 // "mico_plot", from mico's extension (see LaunchExtras::tool_extension).
 inline bool is_mico_plot(std::string_view name) {
   return name == "mcp__mico__plot" || name == "mico__plot" || name == "mico.plot" || name == "mico_plot";
+}
+// A task list as an event, under the call `tool_id` that set it.
+inline Event make_todo_event(Arena& arena, const TodoList& list, uint64_t tool_id) {
+  Event e;
+  e.kind = EventKind::Todo;
+  e.tool_id = tool_id;
+  e.text = arena.add(todo_text(list));
+  return e;
 }
 // Its call as an event: the arguments, as a ```chart block to draw.
 inline void make_chart_event(Event& e, Arena& arena, std::string_view args_json) {
@@ -190,6 +200,15 @@ class Adapter {
   // its agent writes, and shows what is still running.
   virtual void read_background(std::string_view raw, uint64_t offset, BackgroundTasks& t) const {}
 
+  // The task list one transcript line leaves the agent with, when the line
+  // sets it: the last Todo event parse() makes of it. A live session feeds it
+  // the lines its agent writes, and shows the list while work on it goes on.
+  // False, `out` untouched, for any other line.
+  bool read_todo(std::string_view raw, TodoList& out) const;
+  // Text every line that sets the list holds, so the rest are turned away
+  // unparsed; empty for an agent that keeps no list.
+  virtual std::string_view todo_needle() const { return {}; }
+
   // --- Usage ---------------------------------------------------------------
 
   // Adds the tokens (and, where the agent writes them, the dollars and the
@@ -311,6 +330,15 @@ class Adapter {
   // The reply the agent is writing, read off its screen as markdown, before
   // its transcript has it. Empty when there is none or it cannot be read.
   virtual std::string screen_reply(const Vt& vt) const { return {}; }
+  // True for an agent that writes a message into its transcript only once
+  // the whole of it is there, its calls included. While one of those calls
+  // waits on its result such an agent is writing nothing: what its screen
+  // shows under the chat then is its own furniture, not a reply.
+  virtual bool writes_whole_messages() const { return false; }
+  // Progress the agent's own screen shows for work it left running (omp's
+  // job widget), for a task whose output mico cannot read. False when it
+  // shows none.
+  virtual bool screen_progress(const Vt& vt, progress::Progress& out) const { return false; }
 
   // --- Side questions --------------------------------------------------------
 

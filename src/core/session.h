@@ -214,6 +214,10 @@ class LiveSession {
   // moved off its turn — from the lines it writes while this process runs:
   // what an earlier process left running went with it.
   const std::vector<BackgroundTask>& background() const { return bg_.running; }
+  // The agent's task list as its transcript last set it; empty when it keeps
+  // none. Read as the transcript grows and, for a chat picked up partway (a
+  // resume, a reloaded daemon), from the end of what was there already.
+  const TodoList& todo() const { return todo_; }
   // Who this is, for a crash report: "claude <id> in <folder>". Kept, so the
   // pointer outlives the call (see logs::doing()).
   const char* crumb();
@@ -329,6 +333,11 @@ class LiveSession {
   int64_t bg_poll_ms_ = 0;
   int64_t bg_progress_ms_ = 0;
   std::string bg_tasks_dir_;  // where Claude writes this session's task output
+  TodoList todo_;
+  std::string todo_file_;  // the transcript todo_ was read from
+  // Finds the list as it stood at byte `upto` of the transcript, from the
+  // records before it.
+  void seed_todo(uint64_t upto);
 };
 
 

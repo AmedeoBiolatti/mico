@@ -494,6 +494,41 @@ void LiveSession::go_on_in(const std::string& id) {
   MLOG("transcript continued: %s -> %s", agent_.c_str(), transcript_.c_str());
 }
 
+// The newest list among the records that end before byte `upto`: the last
+// few megabytes are enough, a list in use being set again every few steps.
+void LiveSession::seed_todo(uint64_t upto) {
+  todo_.clear();
+  if (!adapter_ || adapter_->todo_needle().empty() || upto == 0) return;
+  constexpr uint64_t kSpan = 4u << 20;
+  const uint64_t from = upto > kSpan ? upto - kSpan : 0;
+  const int fd = open(transcript_.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  std::string tail(size_t(upto - from), '\0');
+  size_t got = 0;
+  while (got < tail.size()) {
+    const ssize_t n = pread(fd, tail.data() + got, tail.size() - got, off_t(from + got));
+    if (n <= 0) break;
+    got += size_t(n);
+  }
+  close(fd);
+  tail.resize(got);
+  // Newest first; the first line of a span cut out of the middle is partial.
+  size_t end = tail.size();
+  while (end > 0) {
+    if (tail[end - 1] == '\n') { end--; continue; }
+    const size_t nl = tail.rfind('\n', end - 1);
+    const size_t start = nl == std::string::npos ? 0 : nl + 1;
+    if (start == 0 && from > 0) break;
+    bool found = false;
+    for_each_record(std::string_view(tail).substr(start, end - start), [&](std::string_view line, size_t) {
+      found |= adapter_->read_todo(line, todo_);
+      return true;
+    });
+    if (found) return;
+    end = start;
+  }
+}
+
 bool LiveSession::follow_background() {
   if (!adapter_ || transcript_.empty()) return false;
   const uint64_t before = bg_.version;
@@ -519,6 +554,15 @@ bool LiveSession::follow_background() {
     continued_ = false;
   }
   if (size < bg_read_) bg_read_ = size;  // rewritten
+  // The task list outlives the process that set it: omp keeps it with the
+  // session, so a chat picked up partway starts from the list it had.
+  bool todo_moved = false;
+  if (transcript_ != todo_file_) {
+    todo_file_ = transcript_;
+    const TodoList had = std::move(todo_);
+    seed_todo(bg_read_);
+    todo_moved = todo_ != had;
+  }
   if (size > bg_read_) {
     const int fd = open(transcript_.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -547,6 +591,7 @@ bool LiveSession::follow_background() {
           const uint64_t offset = at + nl - bg_line_.size();
           for_each_record(bg_line_, [&](std::string_view line, size_t delta) {
             adapter_->read_background(line, offset + delta, bg_);
+            todo_moved |= adapter_->read_todo(line, todo_);
             if (std::string id = adapter_->continued_in(line); !id.empty()) continued_to_ = std::move(id);
             return true;
           });
@@ -561,7 +606,7 @@ bool LiveSession::follow_background() {
   }
   bg_.expire(int64_t(time(nullptr)) * 1000);
   if (!continued_to_.empty()) go_on_in(std::exchange(continued_to_, {}));
-  return bg_.version != before;
+  return bg_.version != before || todo_moved;
 }
 
 namespace {
@@ -627,11 +672,23 @@ bool LiveSession::read_background_progress() {
   const int64_t wall = int64_t(time(nullptr)) * 1000;
   bool moved = false;
   std::string tail;
+  // A command whose output is nowhere mico can read may still have a meter
+  // on the agent's own screen (omp's job widget). It names no job, so it is
+  // taken only when one command could be meant.
+  BackgroundTask* on_screen = nullptr;
+  int commands = 0;
+  for (auto& t : bg_.running)
+    if (t.kind == "shell") {
+      commands++;
+      on_screen = &t;
+    }
+  if (commands != 1) on_screen = nullptr;
   for (auto& t : bg_.running) {
     if (t.output.empty()) t.output = find_task_output(t.id);
     progress::Progress p;
     bool has = !t.output.empty() && read_tail(t.output, 8192, tail) && last_progress(tail, p);
     if (!has && !t.last_event.empty()) has = progress::parse(t.last_event, p);
+    if (!has && &t == on_screen && adapter_) has = adapter_->screen_progress(vt_, p);
     if (!has) continue;
     // The pace is measured from the first sight of it, or from a restart.
     if (t.fraction < 0 || p.fraction < t.fraction) {

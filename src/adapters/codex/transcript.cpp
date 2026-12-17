@@ -238,6 +238,36 @@ int64_t rollback_turns(std::string_view payload) {
   return turns;
 }
 
+// The list an update_plan call sets: its arguments are the whole of it,
+// {"explanation": "…", "plan": [{"step": "Run the tests", "status":
+// "in_progress"}]}, as an object or as a string holding one.
+bool update_plan(const js::Value& args, TodoList& out) {
+  out.clear();
+  std::string json;
+  if (args.is_string()) js::unescape_append(args.body(), json);
+  else if (args.is_object()) json = std::string(args.raw);
+  if (json.empty() || json.front() != '{') return false;
+  TodoPhase phase;
+  js::scan_object(json, [&](std::string_view k, const js::Value& v) {
+    if (k != "plan" || !v.is_array()) return true;
+    js::scan_array(v.raw, [&](const js::Value& item) {
+      if (!item.is_object()) return true;
+      TodoTask t;
+      js::scan_object(item.raw, [&](std::string_view tk, const js::Value& tv) {
+        if (tk == "step" && tv.is_string()) js::unescape_append(tv.body(), t.text);
+        else if (tk == "status") t.status = todo_status(tv.body());
+        return true;
+      });
+      if (!t.text.empty()) phase.tasks.push_back(std::move(t));
+      return true;
+    });
+    return false;
+  });
+  if (phase.tasks.empty()) return false;
+  out.phases.push_back(std::move(phase));
+  return true;
+}
+
 // A record cut off partway: it opens an object and stops short of closing
 // it. Codex sometimes ends a write early and then writes the whole record
 // again on the next line, so the fragment holds nothing complete to show and
@@ -851,6 +881,10 @@ void CodexAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>&
     return;
   }
   out.push_back(e);
+  // The call that sets the plan carries the plan, drawn under it.
+  if (TodoList list; e.kind == EventKind::ToolCall && arena.view(e.name) == "update_plan" &&
+                     update_plan(input.type != js::Type::Null ? input : arguments, list))
+    out.push_back(make_todo_event(arena, list, e.tool_id));
   if (pt == "message" && role == "assistant" && (channel == "final" || phase == "final_answer")) {
     Event end;
     end.kind = EventKind::TurnEnd;

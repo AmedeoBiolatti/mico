@@ -41,6 +41,8 @@ enum class Ink : uint8_t {
   // Tool output's own ANSI colours, the sixteen of a terminal palette.
   Ansi0, Ansi1, Ansi2, Ansi3, Ansi4, Ansi5, Ansi6, Ansi7,
   Ansi8, Ansi9, Ansi10, Ansi11, Ansi12, Ansi13, Ansi14, Ansi15,
+  // A progress bar's cells: what is done in the accent, on a track of its own.
+  Meter,
 };
 
 // Seg::attr bits: what ANSI output asked for beyond a colour.

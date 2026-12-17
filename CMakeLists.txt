@@ -30,6 +30,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 #   net       daemon and client
 add_library(mico_base STATIC
   src/base/text.cpp
+  src/base/progress.cpp
   src/base/uuid.cpp
   src/base/path.cpp
   src/base/json_write.cpp
@@ -187,7 +188,6 @@ add_library(mico_tui STATIC
   src/views/chart_image.cpp
   src/views/chart_figure.cpp
   src/views/diagram.cpp
-  src/base/progress.cpp
   src/views/json_view.cpp
   src/views/notebook.cpp
   src/views/settings_view.cpp

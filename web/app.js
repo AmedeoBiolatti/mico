@@ -2161,6 +2161,30 @@ function groupHeader(g) {
   if (failed) sum.append(el("span", "flag bad", ` · ${failed} failed`));
 }
 
+// The agent's task list as a call left it: a line each, "# phase" or
+// "[ ] to do", "[>] being done", "[x] done", "[-] dropped".
+function todoNode(ev) {
+  const n = el("div", "ev todo");
+  const lines = (ev.text || "").split("\n");
+  // A phase is named only when there is more than one.
+  const phased = lines.filter((l) => l.startsWith("# ")).length > 1;
+  let ul = null;
+  for (const line of lines) {
+    const m = /^\[([ >x-])\] (.*)$/.exec(line);
+    if (m) {
+      if (!ul) { ul = el("ul"); n.append(ul); }
+      const li = el("li", m[1] === "x" ? "done" : m[1] === ">" ? "doing" : m[1] === "-" ? "dropped" : "");
+      li.append(el("span", "mark", m[1] === "x" ? "\u2611" : m[1] === ">" ? "\u25D0" : m[1] === "-" ? "\u2612" : "\u2610"));
+      li.append(el("span", "what", m[2]));
+      ul.append(li);
+    } else if (phased && line.startsWith("# ")) {
+      n.append(el("div", "phase", line.slice(2)));
+      ul = null;
+    }
+  }
+  return n.childElementCount ? n : null;
+}
+
 function thinkingNode(ev) {
   const n = el("details", "ev thinking");
   n.append(el("summary", "", "Thinking"), el("div", "body", ev.text || ""));
@@ -2327,6 +2351,17 @@ function buildEvents(events, last) {
     }
     if (ev.k === "turn_end" || ev.k === "meta" || ev.k === "queue_add" || ev.k === "queue_take") continue;
     if (ev.k === "assistant" && !(ev.text || "").trim()) continue;
+    // A task list goes under the call that set it, whichever of the calls
+    // made with it the answer came after.
+    if (ev.k === "todo") {
+      const n = todoNode(ev);
+      const call = ev.tool && st.calls.get(ev.tool);
+      if (n && call) call.after(n);
+      else if (n && group) group.querySelector(".tools-body").append(n);
+      else if (n) frag.append(n);
+      visible += Number(!!n);
+      continue;
+    }
     if (group && (ev.k === "thinking" || ((ev.k === "notice" || ev.k === "task") && ev.ok !== false))) {
       const n = ev.k === "thinking" ? thinkingNode(ev) : notice(ev.text || "", false, ev.detail);
       group.querySelector(".tools-body").append(n);
