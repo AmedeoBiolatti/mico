@@ -415,6 +415,14 @@ details.tools .flag.bad { color: var(--bad); }
 .tools-body { border-left: 2px solid var(--line); margin: 2px 0 0 4px; padding-left: 10px; }
 .tools-body > .ev { margin: 4px 0; }
 .tools-body > .ev.notice { text-align: left; }
+.ev.todo { font-size: 13px; margin: 4px 0 6px; }
+.ev.todo .phase { color: var(--dim); font-size: 12px; margin-top: 4px; }
+.ev.todo ul { list-style: none; margin: 2px 0; padding: 0; }
+.ev.todo li { display: flex; gap: 6px; align-items: baseline; }
+.ev.todo .mark { color: var(--dim); flex: none; }
+.ev.todo li.doing .mark { color: var(--accent); }
+.ev.todo li.doing .what { font-weight: 600; }
+.ev.todo li.done .what, .ev.todo li.dropped .what { color: var(--dim); text-decoration: line-through; }
 details.tool { margin: 1px 0; }
 details.tool > summary {
   list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 8px; padding: 4px 6px; margin-left: -6px;

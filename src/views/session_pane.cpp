@@ -166,6 +166,11 @@ class SessionPane final : public Pane {
     chat_.set_questions_interactive(!s_->exited());
     chat_.set_working(working, spinner_glyph(app_->anim()));
     chat_.set_background(s_->exited() ? std::vector<BackgroundTask>{} : s_->background());
+    // The task list, while there is work on it: the agent busy, or waiting
+    // on something it left running. A list left open by a turn that ended
+    // is where the agent stopped, not what it is doing.
+    chat_.set_todo(!s_->exited() && s_->todo().open() && (s_->busy() || !s_->background().empty()) ? &s_->todo()
+                                                                                                 : nullptr);
     // The reply being written, read off the agent's screen: its transcript
     // gets a block only once the block is complete. Kept a moment past the
     // end of the work, until the last block has landed in the transcript.

@@ -10,6 +10,19 @@ void Adapter::prepare(Launch& l, const LaunchExtras& x) const {
   if (l.argv.empty()) l.argv = {l.agent};
 }
 
+bool Adapter::read_todo(std::string_view raw, TodoList& out) const {
+  const std::string_view needle = todo_needle();
+  if (needle.empty() || raw.find(needle) == std::string_view::npos) return false;
+  thread_local Arena arena;
+  thread_local std::vector<Event> events;
+  arena.clear();
+  events.clear();
+  parse(raw, arena, events);
+  for (size_t i = events.size(); i-- > 0;)
+    if (events[i].kind == EventKind::Todo) return todo_parse(arena.view(events[i].text), out);
+  return false;
+}
+
 bool Adapter::busy(const Liveness& l) const {
   // A turn produces output continuously; the gap only exceeds this when the
   // agent is sitting at its prompt.

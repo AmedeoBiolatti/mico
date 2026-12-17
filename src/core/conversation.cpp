@@ -156,6 +156,7 @@ void Conversation::clear_facts() {
   pending_.clear();
   pending_tools_.clear();
   chart_tools_.clear();
+  todo_tools_.clear();
   questions_all_.clear();
   agent_queue_.clear();
   async_.clear();
@@ -394,6 +395,10 @@ uint64_t Conversation::rewind_start(uint64_t marker, int turns) {
 // an id pending, its ToolResult resolves it.
 void Conversation::note_event(const Event& e) {
   if (e.kind == EventKind::Chart && e.tool_id) chart_tools_.push_back(e.tool_id);
+  if (e.kind == EventKind::Todo) {
+    if (e.tool_id) todo_tools_.insert(e.tool_id);
+    return;
+  }
   if (e.kind == EventKind::TurnEnd) {
     // An optional question outlives the turn that asked it.
     pending_.clear();

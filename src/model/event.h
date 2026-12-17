@@ -56,6 +56,11 @@ enum class EventKind : uint8_t {
   // turn of yours, and said in the open: shown at every density, never
   // folded away with the steps around it.
   Peer,
+  // The agent's task list as a call just left it (omp's todo, Claude's
+  // TodoWrite, codex's update_plan): `text` is the whole list as todo_text()
+  // writes it, `tool_id` the call's. Drawn under the call as a checklist, in
+  // place of the call's own result, which only says that the list changed.
+  Todo,
 };
 
 // One normalized turn element: 40 bytes, trivially copyable, no owned memory.

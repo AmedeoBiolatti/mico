@@ -54,6 +54,7 @@ const char* kind_name(EventKind k) {
     case EventKind::Chart: return "chart";
     case EventKind::Image: return "image";
     case EventKind::Peer: return "peer";
+    case EventKind::Todo: return "todo";
   }
   return "meta";
 }

@@ -2599,6 +2599,233 @@ int run_selftest() {
     omp.write(user + "\r\n" + reply + "\r\n  \xE2\x8E\x8B Working\xE2\x80\xA6\r\n\x1b[48;2;15;18;22m \xE2\xA0\xB4 4s > model          \x1b[49m\r\n"
               "\xE2\x95\xB0\xE2\x94\x80");
     check_str(omp_adapter().screen_reply(omp), "Hello **there**, this is a reply that wraps.", "omp: the reply off its screen");
+
+    // omp's dock sits between its chat and its input box, drawn like a reply:
+    // a job's widget, the task list, the jobs left running. None of it is
+    // what omp is saying.
+    const std::string bar = "\xE2\x8E\x8B Working\xE2\x80\xA6\r\n\x1b[48;2;15;18;22m \xE2\xA0\xB4 4s > model" +
+                            std::string(40, ' ') + "\x1b[49m\r\n\xE2\x95\xB0\xE2\x94\x80";
+    const std::string meter = [] {
+      std::string m = " pages indexed  ";
+      for (int i = 0; i < 14; i++) m += "\xE2\x96\x88";
+      for (int i = 0; i < 18; i++) m += "\xE2\x96\x91";
+      return m + "  21/48\r\n indexer 0.0.0 (/home/me/build\xE2\x80\xA6\r\n";
+    }();
+    const std::string todo = " \x1b[1mTODO\x1b[22m\r\n"
+                             "  \xE2\x94\x9C\xE2\x94\x80 Tasks \xC2\xB7 2/3\r\n"
+                             "  \xE2\x94\x82  \xE2\x94\x9C\xE2\x94\x80 \xE2\x98\x91 Write the parser\r\n"
+                             "  \xE2\x94\x82  \xE2\x94\x94\xE2\x94\x80 \xE2\x98\x90 Wire it in\r\n"
+                             "  \xE2\x94\x94\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\r\n";
+    const std::string jobs = " \xE2\x97\x8F pytest -q \xE2\x96\xB8 12 passed" + std::string(27, ' ') + "1m 05s\r\n";
+    const std::string wide_user = "\x1b[48;2;52;53;65m Say hi" + std::string(53, ' ') + "\x1b[49m\r\n";
+    const auto omp_screen = [&](const std::string& rows) {
+      auto vt = std::make_unique<Vt>();
+      vt->resize(60, 24);
+      vt->write(wide_user + "\r\n" + rows + "\r\n  " + bar);
+      return vt;
+    };
+    check(omp_adapter().screen_reply(*omp_screen(meter + "\r\n" + todo)).empty(),
+          "omp: its dock (a job's meter, the task list) is not a reply");
+    check_str(omp_adapter().screen_reply(*omp_screen(reply + "\r\n" + meter + "\r\n" + todo)),
+              "Hello **there**, this is a reply\nthat wraps.", "omp: a reply above the dock is read without it");
+    check(omp_adapter().screen_reply(*omp_screen(jobs)).empty(), "omp: the jobs it left running are not a reply");
+    check_str(omp_adapter().screen_reply(*omp_screen(reply + "\r\n" + jobs + "\r\n" + todo)),
+              "Hello **there**, this is a reply\nthat wraps.", "omp: nor are they under a reply");
+    check_str(omp_adapter().screen_reply(*omp_screen(" TODO\r\n\r\n Three things are left to do.\r\n")),
+              "TODO\n\nThree things are left to do.", "omp: a reply that says TODO is still a reply");
+    progress::Progress seen;
+    check(omp_adapter().screen_progress(*omp_screen(reply + "\r\n" + meter + "\r\n" + todo), seen) && seen.done == 21 &&
+              seen.total == 48,
+          "omp: a job's meter in the dock is its progress");
+    check(!omp_adapter().screen_progress(*omp_screen(reply + "\r\n" + todo), seen), "omp: no meter, no progress");
+    check(!pi_adapter().screen_progress(pi, seen), "pi: no dock to read progress from");
+  }
+
+  // Task lists: the model, each agent's way of setting one, and the chat's
+  // drawing of them.
+  {
+    TodoList list;
+    list.phases.push_back(TodoPhase{"Build", {{"Write the\nparser", 'x'}, {"Wire it in", '>'}}});
+    list.phases.push_back(TodoPhase{"Ship", {{"Tag a release", ' '}, {"Old idea", '-'}}});
+    const std::string text = todo_text(list);
+    check_str(text, "# Build\n[x] Write the parser\n[>] Wire it in\n# Ship\n[ ] Tag a release\n[-] Old idea",
+              "todo: a list as text, a task on one line");
+    TodoList back;
+    check(todo_parse(text, back) && back.phases.size() == 2 && back.total() == 4 && back.closed() == 2 && back.open() &&
+              back.active_phase() == 0 && back.phases[1].tasks[1].status == '-',
+          "todo: read back as it was written");
+    TodoList next = back;
+    next.phases[0].tasks[1].status = 'x';
+    next.phases[1].tasks[0].status = '>';
+    std::vector<std::pair<int, int>> moved;
+    check(todo_changes(back, next, moved) && moved.size() == 2 && moved[0] == std::pair{0, 1} && moved[1] == std::pair{1, 0} &&
+              next.active_phase() == 1,
+          "todo: an update is the tasks whose status moved");
+    check(!todo_changes(back, back, moved), "todo: nothing moved is no update");
+    next.phases[1].tasks.push_back({"One more", ' '});
+    check(!todo_changes(back, next, moved), "todo: another list is no update");
+    check(!todo_parse("", back) && back.empty() && todo_status("completed") == 'x' && todo_status("in_progress") == '>' &&
+              todo_status("abandoned") == '-' && todo_status("pending") == ' ',
+          "todo: statuses by any agent's word for them");
+
+    Arena a;
+    std::vector<Event> ev;
+    const std::string omp_call =
+        R"({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"todo","arguments":{"op":"init","items":["Write the parser","Wire it in","Tag a release"]}}]}})";
+    const auto omp_result = [](std::string_view id, std::string_view op, std::string_view s1, std::string_view s2) {
+      return R"({"type":"message","message":{"role":"toolResult","toolCallId":")" + std::string(id) +
+             R"(","toolName":"todo","content":[{"type":"text","text":"Remaining items: 2"}],"details":{"op":")" + std::string(op) +
+             R"(","phases":[{"name":"Tasks","tasks":[{"content":"Write the parser","status":")" + std::string(s1) +
+             R"("},{"content":"Wire it in","status":")" + std::string(s2) +
+             R"("},{"content":"Tag a release","status":"pending"}]}],"storage":"session"},"isError":false}})";
+    };
+    omp_adapter().parse(omp_result("t1", "init", "in_progress", "pending"), a, ev);
+    check(ev.size() == 2 && ev[0].kind == EventKind::ToolResult && ev[1].kind == EventKind::Todo &&
+              ev[1].tool_id == ev[0].tool_id && ev[0].tool_id == hash_id("t1") &&
+              a.view(ev[1].text) == "# Tasks\n[>] Write the parser\n[ ] Wire it in\n[ ] Tag a release",
+          "omp: a todo result carries the list, under its call");
+    TodoList live;
+    check(omp_adapter().read_todo(omp_result("t2", "done", "completed", "in_progress"), live) && live.closed() == 1 &&
+              live.total() == 3 && live.phases[0].tasks[1].status == '>',
+          "omp: the list a transcript line leaves");
+    check(!omp_adapter().read_todo(omp_call, live) && live.closed() == 1 &&
+              !omp_adapter().read_todo(R"({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"The \"phases\" are done"}]}})", live) &&
+              live.closed() == 1,
+          "omp: other lines leave the list as it was");
+    ev.clear();
+    omp_adapter().parse(R"({"type":"custom","customType":"user_todo_edit","data":{"phases":[{"name":"Tasks","tasks":[{"content":"Only this","status":"pending"}]}]}})", a, ev);
+    check(ev.size() == 1 && ev[0].kind == EventKind::Todo && ev[0].tool_id == 0 && a.view(ev[0].text) == "# Tasks\n[ ] Only this",
+          "omp: the list as the user edited it");
+    ev.clear();
+    omp_adapter().parse(R"({"type":"custom","customType":"todo_hud_state","data":{"fingerprint":"[{\"name\":\"Tasks\"}]","phases":"shown"}})", a, ev);
+    check(ev.empty(), "omp: its panel's own state is not a list");
+
+    ev.clear();
+    const std::string claude_todo =
+        R"({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_t","name":"TodoWrite","input":{"todos":[)"
+        R"({"content":"Write the parser","status":"completed","activeForm":"Writing the parser"},)"
+        R"({"content":"Wire it in","status":"in_progress","activeForm":"Wiring it in"}]}}]}})";
+    claude_adapter().parse(claude_todo, a, ev);
+    check(ev.size() == 2 && ev[0].kind == EventKind::ToolCall && ev[1].kind == EventKind::Todo &&
+              ev[1].tool_id == hash_id("tu_t") && a.view(ev[1].text) == "[x] Write the parser\n[>] Wire it in",
+          "claude: TodoWrite carries the list");
+    check(claude_adapter().read_todo(claude_todo, live) && live.total() == 2 && live.closed() == 1,
+          "claude: the list a transcript line leaves");
+    ev.clear();
+    const std::string codex_plan =
+        R"({"type":"response_item","payload":{"type":"function_call","name":"update_plan","arguments":"{\"explanation\":\"Next\",\"plan\":[{\"step\":\"Write the parser\",\"status\":\"completed\"},{\"step\":\"Wire it in\",\"status\":\"pending\"}]}","call_id":"c_plan"}})";
+    codex_adapter().parse(codex_plan, a, ev);
+    check(ev.size() == 2 && ev[0].kind == EventKind::ToolCall && ev[1].kind == EventKind::Todo &&
+              ev[1].tool_id == hash_id("c_plan") && a.view(ev[1].text) == "[x] Write the parser\n[ ] Wire it in",
+          "codex: update_plan carries the plan");
+    check(codex_adapter().read_todo(codex_plan, live) && live.total() == 2 && live.open(), "codex: the plan a transcript line leaves");
+
+    // In the chat: the list under the call that set it, an update as what it
+    // changed, the tool's own words about it left out; and under the chat
+    // while work goes on, the list with a bar, drawn by mico.
+    const std::string path = "/tmp/mico_todo_test.jsonl";
+    const std::string omp_done =
+        R"({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"t2","name":"todo","arguments":{"op":"done","task":"Write the parser"}}]}})";
+    put_file(path,
+             std::string(R"({"type":"message","message":{"role":"user","content":[{"type":"text","text":"build it"}]}})" "\n") +
+                 // omp makes its calls together and answers them after: the list
+                 // comes once the read has been called.
+                 R"({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"todo","arguments":{"op":"init","items":["Write the parser"]}},{"type":"toolCall","id":"r1","name":"read","arguments":{"path":"src/parser.cpp"}}]}})" "\n" +
+                 omp_result("t1", "init", "in_progress", "pending") + "\n" +
+                 R"({"type":"message","message":{"role":"toolResult","toolCallId":"r1","toolName":"read","content":[{"type":"text","text":"int parse();"}],"isError":false}})" "\n" +
+                 omp_done + "\n" +
+                 omp_result("t2", "done", "completed", "in_progress") + "\n" +
+                 R"({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"w1","name":"wait","arguments":{"jobs":["exit-1"]}}]}})" "\n");
+    ChatRenderer c;
+    check(c.open(path, &omp_adapter()), "todo: an omp transcript opens");
+    Theme theme;
+    Filters filters;
+    Surface sf;
+    sf.resize(64, 30);
+    const auto frame = [&] {
+      Painter p(sf, Rect{0, 0, 64, 30});
+      c.render(p, theme, filters);
+      std::vector<std::string> rows;
+      for (int y = 0; y < 30; y++) {
+        std::string row;
+        for (int x = 0; x < 64; x++) {
+          const Cell& cell = sf.at(x, y);
+          if (cell.width == 0) continue;
+          text::encode(cell.cp ? cell.cp : U' ', row);
+        }
+        while (!row.empty() && row.back() == ' ') row.pop_back();
+        rows.push_back(std::move(row));
+      }
+      return rows;
+    };
+    const auto count = [](const std::vector<std::string>& rows, std::string_view what) {
+      int n = 0;
+      for (const auto& r : rows) n += r.find(what) != std::string::npos;
+      return n;
+    };
+    c.set_working(true, U'\u2807');
+    std::vector<std::string> rows = frame();
+    check(count(rows, "\xE2\x97\x90 Write the parser") == 1 && count(rows, "\xE2\x98\x90 Tag a release") == 1 &&
+              count(rows, "\xE2\x98\x91 Write the parser") == 1 && count(rows, "\xE2\x97\x90 Wire it in") == 1 &&
+              count(rows, "\xE2\x98\x90 Wire it in") == 1,
+          "todo: the list under its call, then an update as the tasks it moved");
+    check(count(rows, "Remaining items") == 0, "todo: the tool's own words about the list are left out");
+    {
+      int first_task = -1, read_row = -1;
+      for (int y = 0; y < int(rows.size()); y++) {
+        if (first_task < 0 && rows[size_t(y)].find("Write the parser") != std::string::npos) first_task = y;
+        if (read_row < 0 && rows[size_t(y)].find("read  ") != std::string::npos) read_row = y;
+      }
+      check(first_task > 0 && read_row > first_task + 2, "todo: the list is under its own call, not the last one made with it");
+    }
+    check(count(rows, "Todo") == 0, "todo: no list under the chat until the session gives one");
+    c.set_draft("TODO\n \xE2\x94\x9C\xE2\x94\x80 Tasks \xC2\xB7 1/3");
+    rows = frame();
+    check(count(rows, "Tasks \xC2\xB7 1/3") == 0, "omp: nothing is being written while a call waits on its result");
+    c.set_draft("");
+    live.clear();
+    check(omp_adapter().read_todo(omp_result("t2", "done", "completed", "in_progress"), live), "todo: the live list");
+    c.set_todo(&live);
+    BackgroundTask job;
+    job.id = "exit-1";
+    job.kind = "shell";
+    job.what = "index the docs";
+    job.fraction = 21.0 / 48;
+    job.done = 21;
+    job.total = 48;
+    c.set_background({job});
+    rows = frame();
+    int card = -1, meter_row = -1;
+    for (int y = 0; y < int(rows.size()); y++) {
+      if (rows[size_t(y)].find("Todo ") != std::string::npos) card = y;
+      if (rows[size_t(y)].find("index the docs") != std::string::npos) meter_row = y;
+    }
+    check(card > 0 && rows[size_t(card)].find(" 1/3") != std::string::npos &&
+              rows[size_t(card)].find("\xE2\x96\x88") != std::string::npos &&
+              rows[size_t(card) + 1].find("\xE2\x98\x91 Write the parser") != std::string::npos &&
+              rows[size_t(card) + 2].find("\xE2\x97\x90 Wire it in") != std::string::npos &&
+              rows[size_t(card) + 3].find("\xE2\x98\x90 Tag a release") != std::string::npos,
+          "todo: the list under the chat while it is worked on, a bar for how far");
+    check(meter_row > 0 && meter_row < card && rows[size_t(meter_row)].find("44% \xC2\xB7 21/48") != std::string::npos &&
+              rows[size_t(meter_row)].find("\xE2\x96\x88") != std::string::npos,
+          "progress: a background task's bar above it");
+    c.set_todo(nullptr);
+    c.set_background({});
+    rows = frame();
+    check(count(rows, "Todo ") == 0 && count(rows, "index the docs") == 0, "todo: gone with the work");
+    // Opened, the update's call shows the whole list.
+    Point at{-1, -1};
+    for (int y = 0, seen_calls = 0; y < int(rows.size()) && at.x < 0; y++)
+      if (const size_t k = rows[size_t(y)].find("todo"); k != std::string::npos && ++seen_calls == 2)
+        at = Point{int(text::str_width(std::string_view(rows[size_t(y)]).substr(0, k))), y};
+    check(at.x >= 0, "todo: each call has its row");
+    c.on_mouse(MouseEvent{MouseKind::Press, MouseButton::Left, at}, at);
+    c.on_mouse(MouseEvent{MouseKind::Release, MouseButton::Left, at}, at);
+    rows = frame();
+
+    check(count(rows, "\xE2\x98\x90 Tag a release") == 2 && count(rows, "\"op\"") == 0,
+          "todo: an opened call shows the whole list, not its arguments");
+    unlink(path.c_str());
   }
 
   // The models each agent lists on the command line, and the chips that set

@@ -363,7 +363,8 @@ was.
 - **The chat** renders markdown — headings, nested and numbered lists, task
   lists, tables, quotes, code blocks with a Copy button, links — folds a run of
   tool calls into one line ("4 tool calls · 1 failed"), shows a failed call's
-  error, thinking folded, a working indicator while the agent works, and
+  error, the agent's task list as a checklist under the call that set it,
+  thinking folded, a working indicator while the agent works, and
   "↓ 3 new" when you have scrolled up. Older history loads as you reach the top.
   The address keeps the chat, so a reload comes back to it.
 - **What a transcript says is never markup.** The page builds nodes with
@@ -770,7 +771,14 @@ it — and mico reads its last few kilobytes once a second; a monitor with no
 file is read from its latest event. The chip and the chat's row add the
 first task's percentage (`◉ 1 command running 45% ▾`), and the list gives
 each a bar, its count and the time left — its own estimate, or worked out
-from its pace since mico first saw it.
+from its pace since mico first saw it. The chat shows the same bars under
+its last message while the tasks run.
+
+omp keeps a command's output to itself, but a job can put a widget in omp's
+dock, above its input box: a meter and a count
+(`pages indexed  ██████░░░░  21/48`). When exactly one command is
+running in the background and nothing else gives its progress, that meter is
+read off omp's screen and shown as the command's.
 
 ## New sessions in a new folder
 
@@ -1439,6 +1447,39 @@ added lines on red and green tints, coloured as the file's language (from its
 name or the diff's header), with removed and added lines paired up so the
 characters that actually changed stand out on a stronger tint.
 
+**Task lists.** An agent's own task list — omp's `todo`, Claude's
+`TodoWrite`, Codex's `update_plan` — is drawn as a checklist under the call
+that set it, read from the transcript rather than off the agent's panel:
+`☐` to do, `◐` being done (bold), `☑` done and `☒` dropped (both dim and
+struck through). A call that only moved tasks along shows the tasks it
+moved; the first call, one that changed the list itself, or any call you
+open shows the whole list, by phase when it has more than one
+(`Build · 2/3`). The tool's own answer ("Remaining items…") is left out,
+since the list says it; a failed call still shows its error. omp makes
+several calls at once and answers them afterwards: the list still goes under
+its own `todo` call, not under the last call of the batch. A list of more
+than ten tasks ends in `… N more` until its call is opened.
+
+While the agent works on a list — it is busy, or waiting on something it
+left running — the list also stays under the chat, below the reply being
+written, with a bar for how much of it is closed:
+
+```
+  ▶ index the docs █████▎       44% · 21/48 · 4m left
+  Todo ████████▋     2/3
+   ☑ Write the parser
+   ☑ Wire it in
+   ◐ Tag a release
+```
+
+Eight tasks at most, around the first one still open (`… 3 earlier`,
+`… 5 more`), of the phase work is in (`· Build 1/2` after the count). Above
+it, each background task that reports progress has a bar of its own, up to
+three (see "What it runs in the background"). Both go when the turn ends
+with nothing left running: a list left open then is where the agent stopped,
+not what it is doing. A chat resumed, or one a reloaded daemon picked up,
+starts from the list its transcript last set.
+
 **Diagrams.** A ```` ```mermaid ```` block is drawn with box-drawing
 characters, in any terminal, and copies as text: flowcharts (`graph` /
 `flowchart`, top-down or left-right; `[ ]`, `( )`, `{ }` shapes; solid,
@@ -1815,7 +1856,12 @@ output. Claude and Codex keep the strip. The reply being written is read off
 every agent's screen all the same, as markdown, until the transcript has it:
 for pi and omp, the plain text one column in above their input box (pi's two
 rules) or status bar (omp's), under the user's message or a tool's box, each
-in a background of its own, or the grey italic of thinking. Claude draws a
+in a background of its own, or the grey italic of thinking. omp's dock sits
+in the same place and is drawn the same way — its `TODO` tree, the jobs it
+left running, a job's widget, progress of its own — so the blocks at the
+bottom that are the dock's are left out, and nothing at all is read while a
+call of the turn waits on its result: pi and omp write a message into the
+transcript whole, calls included, so nothing is being written then. Claude draws a
 thinking block that has text in it as a reply line over the tool it leads to;
 that text is in the transcript as thinking, which holds it just as a reply
 does, so it is not drawn a second time under the chat. Codex's dim
