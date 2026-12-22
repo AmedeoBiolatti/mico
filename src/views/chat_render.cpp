@@ -536,7 +536,14 @@ void ChatRenderer::layout_image(const Event& e, int w) {
     const std::string key = "tx:" + std::to_string(b64.size()) + ":" +
                             std::string(b64.substr(0, 40)) + std::string(b64.substr(b64.size() - std::min<size_t>(40, b64.size())));
     const bool zoom = chart_env_.zoomed(key);
-    im = math::picture(key, [b64](std::string& bytes) { return math::base64_decode(b64, bytes); },
+    // Some agents keep the picture in a file of its own and name it where the
+    // base64 would be; the file is read when the picture is drawn.
+    const Adapter* adapter = conv_.adapter();
+    const bool blob = b64.starts_with("blob:");
+    im = math::picture(key,
+                       [b64, adapter, blob, ref = std::string(blob ? b64 : std::string_view())](std::string& bytes) {
+                         return blob ? adapter && adapter->image_blob(ref, bytes) : math::base64_decode(b64, bytes);
+                       },
                        std::max(4, w - indent - 3), zoom ? chart_env_.zoom_rows : render_settings().picture_rows(),
                        "[image]", zoom);
   }

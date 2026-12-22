@@ -1501,8 +1501,11 @@ a screenshot a browser tool returns, an image file the agent read, one you
 pasted, and a markdown `![alt](plot.png)` on a line of its own (relative to the
 agent's folder, and watched, so a plot the agent saves again is redrawn).
 Transcripts keep their images as base64; mico notes where each is and reads
-it from the line only when it draws it. PNG, JPEG, GIF and BMP are decoded by
-stb_image in a throwaway child process, so a malformed image can only kill the
+it from the line only when it draws it. omp keeps them in files of its own
+(`<agent dir>/blobs/<sha256>`, as WebP) and names the file in the transcript;
+mico reads that file the same way. PNG, JPEG, GIF and BMP are decoded by
+stb_image, and WebP by the system's libwebp when it has one (WebP is otherwise
+a line saying there is one), in a throwaway child process, so a malformed image can only kill the
 child, never the daemon the agents run under; they are scaled down (never up)
 to fit the pane and 24 rows. Elsewhere an image is a line saying there is one.
 In kitty a PNG is not decoded by mico at all: the terminal is sent it as it is

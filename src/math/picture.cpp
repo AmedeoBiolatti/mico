@@ -1,5 +1,6 @@
 #include "math/picture.h"
 
+#include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -142,9 +143,62 @@ void base64_encode(const uint8_t* p, size_t n, std::string& out) {
   }
 }
 
+namespace {
+
+// WebP, which stb does not read. Its size is in the header (RIFF, then a VP8,
+// VP8L or VP8X chunk); the pixels come from the system's libwebp, loaded when
+// there is one to load.
+bool is_webp(std::string_view b) {
+  return b.size() >= 30 && b.compare(0, 4, "RIFF") == 0 && b.compare(8, 4, "WEBP") == 0;
+}
+
+bool webp_size(std::string_view b, int* w, int* h) {
+  if (!is_webp(b)) return false;
+  const auto* p = reinterpret_cast<const uint8_t*>(b.data());
+  if (b.compare(12, 4, "VP8 ") == 0) {
+    // A key frame: its start code, then 14 bits of each side.
+    if (p[23] != 0x9d || p[24] != 0x01 || p[25] != 0x2a) return false;
+    *w = (p[26] | p[27] << 8) & 0x3fff;
+    *h = (p[28] | p[29] << 8) & 0x3fff;
+  } else if (b.compare(12, 4, "VP8L") == 0) {
+    if (p[20] != 0x2f) return false;
+    const uint32_t v = uint32_t(p[21]) | uint32_t(p[22]) << 8 | uint32_t(p[23]) << 16 | uint32_t(p[24]) << 24;
+    *w = int(v & 0x3fff) + 1;
+    *h = int(v >> 14 & 0x3fff) + 1;
+  } else if (b.compare(12, 4, "VP8X") == 0) {
+    *w = (p[24] | p[25] << 8 | p[26] << 16) + 1;
+    *h = (p[27] | p[28] << 8 | p[29] << 16) + 1;
+  } else {
+    return false;
+  }
+  return *w > 0 && *h > 0;
+}
+
+// libwebp's WebPDecodeRGBAInto(data, size, output, output_size, stride): the
+// decoded pixels, straight alpha, or null.
+using WebPDecodeRGBAInto = uint8_t* (*)(const uint8_t*, size_t, uint8_t*, size_t, int);
+
+WebPDecodeRGBAInto webp_decoder() {
+  static const WebPDecodeRGBAInto fn = [] {
+    for (const char* name : {"libwebp.so.7", "libwebp.so.6", "libwebp.so"})
+      if (void* lib = dlopen(name, RTLD_NOW | RTLD_LOCAL))
+        if (void* sym = dlsym(lib, "WebPDecodeRGBAInto")) return reinterpret_cast<WebPDecodeRGBAInto>(sym);
+    return WebPDecodeRGBAInto(nullptr);
+  }();
+  return fn;
+}
+
+}  // namespace
+
 bool image_size(std::string_view bytes, int* w, int* h) {
   if (bytes.empty() || bytes.size() > kMaxBytes) return false;
   int iw = 0, ih = 0, comp = 0;
+  if (is_webp(bytes)) {
+    if (!webp_size(bytes, &iw, &ih) || uint64_t(iw) * uint64_t(ih) > kMaxPixels) return false;
+    *w = iw;
+    *h = ih;
+    return true;
+  }
   if (!stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()), int(bytes.size()), &iw, &ih, &comp))
     return false;
   if (iw <= 0 || ih <= 0 || uint64_t(iw) * uint64_t(ih) > kMaxPixels) return false;
@@ -172,10 +226,9 @@ struct Decoded {
 bool decode_shared(std::string_view bytes, Decoded& out) {
   if (bytes.empty() || bytes.size() > kMaxBytes) return false;
   // Cheap checks first: dimensions from the header, without decoding.
-  int iw = 0, ih = 0, comp = 0;
-  if (!stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()), int(bytes.size()), &iw, &ih, &comp))
-    return false;
-  if (iw <= 0 || ih <= 0 || uint64_t(iw) * uint64_t(ih) > kMaxPixels) return false;
+  int iw = 0, ih = 0;
+  if (!image_size(bytes, &iw, &ih)) return false;
+  const bool webp = is_webp(bytes);
   const size_t n = size_t(iw) * size_t(ih) * 4;
   void* mem = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) return false;
@@ -196,11 +249,20 @@ bool decode_shared(std::string_view bytes, Decoded& out) {
     close(fds[0]);
     rlimit cpu{5, 5};
     setrlimit(RLIMIT_CPU, &cpu);
-    int cw = 0, ch = 0, k = 0;
-    stbi_uc* px = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()), int(bytes.size()),
-                                        &cw, &ch, &k, 4);
-    if (!px || cw != iw || ch != ih) _exit(1);
-    memcpy(mem, px, n);
+    int cw = iw, ch = ih, k = 0;
+    if (webp) {
+      // Straight into the shared pixels, at the size the header gave: a file
+      // that says otherwise is refused by the decoder.
+      const WebPDecodeRGBAInto decode = webp_decoder();
+      if (!decode || !decode(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+                             static_cast<uint8_t*>(mem), n, iw * 4))
+        _exit(1);
+    } else {
+      stbi_uc* px = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()), int(bytes.size()),
+                                          &cw, &ch, &k, 4);
+      if (!px || cw != iw || ch != ih) _exit(1);
+      memcpy(mem, px, n);
+    }
     const int32_t dims[2] = {cw, ch};
     _exit(write_all(fds[1], dims, sizeof dims) ? 0 : 1);
   }

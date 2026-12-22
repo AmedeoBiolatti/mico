@@ -2633,6 +2633,32 @@ int run_selftest() {
               "Hello **there**, this is a reply\nthat wraps.", "omp: nor are they under a reply");
     check_str(omp_adapter().screen_reply(*omp_screen(" TODO\r\n\r\n Three things are left to do.\r\n")),
               "TODO\n\nThree things are left to do.", "omp: a reply that says TODO is still a reply");
+    // The dock as omp lays it out (read off a real run): the tree under a
+    // blank row, a task too long for the width carried on under its text,
+    // "Working…" with the session's title right of it, and a job's sparkline
+    // or bar above.
+    const std::string wrapped = " TODO\r\n  \xE2\x94\x9C\xE2\x94\x80 Tasks \xC2\xB7 1/3\r\n"
+                                "  \xE2\x94\x82  \xE2\x94\x9C\xE2\x94\x80 \xE2\x96\xA3 Write the parser\r\n"
+                                "  \xE2\x94\x82  \xE2\x94\x94\xE2\x94\x80 \xE2\x98\x90 Run the larger cases and report the coverage\r\n"
+                                "  \xE2\x94\x82     change by stress regime\r\n"
+                                "  \xE2\x94\x94\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\r\n";
+    check_str(omp_adapter().screen_reply(*omp_screen(reply + "\r\n" + wrapped)),
+              "Hello **there**, this is a reply\nthat wraps.", "omp: a task carried on under its text is still the dock");
+    check(omp_adapter().screen_reply(*omp_screen(" load  \xE2\x96\x81\xE2\x96\x82\xE2\x96\x84\xE2\x96\x86\xE2\x96\x88\xE2\x96\x86\xE2\x96\x83  72%\r\n\r\n" + wrapped)).empty(),
+          "omp: a sparkline in the dock is not a reply");
+    // A picture omp drew with kitty's placeholders is not part of the reply
+    // under it: the rows of U+10EEEE cells are cut, and the reply below stays.
+    {
+      std::string picture;
+      for (int r = 0; r < 2; r++) {
+        picture += " ";
+        for (int c = 0; c < 12; c++) picture += "\xF4\x8E\xBB\xAE\xCC\x85";
+        picture += "\r\n";
+      }
+      check_str(omp_adapter().screen_reply(*omp_screen(picture + "\r\n" + reply)),
+                "Hello **there**, this is a reply\nthat wraps.", "omp: a picture's placeholder rows are not the reply");
+      check(omp_adapter().screen_reply(*omp_screen(picture)).empty(), "omp: nothing but a picture is no reply");
+    }
     progress::Progress seen;
     check(omp_adapter().screen_progress(*omp_screen(reply + "\r\n" + meter + "\r\n" + todo), seen) && seen.done == 21 &&
               seen.total == 48,
@@ -2919,6 +2945,18 @@ int run_selftest() {
               l.argv[2].starts_with("HINTS. You also have mico's `mico_plot` tool") && l.argv[3] == "-e" &&
               l.argv[4] == "/state/mico-tools.js",
           "omp: launched with mico's extension and hints");
+    {
+      // Inherited from a kitty window, the variables that tell omp to draw its
+      // pictures with the terminal's graphics are unset for it.
+      const auto unset = [&](const Launch& launch, const char* name) {
+        return std::find(launch.env.begin(), launch.env.end(), name) != launch.env.end();
+      };
+      Launch pi;
+      pi_adapter().prepare(pi, x);
+      check(unset(l, "KITTY_WINDOW_ID") && unset(l, "TERM_PROGRAM") && unset(l, "GHOSTTY_RESOURCES_DIR") &&
+                unset(pi, "KITTY_WINDOW_ID") && !unset(l, "TERM") && !unset(l, "COLORTERM"),
+            "omp, pi: launched without the variables that name a terminal with graphics");
+    }
     Launch own;
     own.argv = {"omp", "--append-system-prompt", "mine"};
     omp_adapter().prepare(own, x);
@@ -7546,6 +7584,63 @@ int run_selftest() {
       check(round == png_b64 && math::base64_decode("aGk\\/\n", back) && back == "hi?" &&
                 !math::base64_decode("aGk*", back),
             "images: base64 goes both ways; escapes and whitespace skipped, other bytes refused");
+    }
+    {
+      // WebP, which omp stores its images as: the size from the header alone;
+      // the pixels from the system's libwebp, when it has one.
+      const std::string webp(
+          "\x52\x49\x46\x46\x40\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x20\x34\x00\x00\x00\x30\x02\x00\x9d\x01\x2a\x10\x00\x10\x00\x00\xc0\x12\x25\xa0\x02\x74\xba\x01\xf8\x01\xf8\x00\x04\x68\x00\x00\xfe\xfa\x21\x97\xff\x77\x9a\xb0\xd3\x77\xf5\xad\xff\xf5\xa3\x9f\xae\x89\xfe\xb4\x73\xff\x59\x58\x00", 72);
+      int ww = 0, wh = 0;
+      check(math::image_size(webp, &ww, &wh) && ww == 16 && wh == 16 && !math::image_size(webp.substr(0, 20), &ww, &wh),
+            "images: a WebP's size is read from its header");
+      std::vector<uint8_t> rgba;
+      if (math::decode_image(webp, rgba, &ww, &wh))
+        check(ww == 16 && wh == 16 && rgba.size() == 16 * 16 * 4 && rgba[0] > 240 && rgba[1] < 16 && rgba[2] < 16 && rgba[3] == 255,
+              "images: a WebP's pixels come from libwebp");
+      else
+        std::printf("  (no libwebp here: WebP pixels not checked)\n");
+    }
+    {
+      // omp keeps an image in a file named by its digest, and the transcript
+      // holds that name where the base64 would be.
+      char tmpl[] = "/tmp/mico_blobs_XXXXXX";
+      const std::string agent = mkdtemp(tmpl);
+      const char* old_dir = getenv("PI_CODING_AGENT_DIR");
+      const std::string keep = old_dir ? old_dir : "";
+      setenv("PI_CODING_AGENT_DIR", agent.c_str(), 1);
+      const std::string digest(64, 'a');
+      fs::make_dirs(agent + "/blobs");
+      put_file(agent + "/blobs/" + digest, bytes);
+      std::string got;
+      check(omp_adapter().image_blob("blob:sha256:" + digest, got) && got == bytes,
+            "images: omp's picture is read from its blob file");
+      got.clear();
+      check(!omp_adapter().image_blob("blob:sha256:" + std::string(64, 'b'), got) &&
+                !omp_adapter().image_blob("blob:sha256:../" + std::string(61, 'a'), got) &&
+                !omp_adapter().image_blob("blob:sha256:" + digest.substr(1), got) &&
+                !omp_adapter().image_blob(png_b64, got) && !claude_adapter().image_blob("blob:sha256:" + digest, got),
+            "images: a blob that is not there, or a name that is not a digest, is no file");
+      const std::string line =
+          R"({"type":"message","message":{"role":"toolResult","toolCallId":"c","toolName":"read","content":[{"type":"image","data":"blob:sha256:)" +
+          digest + R"(","mimeType":"image/png"}]}})";
+      const std::string chat = agent + "/blob_chat.jsonl";
+      put_file(chat, R"({"type":"message","message":{"role":"user","content":[{"type":"text","text":"look"}]}})" "\n" + line + "\n");
+      ChatRenderer c;
+      check(c.open(chat, &omp_adapter()), "images: a transcript with a blob picture opens");
+      Theme theme;
+      Filters filters;
+      Surface sf;
+      sf.resize(60, 14);
+      {
+        Painter p(sf, Rect{0, 0, 60, 14});
+        c.render(p, theme, filters);
+      }
+      int image_cells = 0;
+      for (int y = 0; y < 14; y++)
+        for (int x = 0; x < 60; x++) image_cells += (sf.at(x, y).st.a & attr::kImage) != 0;
+      check(image_cells > 0, "images: and drawn as a picture, not as a line saying there is one");
+      if (old_dir) setenv("PI_CODING_AGENT_DIR", keep.c_str(), 1);
+      else unsetenv("PI_CODING_AGENT_DIR");
     }
     {
       // kitty takes a PNG as it is, at once: nothing decoded here.

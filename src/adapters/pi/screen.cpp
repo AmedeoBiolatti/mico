@@ -31,6 +31,13 @@ const Cell* first_glyph(const VtRow& r) {
 // not a box's border.
 bool reply_row(const VtRow& r) {
   if (!default_bg(r)) return false;
+  // A picture omp drew with kitty's placeholders (U+10EEEE, one per cell): no
+  // text, and the transcript has the picture itself.
+  for (const Cell& cell : r) {
+    if (cell.cp == 0x10EEEE) return false;
+    // With its row and column marks the placeholder is a glyph of its own.
+    if (cell.cp >= text::kGlyphBase && text::glyph_text(cell.cp).starts_with("\xF4\x8E\xBB\xAE")) return false;
+  }
   const Cell* c = first_glyph(r);
   if (!c) return true;  // a blank row between paragraphs
   if ((c->st.a & attr::kItalic) && c->st.fg != kDefaultColor) return false;
@@ -70,14 +77,15 @@ bool tree_glyph(char32_t c) {
          c == U'|' || c == U'`' || c == U'+';
 }
 
-// A bar drawn in blocks and shades ("██████░░░░"), eight cells or more of
-// it: a meter. Prose has none, and a table's rules are other glyphs.
+// A bar, a sparkline or a meter drawn in block elements ("██████░░░░",
+// "▁▂▄▆█▆▃"): a run of four or more cells of them. Prose has none, and a
+// table's rules are other glyphs.
 bool meter_row(const VtRow& r) {
   int run = 0;
   for (const Cell& c : r) {
     if (!c.width) continue;
-    run = (c.cp >= 0x2588 && c.cp <= 0x258F) || (c.cp >= 0x2591 && c.cp <= 0x2593) ? run + 1 : 0;
-    if (run >= 8) return true;
+    run = c.cp >= 0x2581 && c.cp <= 0x2593 ? run + 1 : 0;
+    if (run >= 4) return true;
   }
   return false;
 }
@@ -107,10 +115,12 @@ bool dock_block(const Vt& vt, int a, int b) {
   const int width = vt.width();
   // The task list: "TODO", then its tree. (The tree's rows may already have
   // been taken for the title row above the status bar, leaving the heading.)
-  if (body_of(row_text(vt.row(a))) == "TODO") {
+  // A task too long for the width goes on in a row with no glyph of its own,
+  // indented under its text.
+  if (body_of(row_text(vt.row(a))) == "TODO" && a + 1 < b) {
     bool tree = true;
-    for (int y = a + 1; y < b; y++) tree &= tree_glyph(row_lead(vt.row(y)));
-    if (tree) return true;
+    for (int y = a + 1; y < b; y++) tree &= tree_glyph(row_lead(vt.row(y))) || row_indent(vt.row(y)) >= 4;
+    if (tree && tree_glyph(row_lead(vt.row(a + 1)))) return true;
   }
   bool jobs = true, aside = true;
   for (int y = a; y < b; y++) {

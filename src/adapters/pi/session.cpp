@@ -2,6 +2,10 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+
 #include "adapters/cmdline.h"
 #include "base/fs.h"
 #include "base/json.h"
@@ -188,7 +192,26 @@ std::string PiAdapter::agent_dir(const std::string& home) const {
   return home + "/.pi/agent";
 }
 
+namespace {
+
+// pi and omp draw a picture with the terminal's own graphics when they think
+// it has some, and they think so from the variables a kitty, ghostty, wezterm
+// or iTerm window sets: inherited from wherever mico was started. mico's
+// emulator draws no such pictures (the chat has them), so what it would show
+// of one is its placeholder characters, rows of them. An agent that cannot
+// tell what terminal it is in writes the picture as text instead.
+void no_terminal_graphics(Launch& l) {
+  for (const char* name :
+       {"KITTY_WINDOW_ID", "KITTY_PID", "KITTY_PUBLIC_KEY", "KITTY_INSTALLATION_DIR", "GHOSTTY_RESOURCES_DIR",
+        "GHOSTTY_BIN_DIR", "WEZTERM_PANE", "WEZTERM_EXECUTABLE", "ITERM_SESSION_ID", "ALACRITTY_WINDOW_ID",
+        "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "LC_TERMINAL", "LC_TERMINAL_VERSION", "TERMINFO"})
+    if (std::find(l.env.begin(), l.env.end(), name) == l.env.end()) l.env.push_back(name);  // no "=": unset
+}
+
+}  // namespace
+
 void PiAdapter::prepare(Launch& l, const LaunchExtras& x) const {
+  no_terminal_graphics(l);
   if (l.argv.empty()) {
     // pi honours the same "use this exact id, creating it if missing" deal as
     // claude.
@@ -276,7 +299,29 @@ std::string OmpAdapter::sessions_dir(const std::vector<std::string>* argv) const
   return (profile.empty() ? root + "/agent" : root + "/profiles/" + profile + "/agent") + "/sessions";
 }
 
+bool PiFamilyAdapter::image_blob(std::string_view ref, std::string& bytes) const {
+  constexpr std::string_view kPrefix = "blob:sha256:";
+  constexpr size_t kMaxImage = 32u << 20;
+  if (!ref.starts_with(kPrefix)) return false;
+  const std::string_view hash = ref.substr(kPrefix.size());
+  // Only a digest names a file: never a path.
+  if (hash.size() != 64 || !std::all_of(hash.begin(), hash.end(), [](char c) { return std::isxdigit(uint8_t(c)); }))
+    return false;
+  for (const std::string& dir : {agent_dir(fs::home()) + "/blobs/", sessions_dir() + "/../blobs/"}) {
+    std::FILE* f = std::fopen((dir + std::string(hash)).c_str(), "rb");
+    if (!f) continue;
+    bytes.clear();
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && bytes.size() <= kMaxImage) bytes.append(buf, n);
+    std::fclose(f);
+    if (!bytes.empty() && bytes.size() <= kMaxImage) return true;
+  }
+  return false;
+}
+
 void OmpAdapter::prepare(Launch& l, const LaunchExtras& x) const {
+  no_terminal_graphics(l);
   if (l.argv.empty()) l.argv = {"omp"};
   if (cmdline::program(l.argv) == "omp") cmdline::adopt_cwd(l.argv, l.cwd, {"--cwd"});
   add_extras(l, x);
