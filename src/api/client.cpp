@@ -313,7 +313,15 @@ void Client::image(const std::string& path, uint64_t at, uint64_t off, uint64_t 
     std::string m;
     jw::Writer w(m);
     w.begin_object().field("type", "image").field("path", path).field("at", at).field("off", off);
-    w.field("media", im.media).field("data", line.substr(im.at, im.len)).end_object();
+    // A picture kept in a file of its own goes as its base64, like any other.
+    std::string kept;
+    if (std::string_view ref = line.substr(im.at, im.len); ref.starts_with("blob:")) {
+      std::string bytes;
+      if (!conv.adapter() || !conv.adapter()->image_blob(ref, bytes)) return;
+      kept.reserve(bytes.size() * 4 / 3 + 4);
+      base64_append(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), kept);
+    }
+    w.field("media", im.media).field("data", kept.empty() ? line.substr(im.at, im.len) : std::string_view(kept)).end_object();
     queued_.push_back(std::move(m));
     return;
   }

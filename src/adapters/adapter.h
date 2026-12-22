@@ -148,6 +148,10 @@ class Adapter {
   // another (codex's event_msg copy of a command's output) says no, or its
   // pictures would be drawn twice.
   virtual bool owns_images(std::string_view raw) const { return true; }
+  // An image kept outside the transcript: `ref` is what the line holds where
+  // the base64 would be (omp's "blob:sha256:…"), `bytes` the image as a file.
+  // False for anything that is not such a reference, or is no longer there.
+  virtual bool image_blob(std::string_view ref, std::string& bytes) const { return false; }
 
   // Rewinding. An agent that can drop its last turns from the conversation
   // (codex's backtrack) records that as a line after them, naming how many;

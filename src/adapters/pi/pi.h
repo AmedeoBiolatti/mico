@@ -20,6 +20,8 @@ class PiFamilyAdapter : public Adapter {
   // omp's todo tool, whose result carries the list. pi has no such tool of
   // its own; an extension's that answers in the same shape reads the same.
   std::string_view todo_needle() const override { return "\"phases\""; }
+  // omp keeps an image in <agent dir>/blobs/<sha256>; its record names it.
+  bool image_blob(std::string_view ref, std::string& bytes) const override;
 
   // tools.cpp
   void read_tools(std::string_view raw, uint64_t offset, ToolSink& sink) const override;
