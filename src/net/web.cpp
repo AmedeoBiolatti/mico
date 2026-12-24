@@ -290,6 +290,7 @@ struct WebServer::Conn {
   std::string nonce;     // the challenge it has yet to answer
   std::string message;   // a fragmented message, so far
   bool deflate = false;     // permessage-deflate was agreed
+  std::string etag;         // of the page's file being answered with
   bool compressed = false;  // the message so far came compressed (RSV1)
   std::unique_ptr<api::Client> api;
 };
@@ -454,6 +455,7 @@ void WebServer::read_http(Conn& c) {
   }
   std::string host, origin, upgrade, connection, key, version, protocols, extensions;
   bool takes_deflate = false;  // Accept-Encoding names deflate
+  std::string has;             // If-None-Match: the versions the browser kept
   for (size_t at = eol == std::string_view::npos ? req.size() : eol + 2; at < req.size();) {
     size_t e = req.find("\r\n", at);
     if (e == std::string_view::npos) e = req.size();
@@ -471,6 +473,7 @@ void WebServer::read_http(Conn& c) {
     else if (name == "sec-websocket-version") version = value;
     else if (name == "sec-websocket-protocol") protocols += std::string(protocols.empty() ? "" : ",") + std::string(value);
     else if (name == "accept-encoding") takes_deflate = takes_deflate || lower(value).find("deflate") != std::string::npos;
+    else if (name == "if-none-match") has = value;
     else if (name == "sec-websocket-extensions")
       extensions += std::string(extensions.empty() ? "" : ",") + lower(value);
   }
@@ -530,7 +533,24 @@ void WebServer::read_http(Conn& c) {
   }
   // The page's files, deflated (a zlib stream, which is what browsers take
   // "deflate" to mean) where the browser takes it: a third of their size.
-  const auto serve = [&](std::string_view type, std::string_view body) {
+  // The script and the styles are `kept`: named by their content, so a browser
+  // that has them asks only whether they changed. A phone drops the page from
+  // memory often, and loads it anew. The page itself carries the policy below,
+  // which can change, and is small.
+  const auto serve = [&](std::string_view type, std::string_view body, bool kept) {
+    if (kept) {
+      static std::map<const char*, std::string> tags;
+      auto [tag, unnamed] = tags.try_emplace(body.data());
+      if (unnamed) {
+        uint64_t h = 14695981039346656037ull;  // FNV-1a
+        for (const char ch : body) h = (h ^ uint8_t(ch)) * 1099511628211ull;
+        char name[24];
+        snprintf(name, sizeof name, "\"%016llx\"", static_cast<unsigned long long>(h));
+        tag->second = name;
+      }
+      c.etag = tag->second;
+      if (has.find(c.etag) != std::string::npos) return respond(c, 304, type, {});
+    }
     if (!takes_deflate) return respond(c, 200, type, body);
     static std::map<const char*, std::string> deflated;
     auto [it, fresh] = deflated.try_emplace(body.data());
@@ -538,24 +558,25 @@ void WebServer::read_http(Conn& c) {
     respond(c, 200, type, it->second, "deflate");
   };
   if (path == "/" || path == "/index.html")
-    return serve("text/html; charset=utf-8", asset(mico_web_index, mico_web_index_end));
+    return serve("text/html; charset=utf-8", asset(mico_web_index, mico_web_index_end), false);
   if (path == "/app.js")
-    return serve("text/javascript; charset=utf-8", asset(mico_web_app_js, mico_web_app_js_end));
+    return serve("text/javascript; charset=utf-8", asset(mico_web_app_js, mico_web_app_js_end), true);
   if (path == "/app.css")
-    return serve("text/css; charset=utf-8", asset(mico_web_app_css, mico_web_app_css_end));
+    return serve("text/css; charset=utf-8", asset(mico_web_app_css, mico_web_app_css_end), true);
   respond(c, 404, "text/plain", "not found\n");
 }
 
 void WebServer::respond(Conn& c, int status, std::string_view type, std::string_view body,
                         std::string_view encoding) {
-  const char* reason = status == 200 ? "OK" : status == 404 ? "Not Found" : status == 403 ? "Forbidden"
+  const char* reason = status == 200 ? "OK" : status == 304 ? "Not Modified" : status == 404 ? "Not Found" : status == 403 ? "Forbidden"
                        : status == 405 ? "Method Not Allowed" : status == 421 ? "Misdirected Request"
                        : status == 431 ? "Request Header Fields Too Large" : "Bad Request";
   const std::string port = std::to_string(port_);
   c.out += "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Type: " + std::string(type) +
            "\r\nContent-Length: " + std::to_string(body.size()) +
            (encoding.empty() ? "" : "\r\nContent-Encoding: " + std::string(encoding) + "\r\nVary: Accept-Encoding") +
-           "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer"
+           (c.etag.empty() ? "\r\nCache-Control: no-store" : "\r\nCache-Control: no-cache\r\nETag: " + c.etag) +
+           "\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer"
            "\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:" + port +
            " ws://localhost:" + port + (web_host().empty() ? "" : " wss://" + web_host()) +
            (lan_host(c.host) ? " ws://" + c.host : "") +

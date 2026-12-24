@@ -42,6 +42,8 @@ const st = {
   optional: new Set(), // tool ids of questions answered with a message instead
   openKey: null,     // an agent just started here, to open once it is listed
   calls: new Map(),  // tool id -> its element, so a result lands under its call
+  running: new Set(),  // the calls still without a result, in the order made
+  views: new Map(),  // chats lately on screen, as they were left: path -> what openChat puts back
   rid: 0,
   pending: new Map(),  // rid -> what to do with the result
   backoff: 500,
@@ -55,21 +57,52 @@ const st = {
   attached: [],         // images going with the message being written: {url, data, busy}
   attachedFor: new Map(), // chat id -> those of a chat not on screen
   atBottom: true,
+  lastTop: 0,
+  scrollQueued: false,  // here, not beside its use: a phone opened on a chat scrolls while this file is still being run
   unread: 0,
   loadingOlder: false,
   view: store.get("view", "normal"),  // minimal | normal | full
-  pics: new Map(),      // what an image asked for waits on, until it arrives
+  pics: new Map(),      // image asked for -> {msg, figs}: what waits on it, until it arrives
   diagrams: new Map(),  // "cols\nsource" -> {rows} or {error}: a diagram drawn
   diagramWait: new Map(), // "cols\nsource" -> {msg, boxes}: asked, not yet drawn
   diagramIds: new Map(),  // the id an ask went with -> its "cols\nsource"
   work: { open: false, tab: "agent", selected: "", items: [], output: "", supports_btw: false },
 };
 
-const STATUS = { working: "working", waiting: "needs you", idle: "ready", exited: "stopped" };
+// What an agent is shown to be, in the terminal list's words. "running" is the
+// page's own: the protocol calls it idle, with work left in the background.
+const STATUS = { waiting: "needs you", working: "working", running: "running", idle: "ready", exited: "stopped" };
+const STATUS_HINT = {
+  waiting: "Waiting for your answer",
+  working: "Working on its turn",
+  running: "Its turn is over, but tasks it started are still running",
+  idle: "Ready for your next message",
+  exited: "Stopped; resume it to go on",
+};
+
+function backgroundTasks(a) { return a && a.status !== "exited" ? a.background || [] : []; }
+
+// An agent whose turn is over while a task it started still runs is not
+// ready: more is coming without you. Every dot and word goes through here.
+function stateOf(a) { return a.status === "idle" && backgroundTasks(a).length ? "running" : a.status; }
+
+// The state that matters most among several agents, for a dot that stands for them all.
+function stateOfAll(agents) {
+  return ["waiting", "working", "running", "idle"].find((s) => agents.some((a) => stateOf(a) === s)) || "";
+}
+
+// "2 in background 45%": the first task that gives its progress, as in the terminal.
+function taskNote(a) {
+  const tasks = backgroundTasks(a);
+  if (!tasks.length) return "";
+  const at = tasks.find((t) => t.percent !== undefined);
+  return `${tasks.length} in background${at ? ` ${at.percent}%` : ""}`;
+}
 
 // ------------------------------------------------------------------ connection
 
 const CONNECTION_TIMEOUT = 10000;
+const REPLY_TIMEOUT = 4000;  // for an answer on a connection that was up
 let connectionTimer = 0;
 let retryTimer = 0;
 let connected = false;
@@ -133,7 +166,7 @@ function checkConnection() {
   // reply from the daemon before trusting it to keep delivering updates.
   if (!connectionTimer && send({ type: "ping" })) {
     const ws = st.ws;
-    connectionTimer = setTimeout(() => disconnected(ws), CONNECTION_TIMEOUT);
+    connectionTimer = setTimeout(() => disconnected(ws), REPLY_TIMEOUT);
   }
 }
 
@@ -267,7 +300,12 @@ function receive(m) {
     }
     case "image": case "file_image": gotPicture(m); break;
     case "diagram": gotDiagram(m); break;
-    case "error": toast(m.message, true); break;
+    case "error": {
+      toast(m.message, true);
+      const opening = document.querySelector("#events > .opening");
+      if (opening) opening.textContent = m.message;
+      break;
+    }
   }
 }
 
@@ -279,7 +317,10 @@ function receive(m) {
 function setScreen(s) {
   $("app").dataset.screen = s;
   // The message box could not be measured while the list hid it.
-  if (s === "chat") sizePrompt();
+  if (s !== "chat") return;
+  sizePrompt();
+  // Nor could it scroll to what came meanwhile.
+  if (st.atBottom) scrollToBottom();
 }
 
 function showChatScreen() {
@@ -341,18 +382,34 @@ function ago(seconds) {
   return `${Math.floor(d / 86400)}d`;
 }
 
+function agoWords(seconds) {
+  const t = ago(seconds);
+  return t === "now" ? "just now" : `${t} ago`;
+}
+
 const base = (p) => (p || "").replace(/\/+$/, "").split("/").pop() || p || "";
 
-function findChat(path) {
-  if (!path) return null;
-  for (const f of st.folders)
-    for (const c of f.chats) if (c.path === path) return { chat: c, folder: f };
-  return null;
+// Both looked up for every row of every redraw, so indexed once per listing.
+function indexed(list, build) {
+  let of = null, index = null;
+  return () => {
+    if (of !== list()) { of = list(); index = build(of); }
+    return index;
+  };
 }
+const chatIndex = indexed(() => st.folders, (folders) => {
+  const m = new Map();
+  for (const f of folders) for (const c of f.chats) if (!m.has(c.path)) m.set(c.path, { chat: c, folder: f });
+  return m;
+});
+const agentIndex = indexed(() => st.agents, (agents) => {
+  const m = new Map();
+  for (const a of agents) if (a.status !== "exited" && a.transcript && !m.has(a.transcript)) m.set(a.transcript, a);
+  return m;
+});
 
-function agentFor(chat) {
-  return st.agents.find((a) => a.status !== "exited" && a.transcript && a.transcript === chat.path);
-}
+function findChat(path) { return (path && chatIndex().get(path)) || null; }
+function agentFor(chat) { return agentIndex().get(chat.path); }
 
 // When a chat was last used: its transcript's time, or, while its agent runs,
 // when you last started it or sent it something, as the terminal's list
@@ -401,26 +458,104 @@ let sideQueued = false;
 function renderSide() {
   if (sideQueued) return;
   sideQueued = true;
-  requestAnimationFrame(() => {
-    sideQueued = false;
-    renderAgents();
-    renderFolders();
-    renderCount();
-  });
+  requestAnimationFrame(() => { sideQueued = false; drawSide(); });
 }
 
-function renderCount() {
-  const live = st.agents.filter((a) => a.status !== "exited");
-  const need = live.filter((a) => a.status === "waiting").length;
-  const box = $("count");
-  box.replaceChildren();
-  if (live.length) box.append(document.createTextNode(`${live.length} running`));
-  if (need) {
-    box.append(document.createTextNode(" · "));
-    box.append(el("span", "need", `${need} need${need === 1 ? "s" : ""} you`));
+// The list is drawn again on every change of any agent's state. What is on the
+// page is kept, by key, and only what differs is touched: the browser lays out
+// only that, and a row being pressed, or with the focus, is still there after.
+const drawn = new Map();  // key -> {node, pass, …}
+let drawPass = 0;
+let revealCurrent = false;  // the open chat was reached from the keyboard: scroll its row into view
+function drawSide() {
+  drawPass++;
+  renderAgents();
+  renderFolders();
+  renderCount();
+  for (const [key, e] of drawn) if (e.pass !== drawPass) drawn.delete(key);
+  if (revealCurrent) {
+    revealCurrent = false;
+    const row = document.querySelector("#side .row.current");
+    if (row) row.scrollIntoView({ block: "nearest" });
   }
+}
+
+function kept(key, make) {
+  let e = drawn.get(key);
+  if (!e) { e = make(); drawn.set(key, e); }
+  e.pass = drawPass;
+  return e;
+}
+
+// Makes `nodes` the children of `box`, moving only those out of place.
+function place(box, nodes) {
+  const want = new Set(nodes);
+  for (const n of [...box.childNodes]) if (!want.has(n)) n.remove();
+  let at = box.firstChild;
+  for (const n of nodes) {
+    if (n === at) at = at.nextSibling;
+    else box.insertBefore(n, at);
+  }
+}
+
+const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+const setClass = (node, cls) => { if (node.className !== cls) node.className = cls; };
+
+function note(key, text) {
+  const e = kept(key, () => ({ node: el("div", "dim-note") }));
+  setText(e.node, text);
+  return e.node;
+}
+
+// A row of the list. `r`: {id, title, state?, when, sub, need?, current, cls,
+// tip, open, actions?}; state is an agent's, for the dot and the word's colour.
+function row(key, r) {
+  const e = kept(key, () => {
+    const b = el("button");
+    b.type = "button";
+    const e = { node: b, lead: el("span"), t: el("span", "t"), w: el("span", "w"), m: el("span", "m"), need: el("span", "need") };
+    b.append(e.lead, e.t, e.w, e.m);
+    b.onclick = () => e.r.open();
+    if (r.actions) holdMenu(b, () => e.r.actions());
+    b.row = e;
+    return e;
+  });
+  const b = e.node;
+  e.r = r;
+  setClass(b, `row ${r.cls || ""}${r.state ? ` live ${r.state}` : ""}${r.current ? " current" : ""}`);
+  setClass(e.lead, r.state ? `dot lead ${r.state}` : "nolead");
+  setText(e.t, r.title);
+  setText(e.w, r.when);
+  const need = r.need ? `${r.need} need${r.need === 1 ? "s" : ""} you` : "";
+  if (e.sub !== r.sub || e.needs !== need) {
+    e.sub = r.sub;
+    e.needs = need;
+    e.m.textContent = r.sub + (need ? " · " : "");
+    if (need) { e.need.textContent = need; e.m.append(e.need); }
+  }
+  if (b.title !== r.tip) b.title = r.tip;
+  if (r.current) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+  return b;
+}
+
+// The agents by what they are doing, beside the section's name; those that
+// need you as a button in the header, which goes to the next of them.
+function renderCount() {
+  const n = {};
+  for (const a of st.agents) n[stateOf(a)] = (n[stateOf(a)] || 0) + 1;
+  setText($("count"), ["working", "running", "idle"].filter((s) => n[s]).map((s) => `${n[s]} ${STATUS[s]}`).join(" · "));
+  const need = n.waiting || 0;
+  $("need").hidden = !need;
+  setText($("need"), `${need} need${need === 1 ? "s" : ""} you`);
   setTitle();
 }
+
+$("need").onclick = () => {
+  const list = st.agents.filter((a) => a.status === "waiting");
+  if (!list.length) return;
+  revealCurrent = true;
+  openAgent(list[(list.findIndex((a) => isCurrent(a.transcript, a.key)) + 1) % list.length]);
+};
 
 function setTitle() {
   const need = st.agents.filter((a) => a.status === "waiting").length;
@@ -430,37 +565,35 @@ function setTitle() {
   document.title = `${prefix}${t ? t + " · " : ""}mico`;
 }
 
+// Every word of the filter, in any order: "shop login" finds the chat
+// "login" of the folder "shop".
 function matches(text) {
-  return !st.filter || text.toLowerCase().includes(st.filter);
+  if (!st.filter) return true;
+  const t = text.toLowerCase();
+  return st.filter.split(/\s+/).every((w) => t.includes(w));
 }
 
 function renderAgents() {
-  const box = $("agents");
-  box.replaceChildren();
   const list = st.agents.filter((a) => !(a.archived && a.status === "exited" && !st.showArchived) &&
                                        matches(`${a.title || ""} ${a.agent} ${a.cwd}`));
   $("running-sec").hidden = (!list.length && !!st.filter) || !!openProject();
-  if (!list.length) box.append(el("div", "dim-note", "Nothing running."));
   // The last used first, as the terminal's list has them: a row stays where
   // it is as its agent starts and stops working.
   list.sort((x, y) => (y.used_at || 0) - (x.used_at || 0));
-  for (const a of list) {
-    const b = el("button", `row agent ${a.status}`);
-    b.type = "button";
-    b.append(el("span", `dot lead ${a.status}`));
-    b.append(el("span", "t", a.title || `New ${a.agent} chat`));
-    const tasks = backgroundTasks(a);
-    b.append(el("span", "w", tasks.length && a.status === "idle" ? "running" : STATUS[a.status] || a.status));
+  const rows = list.map((a) => {
+    const state = stateOf(a), title = a.title || `New ${a.agent} chat`;
     const ps = a.places || [];
     const where = ps.length ? `${ps[0].repo}${ps[0].branch ? " @ " + ps[0].branch : ""}${ps.length > 1 ? ` +${ps.length - 1}` : ""}` : base(a.cwd);
-    b.append(el("span", "m", `${a.agent} · ${where}${tasks.length ? ` · ${tasks.length} in background` : ""}`));
-    b.title = ps.length ? ps.map(placeLine).join("\n\n") : a.cwd;
-    if (isCurrent(a.transcript, a.key)) b.classList.add("current");
-    if (a.archived) b.classList.add("archived");
-    holdMenu(b, () => chatActions(subjectOfAgent(a)));
-    b.onclick = () => openAgent(a);
-    box.append(b);
-  }
+    return row(`agent ${a.key}`, {
+      id: a.transcript || a.key, title, state, when: STATUS[state] || state,
+      sub: [a.agent, where, taskNote(a)].filter(Boolean).join(" · "),
+      current: isCurrent(a.transcript, a.key), cls: "agent" + (a.archived ? " archived" : ""),
+      tip: [title, STATUS_HINT[state], ps.length ? ps.map(placeLine).join("\n\n") : a.cwd].filter(Boolean).join("\n\n"),
+      open: () => openAgent(a), actions: () => chatActions(subjectOfAgent(a)),
+    });
+  });
+  if (!rows.length) rows.push(note("no agents", "No agent is running."));
+  place($("agents"), rows);
 }
 
 function isCurrent(path, key) {
@@ -469,8 +602,12 @@ function isCurrent(path, key) {
 }
 
 // The "start an agent" row of a folder or sub-project.
-function newRow(path, name) {
-  const row = el("div", "newrow");
+function newRow(path, name, label) {
+  const e = kept(`new ${path} ${label || ""}`, () => ({ node: el("div", "newrow") }));
+  if (e.adapters === st.adapters) return e.node;
+  e.adapters = st.adapters;
+  e.node.replaceChildren();
+  if (label) e.node.append(el("span", "newlabel", label));
   for (const a of st.adapters) {
     const b = el("button", "", a.name || a.id);
     b.type = "button";
@@ -480,9 +617,9 @@ function newRow(path, name) {
       st.openKey = r.key;  // opened once the agents list names it
       agentsChanged();
     });
-    row.append(b);
+    e.node.append(b);
   }
-  return row;
+  return e.node;
 }
 
 // How many of a group's chats to show before "Show older": the ones used
@@ -496,13 +633,21 @@ function foldAt(list) {
   return n;
 }
 
-function moreRow(list, limit, show) {
-  const rest = list.length - limit;
+function linkRow(key, text, run) {
+  const e = kept(key, () => {
+    const e = { node: el("button", "more") };
+    e.node.type = "button";
+    e.node.onclick = () => e.run();
+    return e;
+  });
+  e.run = run;
+  setText(e.node, text);
+  return e.node;
+}
+
+function moreRow(key, list, limit, show) {
   const older = limit < list.length && Date.now() / 1000 - usedAt(list[limit]) >= RECENT_S;
-  const more = el("button", "more", `Show ${rest} ${older ? "older" : "more"}`);
-  more.type = "button";
-  more.onclick = show;
-  return more;
+  return linkRow(`more ${key}`, `Show ${list.length - limit} ${older ? "older" : "more"}`, show);
 }
 
 function renderArchivedToggle() {
@@ -510,57 +655,71 @@ function renderArchivedToggle() {
   for (const f of st.folders) n += f.chats.filter((c) => c.archived && !c.parent).length;
   const b = $("archived-toggle");
   b.hidden = !n;
-  b.textContent = st.showArchived ? "Hide archived" : `Show ${n} archived`;
+  setText(b, st.showArchived ? "Hide archived" : `Show ${n} archived`);
   b.setAttribute("aria-pressed", String(st.showArchived));
+}
+
+// The line a folder or sub-project is folded from. `h`: {key, name, count,
+// open, path, label, live}; live are the agents in it, whose state its dot
+// shows while it is folded and their rows are not there to.
+function folderHead(h, sub) {
+  const e = kept(`head ${h.key}`, () => {
+    const e = { node: el("div", "folder-head" + (sub ? " sub-head" : "")), toggle: el("button", "folder-toggle"),
+                chev: el("span", "chev", "▶"), name: el("span", "name"), n: el("span", "n"), dot: el("span"),
+                plus: el("button", "icon-btn", "+") };
+    e.toggle.type = e.plus.type = "button";
+    e.toggle.append(e.chev, e.name, e.n, e.dot);
+    const start = () => { st.newFor = st.newFor === e.h.path ? null : e.h.path; drawSide(); };
+    e.toggle.onclick = () => {
+      if (e.h.bare) return start();  // nothing to unfold
+      const key = e.h.key;
+      if (st.collapsed.has(key)) st.collapsed.delete(key); else st.collapsed.add(key);
+      store.set("collapsed", [...st.collapsed]);
+      drawSide();
+    };
+    e.plus.onclick = start;
+    e.node.append(e.toggle, e.plus);
+    return e;
+  });
+  e.h = h;
+  setText(e.name, h.name);
+  setText(e.n, String(h.count));
+  const state = h.open ? "" : stateOfAll(h.live);
+  setClass(e.dot, state ? `dot ${state}` : "");
+  e.toggle.title = h.path + (state ? `\n${STATUS[state]}` : "");
+  e.toggle.setAttribute("aria-expanded", String(h.open));
+  e.plus.title = `Start an agent in ${h.label}`;
+  e.plus.setAttribute("aria-label", e.plus.title);
+  return e.node;
 }
 
 function renderFolders() {
   const box = $("folders");
-  box.replaceChildren();
   renderArchivedToggle();
-  const project = openProject();
-  $("recent-sec").hidden = true;
+  const project = openProject(), phone = phoneList() && !project;
   $("folders-h").hidden = !!project;
-  if (project) { renderProject(box, project); return; }
-  if (phoneList()) {
-    renderRecent();
-    for (const f of foldersByUse()) box.append(folderRow(f));
-    if (!st.folders.length) box.append(el("div", "dim-note", "No folders tracked yet."));
-    return;
+  if (phone) renderRecent();
+  else { $("recent-sec").hidden = true; place($("recent"), []); }
+  if (project) return place(box, projectScreen(project));
+  if (phone) {
+    const rows = foldersByUse().map(folderRow);
+    return place(box, rows.length ? rows : [note("no folders", "No folders tracked yet.")]);
   }
-  let shown = 0;
+  const shown = [];
   for (const f of foldersByUse()) {
     const chats = chatsOf(f);
-    const hits = chats.filter((c) => matches(`${c.title || ""} ${c.agent}`));
+    const hits = chats.filter((c) => matches(`${c.title || ""} ${c.agent} ${f.name} ${c.sub || ""}`));
     if (st.filter && !hits.length && !matches(f.name)) continue;
-    shown++;
     const open = st.filter ? true : !st.collapsed.has(f.path);
-    const div = el("div", "folder" + (open ? " open" : ""));
-    const head = el("div", "folder-head");
-    const toggle = el("button", "folder-toggle");
-    toggle.type = "button";
-    toggle.append(el("span", "chev", "▶"), el("span", "name", f.name), el("span", "n", String(chats.length)));
-    toggle.title = f.path;
-    toggle.setAttribute("aria-expanded", String(open));
-    toggle.onclick = () => {
-      if (st.collapsed.has(f.path)) st.collapsed.delete(f.path); else st.collapsed.add(f.path);
-      store.set("collapsed", [...st.collapsed]);
-      renderFolders();
-    };
-    head.append(toggle);
-    const plus = el("button", "icon-btn", "+");
-    plus.type = "button";
-    plus.title = `Start an agent in ${f.name}`;
-    plus.setAttribute("aria-label", plus.title);
-    plus.onclick = () => { st.newFor = st.newFor === f.path ? null : f.path; renderFolders(); };
-    head.append(plus);
-    div.append(head);
-
-    if (st.newFor === f.path) div.append(newRow(f.path, f.name));
-    if (open) folderBody(div, f, chats, hits);
-    box.append(div);
+    const e = kept(`folder ${f.path}`, () => ({ node: el("div") }));
+    setClass(e.node, "folder" + (open ? " open" : ""));
+    const parts = [folderHead({ key: f.path, name: f.name, count: chats.length, open, path: f.path, label: f.name, live: liveIn(f.path) })];
+    if (st.newFor === f.path) parts.push(newRow(f.path, f.name));
+    if (open) parts.push(...folderBody(f, chats, hits));
+    place(e.node, parts);
+    shown.push(e.node);
   }
-  if (!shown) box.append(el("div", "dim-note", st.filter ? "No chat matches." : "No folders tracked yet."));
+  place(box, shown.length ? shown : [note("no folders", st.filter ? "No chat matches." : "No folders tracked yet.")]);
 }
 
 // What an open folder lists: the chats of the folder itself, then each
@@ -572,7 +731,7 @@ const subLeaf = (name) => name.slice(name.lastIndexOf("/") + 1);
 const subWithin = (sub, scope) => sub === scope || (!!sub && sub.startsWith(scope + "/"));
 const subLabel = (name) => name.split("/").join(" › ");
 
-function folderBody(div, f, chats, hits) {
+function folderBody(f, chats, hits) {
   // One in the folder's own folder is not listed (a chat cannot be started
   // in it from here): its chats, and the sub-projects in it, show under what
   // it is in.
@@ -583,53 +742,43 @@ function folderBody(div, f, chats, hits) {
     while (name && !known.has(name)) name = subParent(name);
     return name || "";
   };
-  const own = hits.filter((c) => home(c.sub) === "");
-  const limit = st.showAll.has(f.path) || st.filter ? own.length : foldAt(own);
-  for (const c of own.slice(0, limit)) div.append(chatRow(c));
-  if (own.length > limit) div.append(moreRow(own, limit, () => { st.showAll.add(f.path); renderFolders(); }));
-  const level = (box, scope) => {
+  const chatsIn = (key, list) => {
+    const limit = st.showAll.has(key) || st.filter ? list.length : foldAt(list);
+    const rows = list.slice(0, limit).map((c) => chatRow(`chat ${c.path}`, c));
+    if (list.length > limit) rows.push(moreRow(key, list, limit, () => { st.showAll.add(key); drawSide(); }));
+    return rows;
+  };
+  const level = (scope) => {
+    const out = [], empty = [];
     for (const sp of subs) {
       if (home(subParent(sp.name)) !== scope) continue;
       const inside = (c) => subWithin(home(c.sub), sp.name);
       const mine = chats.filter(inside);
-      const shownHere = hits.filter((c) => home(c.sub) === sp.name);
       if (st.filter && !hits.some(inside) && !matches(sp.name)) continue;
-      const sk = `${f.path}\u0000${sp.name}`;
-      const sopen = st.filter ? true : !st.collapsed.has(sk);
-      const sdiv = el("div", "subfolder" + (sopen ? " open" : ""));
-      const shead = el("div", "folder-head sub-head");
-      const stoggle = el("button", "folder-toggle");
-      stoggle.type = "button";
-      stoggle.append(el("span", "chev", "▶"), el("span", "name", subLeaf(sp.name)), el("span", "n", String(mine.length)));
-      stoggle.title = sp.path;
-      stoggle.setAttribute("aria-expanded", String(sopen));
-      stoggle.onclick = () => {
-        if (st.collapsed.has(sk)) st.collapsed.delete(sk); else st.collapsed.add(sk);
-        store.set("collapsed", [...st.collapsed]);
-        renderFolders();
-      };
-      const splus = el("button", "icon-btn", "+");
-      splus.type = "button";
-      splus.title = `Start an agent in ${subLabel(sp.name)}`;
-      splus.setAttribute("aria-label", splus.title);
-      splus.onclick = () => { st.newFor = st.newFor === sp.path ? null : sp.path; renderFolders(); };
-      shead.append(stoggle, splus);
-      sdiv.append(shead);
-      if (st.newFor === sp.path) sdiv.append(newRow(sp.path, subLabel(sp.name)));
-      if (sopen) {
-        const slimit = st.showAll.has(sk) || st.filter ? shownHere.length : foldAt(shownHere);
-        for (const c of shownHere.slice(0, slimit)) sdiv.append(chatRow(c));
-        if (shownHere.length > slimit)
-          sdiv.append(moreRow(shownHere, slimit, () => { st.showAll.add(sk); renderFolders(); }));
-        const nested = subs.some((o) => home(subParent(o.name)) === sp.name);
-        if (!shownHere.length && !nested && !st.filter) sdiv.append(el("div", "dim-note", "No chats yet."));
-        level(sdiv, sp.name);
-      }
-      box.append(sdiv);
+      const live = liveIn(sp.path);
+      const key = `${f.path}\u0000${sp.name}`;
+      const bare = !mine.length && !live.length;
+      const open = !bare && (st.filter ? true : !st.collapsed.has(key));
+      const e = kept(`sub ${key}`, () => ({ node: el("div") }));
+      const nested = level(sp.name);
+      setClass(e.node, "subfolder" + (open ? " open" : "") + (bare ? " bare" : ""));
+      const parts = [folderHead({ key, name: subLeaf(sp.name), count: mine.length, open, path: sp.path, label: subLabel(sp.name), live, bare }, true)];
+      if (st.newFor === sp.path) parts.push(newRow(sp.path, subLabel(sp.name)));
+      if (open) parts.push(...chatsIn(key, hits.filter((c) => home(c.sub) === sp.name)));
+      if (open || bare) parts.push(...nested);
+      place(e.node, parts);
+      // One with nothing in it is a line at the end, there to start an agent in.
+      (bare ? empty : out).push(e.node);
     }
+    // Several of them are one line until asked for.
+    const key = `${f.path}\u0000${scope}\u0000empty`;
+    if (empty.length < 2 || st.filter || scope || st.showAll.has(key)) return out.concat(empty);
+    return out.concat(linkRow(`more ${key}`, `Show ${empty.length} sub-projects without chats`,
+                              () => { st.showAll.add(key); drawSide(); }));
   };
-  level(div, "");
-  if (!hits.length && !subs.length && !st.filter) div.append(el("div", "dim-note", "No chats yet."));
+  const parts = chatsIn(f.path, hits.filter((c) => home(c.sub) === "")).concat(level(""));
+  if (!hits.length && !subs.length && !st.filter) parts.push(note(`none ${f.path}`, "No chats yet."));
+  return parts;
 }
 
 // A phone's list: the chats last used, across every folder, the running
@@ -640,9 +789,8 @@ function renderRecent() {
   for (const f of st.folders)
     for (const c of chatsOf(f)) if (!c.archived && !agentFor(c)) all.push([c.mtime || 0, c, f]);
   all.sort((x, y) => y[0] - x[0]);
-  const box = $("recent");
-  box.replaceChildren();
-  for (const [, c, f] of all.slice(0, RECENT_N)) box.append(chatRow(c, f.name + (c.sub ? ` › ${subLabel(c.sub)}` : "")));
+  place($("recent"), all.slice(0, RECENT_N).map(([, c, f]) =>
+    chatRow(`recent ${c.path}`, c, f.name + (c.sub ? ` › ${subLabel(c.sub)}` : ""))));
   $("recent-sec").hidden = !all.length;
 }
 
@@ -655,58 +803,46 @@ function folderRow(f) {
   const chats = chatsOf(f).filter((c) => !c.archived);
   const live = liveIn(f.path);
   const need = live.filter((a) => a.status === "waiting").length;
-  const b = el("button", "row project");
-  b.type = "button";
-  if (live.length) b.append(el("span", `dot lead ${need ? "waiting" : live.some((a) => a.status === "working") ? "working" : "idle"}`));
-  else b.append(el("span", "nolead"));
-  b.append(el("span", "t", f.name));
-  b.append(el("span", "w", chats.length ? ago(usedAt(chats[0])) : ""));
-  const m = el("span", "m", `${chats.length} chat${chats.length === 1 ? "" : "s"}`);
-  if (live.length) m.append(` · ${live.length} running`);
-  if (need) m.append(" · ", el("span", "need", `${need} need${need === 1 ? "s" : ""} you`));
-  b.append(m);
-  b.title = f.path;
-  b.setAttribute("aria-label", `${f.name}: ${m.textContent}`);
-  b.onclick = () => showProject(f.path);
-  return b;
+  const sub = `${chats.length} chat${chats.length === 1 ? "" : "s"}${live.length ? ` · ${live.length} active` : ""}`;
+  return row(`project ${f.path}`, {
+    title: f.name, state: stateOfAll(live), when: chats.length ? ago(usedAt(chats[0])) : "", sub, need,
+    cls: "project", tip: f.path, open: () => showProject(f.path),
+  });
 }
 
 // A folder's own screen on a phone: a way back, a new chat, its chats, then
 // each sub-project with its own.
-function renderProject(box, f) {
-  const head = el("div", "project-head");
-  const back = el("button", "icon", "‹");
-  back.type = "button";
-  back.setAttribute("aria-label", "Back to the list");
-  back.onclick = leaveProject;
-  const names = el("div", "titles");
-  names.append(el("div", "project-name", f.name), el("div", "project-path", f.path));
-  head.append(back, names);
-  box.append(head);
-  if (st.adapters.length) {
-    const start = newRow(f.path, f.name);
-    start.prepend(el("span", "newlabel", "New chat"));
-    box.append(start);
-  }
+function projectScreen(f) {
+  const head = kept(`screen ${f.path}`, () => {
+    const node = el("div", "project-head");
+    const back = el("button", "icon", "‹");
+    back.type = "button";
+    back.setAttribute("aria-label", "Back to the list");
+    back.onclick = leaveProject;
+    const names = el("div", "titles");
+    names.append(el("div", "project-name", f.name), el("div", "project-path", f.path));
+    node.append(back, names);
+    return { node };
+  });
+  const parts = [head.node];
+  if (st.adapters.length) parts.push(newRow(f.path, f.name, "New chat"));
   const chats = chatsOf(f);
-  const div = el("div", "folder open in-project");
-  folderBody(div, f, chats, chats);
-  box.append(div);
+  const body = kept(`in ${f.path}`, () => ({ node: el("div", "folder open in-project") }));
+  place(body.node, folderBody(f, chats, chats));
+  parts.push(body.node);
+  return parts;
 }
 
-function chatRow(c, where) {
-  const live = agentFor(c);
-  const b = el("button", "row" + (st.chat && c.path === st.chat.path ? " current" : "") + (c.archived ? " archived" : ""));
-  b.type = "button";
-  if (live) b.append(el("span", `dot lead ${live.status}`));
-  else b.append(el("span", "nolead"));
-  b.append(el("span", "t", c.title || "(untitled)"));
-  b.append(el("span", "w", live ? STATUS[live.status] : c.archived ? "archived" : ago(c.mtime)));
-  b.append(el("span", "m", where ? `${c.agent} · ${where}` : c.agent));
-  b.title = c.title || "";
-  holdMenu(b, () => chatActions(subjectOfChat(c)));
-  b.onclick = () => openChat(c.path, c.title);
-  return b;
+function chatRow(key, c, where) {
+  const live = agentFor(c), state = live ? stateOf(live) : "";
+  return row(key, {
+    id: c.path, title: c.title || "(untitled)", state,
+    when: state ? STATUS[state] : c.archived ? "archived" : ago(c.mtime),
+    sub: where ? `${c.agent} · ${where}` : c.agent,
+    current: !!st.chat && c.path === st.chat.path, cls: "chat" + (c.archived ? " archived" : ""),
+    tip: [c.title, state && STATUS_HINT[state]].filter(Boolean).join("\n\n"),
+    open: () => openChat(c.path, c.title), actions: () => chatActions(subjectOfChat(c)),
+  });
 }
 
 $("archived-toggle").onclick = () => { st.showArchived = !st.showArchived; renderSide(); };
@@ -851,15 +987,17 @@ document.addEventListener("keydown", (e) => {
 // never on a tap, since opening a chat resumes its agent, and "tap it, then
 // archive it" would start what was meant to be put away.
 function holdMenu(b, actions) {
-  let timer = 0, x = 0, y = 0, held = false;
+  // held: the press now down has opened the menu, so its lift is not a click.
+  let timer = 0, x = 0, y = 0, down = false, held = false;
   const cancel = () => { if (timer) clearTimeout(timer); timer = 0; };
   const open = (cx, cy) => {
-    held = true;
+    held = down;
     if (!cx && !cy) { const r = b.getBoundingClientRect(); cx = r.left + 24; cy = r.bottom; }  // from the keyboard
     openSheet(actions(), cx, cy);
   };
   b.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    down = true;
     held = false;
     x = e.clientX;
     y = e.clientY;
@@ -867,7 +1005,7 @@ function holdMenu(b, actions) {
     timer = setTimeout(() => { timer = 0; open(e.clientX, e.clientY); }, 450);
   });
   b.addEventListener("pointermove", (e) => { if (timer && Math.hypot(e.clientX - x, e.clientY - y) > 8) cancel(); });
-  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) b.addEventListener(ev, cancel);
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) b.addEventListener(ev, () => { down = false; cancel(); });
   // The click that follows a long press is the press, not a tap.
   b.addEventListener("click", (e) => { if (held) { held = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
   b.addEventListener("contextmenu", (e) => {
@@ -905,11 +1043,11 @@ function chatFacts(a) {
   const box = el("div", "sheet-facts");
   const found = st.chat && findChat(st.chat.path);
   const line = el("div");
-  if (a) line.append(el("span", `dot ${a.status}`), ` ${STATUS[a.status] || a.status} · ${a.agent}`);
-  else line.append(found ? `Stored chat · ${found.chat.agent} · ${ago(found.chat.mtime)}` : "Stored chat");
+  if (a) line.append(el("span", `dot ${stateOf(a)}`), ` ${STATUS[stateOf(a)] || a.status} · ${a.agent}`);
+  else line.append(found ? `Not running · ${found.chat.agent} · ${agoWords(found.chat.mtime)}` : "Not running");
   box.append(line);
   for (const p of (a && a.places) || []) box.append(el("div", "", placeLine(p).split("\n")[0]));
-  const facts = Object.values(st.state || {}).filter(Boolean);
+  const facts = Object.entries(st.state || {}).filter(([, v]) => v).map(([k, v]) => (k === "model" ? v : `${k} ${v}`));
   if (facts.length) box.append(el("div", "", facts.join(" · ")));
   return box;
 }
@@ -951,6 +1089,43 @@ setView(VIEWS.includes(st.view) ? st.view : "normal");
 $("filter").addEventListener("input", (e) => { st.filter = e.target.value.trim().toLowerCase(); renderSide(); });
 $("filter").addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.target.value = ""; st.filter = ""; renderSide(); e.target.blur(); }
+  else if (e.key === "Enter" && st.filter) {
+    // The first match, as drawn for what is typed now.
+    e.preventDefault();
+    drawSide();
+    const first = document.querySelector("#side-scroll .row");
+    if (first) { e.target.blur(); first.click(); }
+  } else if (e.key === "ArrowDown") { e.preventDefault(); moveFocus(1); }
+});
+$("side-scroll").addEventListener("keydown", (e) => {
+  if (e.altKey || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+  e.preventDefault();
+  moveFocus(e.key === "ArrowDown" ? 1 : -1);
+});
+
+// The arrows go through the list as it is seen, from the filter down.
+function moveFocus(d) {
+  const all = [$("filter"), ...document.querySelectorAll("#side-scroll .row, #side-scroll .folder-toggle, #side-scroll .more")]
+    .filter((n) => n.offsetParent);
+  const to = all[all.indexOf(document.activeElement) + d];
+  if (to) to.focus();
+}
+
+// Alt+↓ and Alt+↑: the next chat of the list and the one before, each once
+// though a running one is listed twice.
+function stepChat(d) {
+  const ids = new Set();
+  const list = [...document.querySelectorAll("#side-scroll .row")].map((b) => b.row.r)
+    .filter((r) => r.id && !ids.has(r.id) && ids.add(r.id));
+  const at = list.findIndex((r) => r.current);
+  const to = at < 0 ? list[0] : list[at + d];
+  if (to) { revealCurrent = true; to.open(); }
+}
+document.addEventListener("keydown", (e) => {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+  if (/^(INPUT|TEXTAREA)$/.test(e.target.tagName) && e.target.value) return;  // there they move in what is typed
+  e.preventDefault();
+  stepChat(e.key === "ArrowDown" ? 1 : -1);
 });
 document.addEventListener("keydown", (e) => {
   const tag = (e.target && e.target.tagName) || "";
@@ -977,23 +1152,20 @@ function openChat(path, title, key) {
   if (st.chat) {
     st.drafts.set(chatId(), $("prompt-text").value);
     if (st.attached.length) st.attachedFor.set(chatId(), st.attached);
+    leaveView();
   }
   if (st.chat && st.chat.path) send({ type: "close", path: st.chat.path });
-  st.chat = { path, key: key || null, title: title || "", start: false };
+  // seen: the events on the page, in order, as "at:kind"
+  st.chat = { path, key: key || null, title: title || "", start: false, seen: [] };
   // Asked first: the daemon reads it while the page clears the last chat.
   if (path) send({ type: "open", path });
-  st.state = {};
-  st.waiting = new Set();
-  st.optional = new Set();
   st.unread = 0;
-  st.atBottom = true;
   st.loadingOlder = false;
-  st.calls.clear();
-  st.pics.clear();
+  st.askedOlder = st.jumpAfter = false;
   st.work = { ...st.work, selected: "", items: [], output: "", supports_btw: false };
-  $("events").replaceChildren();
   $("older").hidden = true;
   $("latest").hidden = true;
+  if (!enterView(path) && path) $("events").append(el("div", "opening", "Opening…"));
   $("prompt-text").value = st.drafts.get(chatId()) || "";
   st.attached = st.attachedFor.get(chatId()) || [];
   st.attachedFor.delete(chatId());
@@ -1005,6 +1177,50 @@ function openChat(path, title, key) {
   renderSide();
   showChatScreen();
   renderWork();
+}
+
+// The chats lately on screen stay in the page, so going back to one shows it
+// at once and where it was read to; the daemon's answer then adds what came
+// since (addEvents). A phone goes back and forth between a few all the time.
+const KEEP_VIEWS = 8;
+function leaveView() {
+  // Where it was read to is st.lastTop: on a phone it is left from the list,
+  // and a chat not on screen has no scroll position to ask for.
+  const old = $("events"), fresh = el("div");
+  fresh.id = "events";
+  fresh.dataset.view = st.view;
+  if (st.chat.path && st.chat.seen.length) {
+    st.views.delete(st.chat.path);
+    st.views.set(st.chat.path, { node: old, seen: st.chat.seen, start: st.chat.start, calls: st.calls, running: st.running,
+                                 pics: st.pics, state: st.state, held: st.held, waiting: st.waiting, optional: st.optional,
+                                 view: st.view, top: st.atBottom ? null : st.lastTop });
+    if (st.views.size > KEEP_VIEWS) st.views.delete(st.views.keys().next().value);
+  }
+  old.replaceWith(fresh);
+}
+
+function enterView(path) {
+  const v = path && st.views.get(path);
+  st.calls = v ? v.calls : new Map();
+  st.running = v ? v.running : new Set();
+  st.pics = v ? v.pics : new Map();
+  st.state = v ? v.state : {};
+  st.held = v ? v.held : [];
+  st.waiting = v ? v.waiting : new Set();
+  st.optional = v ? v.optional : new Set();
+  st.atBottom = !v || v.top === null;
+  if (!v) return false;
+  st.views.delete(path);
+  if (v.top !== null) st.lastTop = v.top;
+  st.chat.seen = v.seen;
+  st.chat.start = v.start;
+  $("events").replaceWith(v.node);
+  if (v.view !== st.view) applyView();
+  // Once the chat is laid out: on a phone the list may still be the screen.
+  requestAnimationFrame(() => {
+    if (st.chat && st.chat.path === path) $("chat").scrollTop = v.top === null ? $("chat").scrollHeight : v.top;
+  });
+  return true;
 }
 
 function chatId() { return st.chat ? (st.chat.path || `key:${st.chat.key}`) : ""; }
@@ -1022,6 +1238,7 @@ function liveAgent() {
 
 function renderHead() {
   const open = !!st.chat;
+  renderBack();
   renderWorkToggle(open ? liveAgent() : null);
   $("chat-head").hidden = !open;
   $("chat").hidden = !open;
@@ -1030,7 +1247,7 @@ function renderHead() {
   const a = liveAgent();
   const found = findChat(st.chat.path);
   if (found && found.chat.title) st.chat.title = found.chat.title;
-  $("chat-title").textContent = (a && a.title) || st.chat.title || "Chat";
+  setText($("chat-title"), (a && a.title) || st.chat.title || "Chat");
   renderMeta(a, found);
   $("stop").hidden = !a;
   // On a phone the ⋯ is also where the view, the work and the details are.
@@ -1049,6 +1266,14 @@ function renderHead() {
   renderHint(a);
   renderActivity(a);
   setTitle();
+}
+
+// A phone shows one screen at a time: in a chat, the ‹ says how many others need you.
+function renderBack() {
+  const n = st.agents.filter((a) => a.status === "waiting" && !isCurrent(a.transcript, a.key)).length;
+  const b = $("back");
+  if (n) b.dataset.need = String(n); else delete b.dataset.need;
+  b.setAttribute("aria-label", "Back to chats" + (n ? `: ${n} need${n === 1 ? "s" : ""} you` : ""));
 }
 
 // Where an agent works: the repo and branch it was last at, and, when it has
@@ -1075,23 +1300,31 @@ function placeEl(a) {
   return box;
 }
 
+let metaSig = "";
 function renderMeta(a, found) {
+  // Drawn again only when it says something else: a chip being pressed stays.
+  const sig = JSON.stringify([st.chat.path, st.state, st.adapters.length,
+                              a ? [a.key, stateOf(a), a.agent, a.cwd, a.places] : found && [found.chat.agent, ago(found.chat.mtime)]]);
+  if (sig === metaSig) return;
+  metaSig = sig;
   const box = $("chat-meta");
   box.replaceChildren();
   const sep = () => el("span", "sep", "·");
   if (a) {
-    box.append(el("span", `dot ${a.status}`), el("span", "m-status", STATUS[a.status] || a.status));
+    const state = stateOf(a), word = el("span", `m-status ${state}`, STATUS[state] || state);
+    word.title = STATUS_HINT[state] || "";
+    box.append(el("span", `dot ${state}`), word);
     box.append(sep(), el("span", "", a.agent), sep(), placeEl(a));
   } else {
-    box.append(el("span", "m-status", "Stored chat"));
-    if (found) box.append(sep(), el("span", "", found.chat.agent), sep(), el("span", "", ago(found.chat.mtime)));
+    box.append(el("span", "m-status", "Not running"));
+    if (found) box.append(sep(), el("span", "", found.chat.agent), sep(), el("span", "", agoWords(found.chat.mtime)));
   }
   const chips = el("span", "chips");
   // A running agent's settings are buttons that change them; the rest only
   // say what the transcript reported.
   const fields = chipFields(a);
   for (const f of fields) {
-    const b = el("button", "chip set", st.state[f.key] || f.label);
+    const b = chip("button", "chip set", f.key, st.state[f.key] || f.label);
     b.type = "button";
     b.title = `${f.label}: change it`;
     b.setAttribute("aria-haspopup", "menu");
@@ -1103,11 +1336,17 @@ function renderMeta(a, found) {
   }
   for (const [k, v] of Object.entries(st.state || {})) {
     if (!v || fields.some((f) => f.key === k)) continue;
-    const c = el("span", "chip", v);
-    c.title = k;
-    chips.append(c);
+    chips.append(chip("span", "chip", k, v));
   }
   if (chips.childNodes.length) box.append(chips);
+}
+
+// A setting by name and value: "effort high". A model's name says what it is.
+function chip(tag, cls, key, value) {
+  const c = el(tag, cls);
+  if (key !== "model" && value !== key) c.append(el("span", "k", key));
+  c.append(value);
+  return c;
 }
 
 // The settings a running agent reports and mico may change: those its adapter
@@ -1156,8 +1395,6 @@ function renderHint(a) {
                                    : "The agent is working: a message now steers it.";
   else h.textContent = "";
 }
-
-function backgroundTasks(a) { return a && a.status !== "exited" ? a.background || [] : []; }
 
 function workCount(a) {
   const active = st.work.items.filter(i => i.status === "working" || i.status === "failed" || i.status === "waiting");
@@ -1305,23 +1542,58 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && st.work.open) { e.preventDefault(); e.stopImmediatePropagation(); closeWork(); }
 }, true);
 
-// What the agent is doing, at the foot of the chat.
+// The step being run now: the latest call still without a result, if it is
+// in the run of steps the chat ends in (one cut short never gets its result).
+function stepNow() {
+  const call = [...st.running].pop();
+  const group = call && call.closest("details.tools");
+  if (!group || group !== lastGroup()) return "";
+  const name = call.querySelector(".name").textContent, what = call.querySelector(".sum").textContent;
+  return what ? `${name}: ${what}` : name;
+}
+
+// What the agent is doing, at the foot of the chat: the step it is on, that it
+// waits for you, or what it left running after its turn.
+let activitySig = "";
 function renderActivity(a) {
   const box = $("activity");
+  const state = a ? stateOf(a) : "";
+  const step = state === "working" ? stepNow() : "";
+  const tasks = state === "running" ? backgroundTasks(a) : [];
+  const sig = JSON.stringify([state, step, tasks.map((t) => [t.id, t.kind, t.what, t.percent, t.eta_s])]);
+  if (sig === activitySig) return;
+  activitySig = sig;
   box.replaceChildren();
-  box.className = "";
-  if (a && a.status === "working") {
+  box.className = state;
+  box.hidden = !["working", "waiting", "running"].includes(state);
+  if (box.hidden) return;
+  if (state === "working") {
     const dots = el("span", "dots");
     dots.append(el("i"), el("i"), el("i"));
-    box.append(dots, document.createTextNode("Working"));
-  } else if (a && a.status === "waiting") {
-    box.className = "waiting";
-    box.append(document.createTextNode("Waiting for you."));
+    box.append(dots, el("span", "", "Working"));
+    if (step) box.append(el("span", "step", step));
+  } else if (state === "waiting") {
+    box.append(el("span", "dot waiting"), "Waiting for you.");
   } else {
-    box.hidden = true;
-    return;
+    const head = el("div", "tasks-head");
+    head.append(el("span", "dot running"), `${tasks.length} task${tasks.length === 1 ? "" : "s"} still running`);
+    box.append(head);
+    for (const t of tasks.slice(0, 3)) {
+      const b = el("button", "task");
+      b.type = "button";
+      b.title = "Show it in the Work panel";
+      b.append(el("span", "what", t.what || t.kind));
+      if (t.percent !== undefined) {
+        const bar = el("progress");
+        bar.max = 100;
+        bar.value = t.percent;
+        b.append(bar, el("span", "pct", `${t.percent}%`));
+      }
+      b.onclick = () => openWork(t.kind === "agent" ? "agent" : "terminal");
+      box.append(b);
+    }
+    if (tasks.length > 3) box.append(el("div", "dim-note", `and ${tasks.length - 3} more`));
   }
-  box.hidden = false;
   if (st.atBottom) scrollToBottom();
 }
 
@@ -1662,6 +1934,8 @@ function showPicture(fig, alt, media, data) {
   if (!MEDIA.has(media)) { fig.append(el("span", "cap", alt || "image")); return; }
   const img = el("img");
   img.alt = alt || "image";
+  // It has its height only once decoded: a chat read at its end stays there.
+  img.onload = () => { if (st.atBottom) scrollToBottom(); };
   img.src = `data:${media};base64,${data}`;
   img.onclick = () => openViewer(img.src, img.alt);
   img.title = "Open to zoom";
@@ -1831,10 +2105,11 @@ function hideViewer() {
 
 function ask(key, fig, alt, msg) {
   if (!st.chat || !st.chat.path) { fig.firstChild.textContent = alt || "image"; return; }
-  const list = st.pics.get(key) || [];
-  list.push({ fig, alt });
-  st.pics.set(key, list);
-  if (list.length === 1) send({ ...msg, path: st.chat.path });
+  const wait = st.pics.get(key);
+  if (wait) return void wait.figs.push({ fig, alt });
+  msg = { ...msg, path: st.chat.path };
+  st.pics.set(key, { msg, figs: [{ fig, alt }] });
+  send(msg);
 }
 
 // An image the transcript holds: asked for when it is drawn, kept off the
@@ -1867,9 +2142,9 @@ function markdownImage(alt, target) {
 function gotPicture(m) {
   if (!st.chat || m.path !== st.chat.path) return;
   const key = m.type === "image" ? `t:${m.at}:${m.off}` : `f:${m.file}`;
-  const list = st.pics.get(key) || [];
+  const wait = st.pics.get(key);
   st.pics.delete(key);
-  for (const { fig, alt } of list) {
+  for (const { fig, alt } of wait ? wait.figs : []) {
     if (m.error) { fig.classList.remove("loading"); fig.replaceChildren(el("span", "cap", `${alt || "image"} (${m.error})`)); }
     else showPicture(fig, alt, m.media, m.data);
   }
@@ -2121,10 +2396,19 @@ function setView(v) {
   applyView();
 }
 
-const TOOL_ICON = {
-  Bash: "$", Read: "≡", Write: "✎", Edit: "✎", MultiEdit: "✎", NotebookEdit: "✎", Grep: "⌕", Glob: "⌕",
-  WebFetch: "↗", WebSearch: "↗", Task: "◈", Agent: "◈", TodoWrite: "☑", exec: "$", apply_patch: "✎",
+// What a call does, whatever its agent calls it, with its icon and how it is counted.
+const TOOL_KINDS = {
+  command: ["$", "command", "commands", "bash exec exec_command shell local_shell run_command powershell"],
+  edit: ["✎", "file edit", "file edits", "edit write multiedit notebookedit apply_patch edit_file write_file write_to_file replace replace_file_content"],
+  read: ["≡", "file read", "file reads", "read read_file view_file view_image notebookread"],
+  search: ["⌕", "search", "searches", "grep glob find ls list_dir grep_search codebase_search"],
+  web: ["↗", "web lookup", "web lookups", "webfetch websearch web_search search_web fetch read_url_content"],
+  agent: ["◈", "subagent", "subagents", "task agent spawn_agent"],
+  plan: ["☑", "plan update", "plan updates", "todowrite todo update_plan"],
+  other: ["·", "other", "others", ""],
 };
+const KIND_OF = new Map(Object.entries(TOOL_KINDS).flatMap(([kind, [, , , names]]) => names.split(" ").filter(Boolean).map((n) => [n, kind])));
+const kindOf = (name) => KIND_OF.get((name || "").toLowerCase()) || "other";
 
 function notice(text, bad, detail) {
   if (bad && detail) {
@@ -2141,24 +2425,53 @@ function toolCall(ev) {
   const d = el("details", "tool");
   d.dataset.at = String(ev.at);
   const sum = el("summary");
-  sum.append(el("span", "ico", TOOL_ICON[ev.name] || "·"), el("span", "name", ev.name || "tool"));
-  sum.append(el("span", "sum", ev.summary || ""), el("span", "st"));
+  const kind = kindOf(ev.name);
+  d.kind = kind;
+  sum.append(el("span", "ico", TOOL_KINDS[kind][0]), el("span", "name", ev.name || "tool"));
+  // As the Work panel names a command: by what it runs, not where it went first.
+  const what = ev.summary || "", short = kind === "command" ? what.replace(/^cd\s+("[^"]*"|'[^']*'|\S+)\s*(&&|;)\s*(?=\S)/, "") : what;
+  sum.append(el("span", "sum", short), el("span", "st"));
+  if (short !== what) sum.title = what;
   d.append(sum);
-  if (ev.detail) d.append(el("pre", "detail block", ev.detail));
+  if (ev.detail) d.append(kind === "edit" ? diffNode(ev.detail) : el("pre", "detail block", ev.detail));
   if (ev.tool) {
     st.calls.set(ev.tool, d);
+    st.running.add(d);
     d.classList.add("running");
   }
   return d;
 }
 
-// A run of tool calls is one group, folded to a line: "4 tool calls".
+// An edit's lines, those taken out and put in coloured: a node per run of
+// lines alike, not per line.
+function diffNode(text) {
+  const pre = el("pre", "detail block");
+  if (!/^[+-]/m.test(text)) { pre.textContent = text; return pre; }
+  let run = "", cls = "";
+  const flush = () => { if (run) pre.append(cls ? el("span", cls, run) : run); run = ""; };
+  for (const line of text.split(/(?<=\n)/)) {
+    const c = line[0] === "+" ? "add" : line[0] === "-" ? "del" : "";
+    if (c !== cls) { flush(); cls = c; }
+    run += line;
+  }
+  flush();
+  return pre;
+}
+
+// A run of tool calls is one group, folded to a line that says what it was:
+// "3 commands, 1 file edit · 1 failed". One mico has no word for is a tool call.
 function groupHeader(g) {
-  const { calls, failed, running } = g._counts;
+  const { failed, running, kinds } = g._counts;
+  const what = Object.keys(TOOL_KINDS).filter((k) => kinds[k] && k !== "other").map((k) => `${kinds[k]} ${TOOL_KINDS[k][kinds[k] === 1 ? 1 : 2]}`);
+  if (kinds.other) what.push(`${kinds.other} ${what.length ? "other " : ""}tool call${kinds.other === 1 ? "" : "s"}`);
   const sum = g.firstChild;
-  sum.replaceChildren(document.createTextNode(`${calls} tool call${calls === 1 ? "" : "s"}`));
+  sum.replaceChildren(el("span", "kinds", what.join(", ")));
   if (running) sum.append(el("span", "flag run", ` · ${running} running`));
   if (failed) sum.append(el("span", "flag bad", ` · ${failed} failed`));
+}
+
+function countCall(g, kind, by = 1) {
+  g._counts.kinds[kind] = (g._counts.kinds[kind] || 0) + by;
 }
 
 // The agent's task list as a call left it: a line each, "# phase" or
@@ -2193,7 +2506,7 @@ function thinkingNode(ev) {
 
 function newGroup() {
   const g = el("details", "ev tools");
-  g._counts = { calls: 0, running: 0, failed: 0 };
+  g._counts = { running: 0, failed: 0, kinds: {} };
   g.open = true;
   g.append(el("summary"), el("div", "tools-body"));
   return g;
@@ -2223,6 +2536,7 @@ function toolResult(ev, groups) {
     g._counts.failed += Number(ev.ok === false) - Number(call.classList.contains("failed"));
     groups.add(g);
   }
+  st.running.delete(call);
   call.classList.remove("running", "ok", "failed");
   call.classList.add(ev.ok === false ? "failed" : "ok");
   const out = el("pre", "out block" + (ev.ok === false ? " err" : ""), text || "(no output)");
@@ -2334,7 +2648,7 @@ function buildEvents(events, last) {
     if (ev.k === "tool_call") {
       const call = toolCall(ev);
       join(call);
-      group._counts.calls++;
+      countCall(group, call.kind);
       group._counts.running += Number(call.classList.contains("running"));
       visible++;
       continue;
@@ -2343,7 +2657,7 @@ function buildEvents(events, last) {
       const r = toolResult(ev, groups);
       if (r.node) {
         join(r.node);
-        group._counts.calls++;
+        countCall(group, "other");
         group._counts.failed += Number(ev.ok === false);
         visible++;
       }
@@ -2407,14 +2721,28 @@ function lastGroup() {
 }
 
 const box = () => $("chat");
-let scrollQueued = false;
 function scrollToBottom() {
-  if (scrollQueued) return;
-  scrollQueued = true;
+  if (st.scrollQueued) return;
+  st.scrollQueued = true;
   requestAnimationFrame(() => {
-    scrollQueued = false;
+    st.scrollQueued = false;
     box().scrollTop = box().scrollHeight;
   });
+}
+
+const eventId = (ev) => `${ev.at}:${ev.k}`;
+
+// How many of a tail's events the page already shows, when it only goes on
+// from them; -1 when it does not (nothing shown yet, too far ahead, or turns
+// shown that the agent has since dropped).
+function alreadyShown(events) {
+  const seen = st.chat.seen;
+  if (!seen || !seen.length || !events.length || events[0].at === undefined) return -1;
+  const from = seen.indexOf(eventId(events[0]));
+  const n = seen.length - from;
+  if (from < 0 || n > events.length) return -1;
+  for (let i = 0; i < n; i++) if (seen[from + i] !== eventId(events[i])) return -1;
+  return n;
 }
 
 function addEvents(m) {
@@ -2429,11 +2757,40 @@ function addEvents(m) {
   const list = $("events");
   const chat = box();
   const wasBottom = st.atBottom;
+  const seen = st.chat.seen || (st.chat.seen = []);
   if (m.where === "tail") {
-    // An open after a reconnect replaces the window; appending the same
-    // tail again duplicates messages and makes each reconnection heavier.
-    list.replaceChildren(); st.calls.clear(); st.pics.clear();
+    // The chat opened again, by going back to it or after the connection was
+    // lost: only what came since is new, and the page stays where it is.
+    const shown = alreadyShown(m.events);
+    if (shown >= 0) {
+      for (const w of st.pics.values()) send(w.msg);
+      st.chat.rest = st.loadingOlder = !!m.more;
+      st.chat.kept = true;
+      addEvents({ ...m, where: "newer", events: m.events.slice(shown) });
+      $("older").hidden = st.chat.start || !!st.chat.rest;
+      return;
+    }
+    list.replaceChildren(); st.calls.clear(); st.running.clear(); st.pics.clear();
+    seen.length = 0;
+    st.chat.kept = false;
   }
+  if (m.where === "older" && st.chat.kept) {
+    // The daemon's window starts over at each opening; the page may go further back.
+    const top = Number(seen[0].split(":")[0]), known = new Set(seen);
+    m = { ...m, start: m.start || st.chat.start,
+          events: m.events.filter((ev) => ev.at < top || (ev.at === top && !known.has(eventId(ev)))) };
+    if (!m.events.length) {
+      const asked = st.askedOlder;
+      st.chat.start = m.start;
+      st.loadingOlder = st.askedOlder = false;
+      $("older").hidden = m.start;
+      if (asked && !m.start) loadOlder();  // nothing new in that slab: the next
+      else if (st.jumpAfter) { st.jumpAfter = false; jumpTurn(-1); }
+      return;
+    }
+  }
+  if (m.where === "older") seen.unshift(...m.events.map(eventId));
+  else for (const ev of m.events) seen.push(eventId(ev));
   if (m.where === "older") {
     const { frag } = buildEvents(m.events, null);
     // Long histories fold their long runs of tool calls; what is live stays open.
@@ -2448,7 +2805,8 @@ function addEvents(m) {
     const tail = frag.lastChild, head = list.firstElementChild;
     if (tail && head && tail.classList.contains("tools") && head.classList.contains("tools")) {
       head.querySelector(".tools-body").prepend(...tail.querySelector(".tools-body").childNodes);
-      for (const k of ["calls", "running", "failed"]) head._counts[k] += tail._counts[k];
+      for (const k of ["running", "failed"]) head._counts[k] += tail._counts[k];
+      for (const k in tail._counts.kinds) countCall(head, k, tail._counts.kinds[k]);
       groupHeader(head);
       tail.remove();
     }
@@ -2458,6 +2816,8 @@ function addEvents(m) {
     // same height to an automatically adjusted scrollTop a second time.
     chat.scrollTop = top + chat.scrollHeight - before;
     st.loadingOlder = false;
+    st.askedOlder = false;
+    if (st.jumpAfter) { st.jumpAfter = false; jumpTurn(-1); }
   } else {
     const { frag, visible } = buildEvents(m.events, m.where === "newer" ? lastGroup() : null);
     if (m.where === "tail") {
@@ -2478,17 +2838,23 @@ function addEvents(m) {
   }
   $("older").hidden = st.chat.start || !!st.chat.rest;
   renderActivity(liveAgent());
+  renderJump();
 }
 
 function showLatest() {
   const b = $("latest");
   b.hidden = false;
-  b.textContent = st.unread ? `↓ ${st.unread} new` : "↓ Latest";
+  setText(b, st.unread ? `↓ ${st.unread} new` : "Latest");
 }
 
 $("chat").addEventListener("scroll", () => {
   const c = box();
-  st.atBottom = c.scrollHeight - c.scrollTop - c.clientHeight < 80;
+  // Away from the end only by going up: what grows below, a picture that has
+  // just loaded, leaves the end further down without anyone having moved.
+  if (c.scrollHeight - c.scrollTop - c.clientHeight < 80) st.atBottom = true;
+  else if (c.scrollTop < st.lastTop - 2) st.atBottom = false;
+  st.lastTop = c.scrollTop;
+  $("jump").classList.toggle("up", !st.atBottom);
   if (st.atBottom) { st.unread = 0; $("latest").hidden = true; }
   else if (c.scrollHeight - c.scrollTop - c.clientHeight > 600) showLatest();
   // Reaching the top reads the next slab of history.
@@ -2500,10 +2866,27 @@ $("latest").onclick = () => { scrollToBottom(); st.unread = 0; $("latest").hidde
 function loadOlder() {
   if (!st.chat || !st.chat.path || st.loadingOlder) return;
   st.loadingOlder = true;
+  st.askedOlder = true;
   send({ type: "older", path: st.chat.path });
   setTimeout(() => { st.loadingOlder = false; }, 4000);  // a lost answer must not stop it for good
 }
 $("older").onclick = loadOlder;
+
+// From one of your messages to the one before or after it: a long chat is
+// mostly the agent's work, and what you asked is how you find your way in it.
+const turns = () => document.querySelectorAll("#events > .ev.user");
+function renderJump() { $("jump").hidden = turns().length < 2; }
+function jumpTurn(d) {
+  const chat = box(), top = chat.getBoundingClientRect().top;
+  const all = [...turns()], at = (n) => n.getBoundingClientRect().top - top;
+  const to = d < 0 ? all.filter((n) => at(n) < 0).pop() : all.find((n) => at(n) > 24);
+  if (to) { chat.scrollTop += at(to) - 12; return; }
+  if (d > 0) return void $("latest").onclick();
+  if (st.chat.start) chat.scrollTop = 0;
+  else { st.jumpAfter = true; loadOlder(); }  // it is further back than what is loaded
+}
+$("jump-up").onclick = () => jumpTurn(-1);
+$("jump-down").onclick = () => jumpTurn(1);
 
 function applyState(m) {
   st.state = m.state || {};

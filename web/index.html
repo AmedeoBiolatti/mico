@@ -20,7 +20,7 @@
     <header id="brand">
       <span class="logo">mico</span>
       <span id="conn" class="conn off" title="Not connected" role="img" aria-label="connection"></span>
-      <span id="count"></span>
+      <button id="need" type="button" title="Go to the next chat that needs you" hidden></button>
       <select id="theme" aria-label="Theme">
         <option value="auto">Auto</option>
         <option value="light">Light</option>
@@ -37,7 +37,7 @@
     </div>
     <div id="side-scroll">
       <section id="running-sec">
-        <h2>Running</h2>
+        <h2>Active <span id="count"></span></h2>
         <div id="agents" class="list"></div>
       </section>
       <section id="recent-sec" hidden>
@@ -64,8 +64,8 @@
         <button type="button" data-view="full" title="Every step, its output and the thinking">Full</button>
       </div>
       <button id="work-toggle" class="ghost" type="button" aria-controls="work-panel" aria-expanded="false">Work</button>
-      <button id="interrupt" class="ghost" type="button" hidden title="Interrupt what it is doing (Esc)">Interrupt</button>
-      <button id="stop" class="ghost danger" type="button" hidden>Stop</button>
+      <button id="interrupt" class="ghost" type="button" hidden title="Interrupt what it is doing; its agent stays">Interrupt</button>
+      <button id="stop" class="ghost danger" type="button" hidden title="End its agent; the chat stays, to resume">Stop</button>
       <button id="chat-menu" class="ghost" type="button" aria-label="Chat actions" aria-haspopup="menu" title="Rename, archive, fork…">⋯</button>
     </header>
     <div id="chat-workspace">
@@ -74,7 +74,8 @@
       <div class="empty-card">
         <div class="logo big">mico</div>
         <p id="empty-text">Pick a chat on the left, or start an agent in a folder with <b>+</b>.</p>
-        <p class="tip">Press <kbd>/</kbd> to filter chats.</p>
+        <p class="tip"><kbd>/</kbd> filters the chats, <kbd>Enter</kbd> opens the first match.</p>
+        <p class="tip"><kbd>Alt</kbd> <kbd>↑</kbd> <kbd>↓</kbd> goes from one chat to the next.</p>
       </div>
     </div>
     <div id="chat" tabindex="-1" hidden>
@@ -82,8 +83,16 @@
       <div id="events"></div>
       <div id="activity" hidden></div>
     </div>
-    <button id="latest" type="button" hidden>↓ Latest</button>
-    <div id="toast" role="status" aria-live="polite"></div>
+    <div id="float">
+      <div id="float-row">
+        <div id="jump" role="group" aria-label="Your messages" hidden>
+          <button id="jump-up" type="button" aria-label="Your previous message" title="Your previous message">↑</button>
+          <button id="jump-down" type="button" aria-label="Your next message" title="Your next message">↓</button>
+        </div>
+        <button id="latest" type="button" hidden>Latest</button>
+      </div>
+      <div id="toast" role="status" aria-live="polite"></div>
+    </div>
     <div id="perm" role="alertdialog" aria-label="The agent needs your permission" hidden></div>
     <form id="prompt" hidden>
       <div id="tray" hidden></div>
@@ -96,9 +105,9 @@
       <div id="hint"></div>
     </form>
     <div id="resume-bar" hidden>
-      <span>A stored chat.</span>
-      <button id="resume" type="button" class="primary">Resume</button>
-      <button id="fork" type="button">Fork</button>
+      <span>Not running.</span>
+      <button id="resume" type="button" class="primary" title="Start its agent again and go on with this chat">Resume</button>
+      <button id="fork" type="button" title="Go on in a new chat; this one stays as it is">Fork</button>
     </div>
     </div>
     <aside id="work-panel" aria-label="Work" hidden>
