@@ -342,15 +342,28 @@ was.
     doing and where. The **⋯**, or a tap on the title, holds the rest: the
     whole title, the agent, its model and branches, the view, **Work** (a dot on
     the ⋯ says when there is some), **Interrupt**, and the chat's actions.
+    A number on the ‹ is how many other chats need you.
   - While the agent works and nothing is typed, the message box's button is ■
     and interrupts it; typing makes it ↑ again, to steer.
-- **The list** filters as you type (`/` focuses it), folds folders (remembered),
-  shows what is running first with its state — working, ready, needs you — and
-  counts the agents that need you in the browser tab's title. Running chats and
+- **What an agent is doing** is a dot and a word, the same everywhere: a full
+  blue dot that breathes, *working*; an open blue ring going round, *running*,
+  when its turn is over but tasks it started still run (a build, a monitor, a
+  subagent), so more is coming without you; a green dot, *ready* for your next
+  message; an amber dot with a halo, *needs you*. While tasks run, the foot of
+  the chat lists them, with a bar for each that says how far it is; a click
+  opens one in the Work panel. While the agent works, it says the step it is on.
+- **The list** filters as you type (`/` focuses it): by words in any order, of a
+  chat's title, its agent, and the folder or sub-project it is in; Enter opens
+  the first match, and the arrow keys walk the list. It folds folders
+  (remembered; a folded one keeps the dot of what is running in it), shows the
+  **Active** chats first and counts them by state. **N need you** at the top goes
+  to the next chat that does; the browser tab's title has the same count.
+  Alt+↓ and Alt+↑ go from one chat to the next. Active chats and
   a folder's chats are in the order you last used them, as in the terminal's
   list: started, resumed or sent a message, not what the agent is doing, so a
   row stays put as its agent works. A subagent's run is not a chat of the list;
-  it opens from the Work panel of the chat that started it. A folder shows
+  it opens from the Work panel of the chat that started it. Sub-projects without
+  chats come last, folded behind one line when there are several. A folder shows
   this week's chats (a few at least) and folds the older ones behind **Show N
   older**; archived chats are hidden, with **Show N archived** at the foot of
   the list to see them, dimmed.
@@ -362,11 +375,18 @@ was.
   chat's agent when it is idle, as the terminal does, and is refused mid-turn.
 - **The chat** renders markdown — headings, nested and numbered lists, task
   lists, tables, quotes, code blocks with a Copy button, links — folds a run of
-  tool calls into one line ("4 tool calls · 1 failed"), shows a failed call's
-  error, the agent's task list as a checklist under the call that set it,
+  tool calls into one line that says what it was ("3 commands, 1 file edit ·
+  1 failed"), shows a failed call's error, an edit's lines in colour, the
+  agent's task list as a checklist under the call that set it,
   thinking folded, a working indicator while the agent works, and
   "↓ 3 new" when you have scrolled up. Older history loads as you reach the top.
-  The address keeps the chat, so a reload comes back to it.
+  The ↑ and ↓ over the message box go from one of your messages to the one
+  before or after. The address keeps the chat, so a reload comes back to it.
+- **Going back to a chat** is immediate: the last eight stay in the page as you
+  left them, read to the same place, and only what came since is added. The
+  same goes for a connection lost and found again, as a phone's is each time it
+  sleeps. The page's script and styles are kept by the browser too, which asks
+  only whether they changed (an `ETag`).
 - **What a transcript says is never markup.** The page builds nodes with
   `createElement` and `textContent`; a message containing `<img onerror>`,
   `<script>` or a `javascript:` link shows them as text, and only http, https

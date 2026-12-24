@@ -59,6 +59,15 @@ with tempfile.TemporaryDirectory(prefix='mico-web-') as directory:
         check(status == 200 and b'<title>mico</title>' in body, 'the page is served')
         check("Content-Security-Policy: default-src 'self'" in head, 'the page is served with a CSP')
         check(http(port, '/app.js', own)[1] == 200, 'its script is served')
+        # The script and the styles are kept by the browser, and asked about; the page itself is not kept.
+        for name in ('/app.js', '/app.css'):
+            _, status, head, body = http(port, name, own)
+            tag = next((line.split(': ', 1)[1] for line in head.splitlines() if line.lower().startswith('etag: ')), '')
+            check(status == 200 and body and tag.startswith('"') and 'no-store' not in head, f'{name} is named by its content')
+            _, status, _, body = http(port, name, {**own, 'If-None-Match': tag})
+            check(status == 304 and not body, f'{name} is not sent again to a browser that has it')
+            check(http(port, name, {**own, 'If-None-Match': '"older"'})[1] == 200, f'{name} is sent to one that has another')
+        check('no-store' in http(port, '/', own)[2], 'the page is not kept')
         check(http(port, '/missing', own)[1] == 404, 'anything else is not found')
         check(http(port, '/', {'Host': f'rebind.example:{port}'})[1] == 421,
               'a request naming another host is refused (DNS rebinding)')

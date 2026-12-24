@@ -414,8 +414,8 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
               'your own message with markup in it is text')
 
         groups = find(tree, 'details', 'tools')
-        check(len(groups) == 1 and '2 tool calls' in groups[0].kids[0].all_text() and
-              '1 failed' in groups[0].kids[0].all_text(), 'tool calls are one group, with how many failed')
+        check(len(groups) == 1 and groups[0].kids[0].all_text() == '1 command, 1 file edit · 1 failed',
+              'tool calls are one group, which says what they were and how many failed')
         check(len(find(tree, 'details', 'failed')) == 1 and
               any('String to replace' in o.all_text() for o in find(tree, 'pre', 'err')),
               'a failed call shows its error')
@@ -611,6 +611,54 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         check(page.wait("[...document.querySelectorAll('#agents .row .t')].map(t => t.textContent).join() === "
                         "'Used last,Used between,Asked first'"),
               'running chats are listed by when they were last used, not by what they are doing')
+        # A turn that is over with tasks still running is not "ready": another
+        # dot, another colour and another word, wherever the chat is shown.
+        def css(sel, prop):
+            return page.eval(f"getComputedStyle(document.querySelector({json.dumps(sel)})).{prop}")
+        states = [dict(gone, key='bg', status='idle', archived=False, title='Left a build', used_at=300, transcript=str(chat),
+                       background=[{'id': 'b1', 'kind': 'shell', 'what': 'make all', 'percent': 45}]),
+                  dict(gone, key='rd', status='idle', archived=False, title='All done', used_at=200, background=[]),
+                  dict(gone, key='wt', status='waiting', archived=False, title='Asks', used_at=100, transcript='/nowhere/asks.jsonl')]
+        show = lambda agents: page.eval(f"(() => {{ receive({json.dumps({'type': 'agents', 'agents': agents})}); drawSide(); }})()")
+        show(states)
+        check(page.eval("[...document.querySelectorAll('#agents .row')].map(r => r.querySelector('.dot').className + '|' + r.querySelector('.w').textContent)") ==
+              ['dot lead running|running', 'dot lead idle|ready', 'dot lead waiting|needs you'],
+              'a chat with tasks still running is told from a ready one in the list')
+        check(page.eval(f"{row_of('Markdown fixture chat')}.querySelector('.dot').className + "
+                        f"{row_of('Markdown fixture chat')}.querySelector('.w').textContent") == 'dot lead runningrunning',
+              'and in its folder')
+        check(css('#agents .dot.running', 'borderBottomColor') != css('#agents .dot.idle', 'backgroundColor') and
+              css('#agents .dot.running', 'backgroundColor') == 'rgba(0, 0, 0, 0)', 'in another colour and shape')
+        check(page.eval("document.querySelector('#chat-meta .dot').className + document.querySelector('#chat-meta .m-status').textContent")
+              == 'dot runningrunning', 'and in the open chat\'s header')
+        check(page.eval("(() => { const a = document.getElementById('activity'); return !a.hidden && a.textContent.includes('1 task still running') && "
+                        "a.querySelector('.task .what').textContent === 'make all' && a.querySelector('progress').value === 45; })()"),
+              'whose foot lists the task and how far it is')
+        check(page.eval("document.getElementById('count').textContent") == '1 running · 1 ready' and
+              page.eval("document.getElementById('need').textContent") == '1 needs you', 'the agents are counted by state')
+        # What changes in one row leaves the others, and the row itself, in the page.
+        page.eval("window.before = [...document.querySelectorAll('#side .row')]")
+        states[0]['background'][0]['percent'] = 46
+        show(states)
+        check(page.eval("(() => { const now = [...document.querySelectorAll('#side .row')]; return now.length === before.length && "
+                        "now.every((r, i) => r === before[i]) && now[0].textContent.includes('46%'); })()"),
+              'an update changes what a row says and keeps the row')
+        show([states[1], dict(states[0], used_at=50), states[2]])
+        check(page.eval("[...document.querySelectorAll('#agents .row')].map(r => before.indexOf(r)).join()") == '1,2,0', 'and its place moves with it')
+        # Finding a chat: words in any order, a folder's or sub-project's name among them.
+        page.eval("(() => { const f = document.getElementById('filter'); f.value = 'pictures INNER'; f.dispatchEvent(new Event('input')); drawSide(); })()")
+        check(page.eval("[...document.querySelectorAll('#side-scroll .row .t')].map(t => t.textContent)") == ['Pictures fixture'],
+              'the filter takes words of the title and of where the chat is')
+        page.eval("document.getElementById('filter').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}))")
+        check(page.eval("st.chat.title") == 'Pictures fixture', 'Enter opens the first match')
+        page.eval("(() => { const f = document.getElementById('filter'); f.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); drawSide(); })()")
+        alt = lambda key: page.eval(f"document.body.dispatchEvent(new KeyboardEvent('keydown', {{key: '{key}', altKey: true, bubbles: true}})); drawSide(); st.chat.path || st.chat.key")
+        order = page.eval("[...new Set([...document.querySelectorAll('#side-scroll .row')].map(b => b.row.r.id))]")
+        here = order.index(str(chat2))
+        check(alt('ArrowUp') == order[here - 1] and alt('ArrowDown') == str(chat2), 'Alt and the arrows go through the chats of the list')
+        page.eval("document.getElementById('need').click()")
+        check(page.eval("st.chat.key") == 'wt', 'the count of those that need you goes to the next one')
+        page.eval("st.agents = []; drawSide()")
         # Old chats fold: this week's show, a few at least, the rest behind one row.
         now = time.time()
         many = [{'agent': 'claude', 'id': f'old-{i}', 'path': f'/nowhere/old-{i}.jsonl', 'title': f'Chat {i}', 'cwd': cwd,
@@ -704,6 +752,55 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         check(page.eval("getComputedStyle(document.body).backgroundColor") == 'rgb(250, 249, 247)', 'Light overrides a dark system')
         page.eval("(() => { const s = document.getElementById('theme'); s.value = 'auto'; s.dispatchEvent(new Event('change')); })()")
         check(page.eval("document.documentElement.dataset.theme") is None, 'Auto goes back to the system')
+        page.call('Page.close')
+
+        # Going back to a chat shows it at once, where it was read to; the same
+        # after the connection was lost. Only what came since is added.
+        page = Page(debug_port, '')
+        page.open(f'{base}&chat={chat}', 390, 500, True)
+        check(page.wait("document.querySelectorAll('#events .ev').length >= 4 && !st.chat.rest"), 'the chat to come back to is open')
+        page.eval("(async () => { await new Promise(r => requestAnimationFrame(r)); const c = document.getElementById('chat'); c.scrollTop = 120; "
+                  "await new Promise(r => setTimeout(r, 200)); window.first = document.querySelector('#events .ev'); "
+                  "window.shown = document.querySelectorAll('#events > *').length; })()")
+        check(page.eval("st.atBottom") is False, 'read from further up')
+        back = page.eval(f"(async () => {{ openChat({json.dumps(str(chat2))}, ''); const other = !document.contains(first); openChat({json.dumps(str(chat))}, ''); "
+                         "const now = document.contains(first); await new Promise(r => setTimeout(r, 300)); "
+                         "return [other, now, document.getElementById('chat').scrollTop]; })()")
+        check(back == [True, True, 120], f'a chat gone back to is there at once, where it was: {back}')
+        # As a phone does it: out to the list, into another, out again and back.
+        row_for = lambda title: f"[...document.querySelectorAll('#recent .row')].find(r => r.textContent.includes({json.dumps(title)}))"
+        for title in ('Pictures fixture', 'Markdown fixture chat'):
+            page.eval("document.getElementById('back').click()")
+            check(page.wait("document.getElementById('app').dataset.screen === 'list'"), 'out to the list')
+            page.eval(f"{row_for(title)}.click()")
+            time.sleep(0.4)
+        check(page.eval("[document.contains(first), document.getElementById('chat').scrollTop]") == [True, 120],
+              'left and entered through the list, it is still where it was read to')
+        page.eval("st.ws.close()")
+        check(page.wait("!connected") and page.wait("connected"), 'the connection comes back')
+        with chat.open('a') as f:
+            f.write(json.dumps(rec('assistant', {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Said while you were away.'}]}),
+                               separators=(',', ':')) + '\n')
+        check(page.wait("document.getElementById('events').textContent.includes('while you were away')"), 'what was said since is added')
+        check(page.eval("[document.contains(first), document.querySelectorAll('#events > *').length - shown, document.getElementById('chat').scrollTop]")
+              == [True, 1, 120], 'to what was there, once, and the page stays where it was read')
+        check(page.eval("!document.getElementById('latest').hidden && document.getElementById('latest').textContent") == '↓ 1 new', 'and says so')
+        page.eval("st.ws.onmessage = null")
+        asks = {'key': 'other', 'agent': 'claude', 'status': 'waiting', 'cwd': cwd, 'transcript': '/nowhere/other.jsonl', 'title': 'Other'}
+        page.eval(f"receive({json.dumps({'type': 'agents', 'agents': [asks]})})")
+        check(page.eval("document.getElementById('back').dataset.need") == '1' and
+              page.eval("document.getElementById('back').getAttribute('aria-label')") == 'Back to chats: 1 needs you',
+              'inside a chat, a phone\'s ‹ says that another needs you')
+        # From one of your messages to another, and to the end.
+        page.eval("""(() => { $('events').replaceChildren(); st.chat.seen = []; st.chat.start = true; st.atBottom = true;
+          const long = i => ({k: 'assistant', text: ('Reply ' + i + ' paragraph. ').repeat(60)});
+          addEvents({where: 'tail', start: true, events: [1, 2, 3].flatMap(i => [{k: 'user', text: 'Ask ' + i}, long(i)])}); })()""")
+        time.sleep(0.3)
+        top = ("(() => { const t = document.getElementById('chat').getBoundingClientRect().top; "
+               "return [...document.querySelectorAll('#events .ev.user')].find(n => Math.abs(n.getBoundingClientRect().top - t - 12) < 2)?.textContent; })()")
+        jump = lambda way: page.eval(f"document.getElementById('jump-{way}').click(); {top}")
+        check(not page.eval("document.getElementById('jump').hidden") and [jump('up'), jump('up'), jump('down')] == ['Ask 3', 'Ask 2', 'Ask 3'],
+              'the arrows go from one of your messages to the next')
         page.call('Page.close')
 
         # A replacement transcript on the same live agent must reset the chat
@@ -824,7 +921,7 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
           buildEvents([{k: 'tool_result', tool: '999', text: 'done'}], group);
           return {visits, first, final: group.firstChild.textContent};
         })()""")
-        check(tool_work and tool_work['visits'] < 10000 and '1000 tool calls' in tool_work['first'] and
+        check(tool_work and tool_work['visits'] < 10000 and '1000 commands' in tool_work['first'] and
               '1 running' in tool_work['first'] and '1 failed' in tool_work['first'] and
               'running' not in tool_work['final'] and '1 failed' in tool_work['final'],
               f'large tool groups update their totals in linear work: {tool_work}')
@@ -842,7 +939,7 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
           ], null);
           return [...frag.children].map(n => n.className + (n.classList.contains('tools') ? ':' + n.firstChild.textContent : ''));
         })()""")
-        check(run == ['ev thinking', 'ev tools:4 tool calls', 'ev assistant'],
+        check(run == ['ev thinking', 'ev tools:1 command, 1 file edit, 1 file read, 1 other tool call', 'ev assistant'],
               f'thinking, a notice or a lone result between calls keeps them one group: {run}')
         edge = page.eval("""(() => {
           closeWork(); st.chat.start = false; st.chat.rest = false; st.calls.clear(); $('events').replaceChildren();
@@ -850,7 +947,7 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
           addEvents({where: 'older', start: true, events: [{k: 'user', text: 'go'}, {k: 'tool_call', name: 'Read', tool: 'e1'}, {k: 'tool_result', tool: 'e1', text: 'y'}]});
           return [...$('events').children].map(n => n.className + (n.classList.contains('tools') ? ':' + n.firstChild.textContent : ''));
         })()""")
-        check(edge == ['ev user', 'ev tools:2 tool calls'], f'a run cut by the edge of a slab of history is one group: {edge}')
+        check(edge == ['ev user', 'ev tools:1 command, 1 file read'], f'a run cut by the edge of a slab of history is one group: {edge}')
         anchor = page.eval("""(async () => {
           closeWork(); st.chat.start = true; st.calls.clear(); $('events').replaceChildren();
           const events = n => Array.from({length:n}, (_,i) => ({k:'assistant', text:'Message '+i+' paragraph text. '.repeat(20)}));
