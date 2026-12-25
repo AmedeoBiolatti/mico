@@ -1782,6 +1782,11 @@ choice. Prompts needing the agent's terminal show a `Needs you · F2 terminal`
 hint. Editors and commands without a chat adapter always use terminal view;
 F2 does not switch them to an empty chat.
 
+**The terminal view draws the agent's cursor**, highlighted like the prompt
+box's caret, on the pane that has focus. It follows the agent's own
+cursor-shown state and hides when that pane loses focus or the command exits,
+and when scrolling back takes its row out of view.
+
 **The prompt box** is a real single-field text editor, not an append-only
 line: Left/Right/Home/End move the cursor by codepoint (never splitting a
 multi-byte character), and Up/Down move within the box once it holds more
