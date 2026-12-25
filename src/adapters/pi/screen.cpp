@@ -45,6 +45,14 @@ bool reply_row(const VtRow& r) {
   return true;
 }
 
+// A row of thinking: grey italic on the terminal's own background, as pi
+// and omp draw it above the reply or in the input's place.
+bool thinking_row(const VtRow& r) {
+  if (!default_bg(r)) return false;
+  const Cell* c = first_glyph(r);
+  return c && (c->st.a & attr::kItalic) && c->st.fg != kDefaultColor;
+}
+
 bool glyph(char32_t c) { return c != 0 && c != U' '; }
 
 // The text column a list row's own glyphs start at: 0, or 2 inside a box's
@@ -185,8 +193,7 @@ bool OmpAdapter::awaits_input(const Vt& vt) const {
 // Both draw the reply one column in, under whatever came before it in the
 // turn; pi's input box is two rules at the bottom, omp's a status bar in a
 // background of its own with "Working…" or the session's title above it.
-// Rows [start, end) are what reads as a reply there, omp's dock included.
-bool PiFamilyAdapter::reply_rows(const Vt& vt, int& start, int& end) const {
+bool PiFamilyAdapter::chat_end(const Vt& vt, int& end) const {
   const int total = vt.total_rows();
   int bottom = total - 1;
   while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
@@ -208,6 +215,12 @@ bool PiFamilyAdapter::reply_rows(const Vt& vt, int& start, int& end) const {
 
   end = floor;
   while (end > 0 && row_is_blank(vt.row(end - 1))) end--;
+  return true;
+}
+
+// Rows [start, end) are what reads as a reply there, omp's dock included.
+bool PiFamilyAdapter::reply_rows(const Vt& vt, int& start, int& end) const {
+  if (!chat_end(vt, end)) return false;
   start = end;
   while (start > 0 && reply_row(vt.row(start - 1))) start--;
   while (start < end && row_is_blank(vt.row(start))) start++;
@@ -221,6 +234,33 @@ std::string PiFamilyAdapter::screen_reply(const Vt& vt) const {
   if (id() == "omp") end = dock_top(vt, start, end);
   if (start >= end) return {};
   return rows_markdown(vt, start, end, 1, vt.width() - 1);
+}
+
+// The thinking block being drawn: the lowest run of grey italic rows in the
+// chat, above a reply being written under it when there is one. omp draws it
+// above its dock; the transcript gets a message only once the whole response
+// is written, so this is the preview while waiting.
+std::string PiFamilyAdapter::screen_thinking(const Vt& vt) const {
+  int end = 0;
+  if (!chat_end(vt, end)) return {};
+  if (id() == "omp") end = dock_top(vt, 0, end);
+  int y = end - 1;
+  // A reply being streamed below the thinking ends at the first italic row.
+  while (y >= 0 && reply_row(vt.row(y))) y--;
+  if (y < 0 || !thinking_row(vt.row(y))) return {};
+  const int block_end = y + 1;
+  int top = y;
+  while (top > 0) {
+    if (thinking_row(vt.row(top - 1))) { top--; continue; }
+    // A blank line inside the block does not end it; one before prose does.
+    if (row_is_blank(vt.row(top - 1))) {
+      int above = top - 2;
+      while (above >= 0 && row_is_blank(vt.row(above))) above--;
+      if (above >= 0 && thinking_row(vt.row(above))) { top = above + 1; continue; }
+    }
+    break;
+  }
+  return rows_markdown(vt, top, block_end, 1, vt.width() - 1);
 }
 
 // A job omp left running may have a widget in the dock, its meter a bar and

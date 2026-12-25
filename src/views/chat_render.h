@@ -135,6 +135,13 @@ class ChatRenderer {
   }
   // True while the draft is drawn: set, and not in the transcript yet.
   bool draft_shown();
+  // The thinking the agent is still writing, as markdown (screen_thinking()).
+  // It is drawn as a preview under the chat, then folds with the turn once
+  // the transcript holds it and the answer lands; empty clears it.
+  void set_thinking_draft(std::string_view text) {
+    if (text != thinking_draft_) { thinking_draft_.assign(text); thinking_checked_ = false; }
+  }
+  bool thinking_shown();
   // Before there is a transcript to open: the messages sent so far, drawn as
   // the chat with the draft under them. omp and pi write their transcript
   // only once the first reply is complete, and the chat would otherwise stay
@@ -463,13 +470,16 @@ class ChatRenderer {
   // the last frame, taken off again before the next one.
   std::string draft_;
   bool draft_checked_ = false, draft_committed_ = false;
+  std::string thinking_draft_;
+  bool thinking_checked_ = false, thinking_committed_ = false;
+  size_t thinking_events_ = 0;
   std::vector<std::string> unlinked_;
   int unlinked_w_ = -1;  // the width they were laid out for; -1 when not laid out
   void layout_unlinked(int w);
   size_t draft_events_ = 0;
   size_t draft_rows_ = 0, draft_segs_ = 0, draft_scratch_ = 0;
   void drop_draft_rows();
-  void layout_draft(int w);
+  void layout_draft(int w, const Filters& f);
   std::string aside_q_, aside_a_, aside_status_;
   bool working_ = false;
   bool activity_bar_ = false;

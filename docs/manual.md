@@ -1735,9 +1735,10 @@ nothing complete, so mico skips it rather than warning that it cannot display
 it; a line that is not a record at all is still shown as malformed.
 
 **Long messages.** A message is shown whole, however long: a prompt you
-pasted a log into, a long answer, thinking (at Full density), another agent's
-message once opened. Only a tool's output is cut: three lines until you open
-it, then the first two hundred rows, ending in `… N more lines`.
+pasted a log into, a long answer, thinking (a short preview while its turn
+runs, and the whole of it once its fold is opened; always at Full density),
+another agent's message once opened. Only a tool's output is cut: three lines
+until you open it, then the first two hundred rows, ending in `… N more lines`.
 
 **Answers and the work before them.** What an agent writes between its tool
 calls ("Let me check the tests first") and what it answers at the end look
@@ -1751,17 +1752,20 @@ commentary fold into one line above the answer:
 ```
 ▌ why is the build slow
 
-  ▸ 18 steps · 2 edits · 1 failed · 4 comments
+  ▸ 18 steps · 2 edits · 1 failed · 4 comments · Thinking
 
 ▎ It spends most of its time linking: …
 ```
 
-A click on that line (or right-click → Show these steps) opens it in place;
-a search match or a jump into a folded turn opens it too. A turn still
-running is never folded, and nothing in it is an answer yet, since only its
-end says which text was the answer. A cancelled turn has no answer and keeps
-its steps. Questions, charts and notices stay out of the fold: they were said
-to you. Full density shows every step.
+While a turn is running its thinking is shown as a short italic preview;
+when the answer lands it folds into the line above with the rest of the work,
+and opening that line shows it whole. A click on that line (or right-click →
+Show these steps) opens it in place; a search match or a jump into a folded
+turn opens it too. A turn still running is never folded, and nothing in it is
+an answer yet, since only its end says which text was the answer. A cancelled
+turn has no answer and keeps its steps. Questions, charts and notices stay out
+of the fold: they were said to you. Full density shows every step and the
+whole of its thinking.
 
 Claude's text also stays visible at every density. Claude can write a full
 proposal or ask questions, then call a tool to save memory before ending with
@@ -1884,9 +1888,10 @@ output. Claude and Codex keep the strip. The reply being written is read off
 every agent's screen all the same, as markdown, until the transcript has it:
 for pi and omp, the plain text one column in above their input box (pi's two
 rules) or status bar (omp's), under the user's message or a tool's box, each
-in a background of its own, or the grey italic of thinking. omp's dock sits
-in the same place and is drawn the same way — its `TODO` tree, the jobs it
-left running, a job's widget, progress of its own — so the blocks at the
+in a background of its own. The grey italic of thinking is read there too, as
+a short preview while the model thinks, until the transcript holds it. omp's
+dock sits in the same place and is drawn the same way — its `TODO` tree, the
+jobs it left running, a job's widget, progress of its own — so the blocks at the
 bottom that are the dock's are left out, and nothing at all is read while a
 call of the turn waits on its result: pi and omp write a message into the
 transcript whole, calls included, so nothing is being written then. Claude draws a

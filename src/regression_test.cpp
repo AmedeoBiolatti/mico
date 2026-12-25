@@ -2611,7 +2611,7 @@ int run_regression_tests() {
         asst(R"({"type":"text","text":"Let me time it COMMENTMARK."})", "tool_use") +
         asst(R"({"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make TOOLMARK"}})", "tool_use") +
         R"({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}})" "\n" +
-        asst(R"({"type":"thinking","thinking":"hmm"})", "end_turn") +
+        asst(R"({"type":"thinking","thinking":"THOUGHTMARK hmm"})", "end_turn") +
         asst(R"({"type":"text","text":"It spends ANSWERMARK minutes linking."})", "end_turn");
     put(path, body);
     ChatRenderer chat;
@@ -2633,8 +2633,9 @@ int run_regression_tests() {
     chat.render(p, theme, filters);
     std::string shown = screen(sf);
     check(shown.find("\xE2\x96\xB8 1 step") != std::string::npos &&
-              shown.find("COMMENTMARK") != std::string::npos && shown.find("TOOLMARK") == std::string::npos,
-          "a finished Claude turn folds its steps and keeps its replies visible");
+              shown.find("COMMENTMARK") != std::string::npos && shown.find("TOOLMARK") == std::string::npos &&
+              shown.find("THOUGHTMARK") == std::string::npos && line(row_of("1 step")).find("Thinking") != std::string::npos,
+          "a finished Claude turn folds its steps and thinking, and keeps its replies visible");
     const int ans = row_of("ANSWERMARK");
     check(ans >= 0 && line(ans).find("\xE2\x96\x8E") != std::string::npos && row_of("1 step") < ans,
           "the answer follows the fold, with a bar of its own");
@@ -2646,14 +2647,16 @@ int run_regression_tests() {
     chat.render(p, theme, filters);
     shown = screen(sf);
     check(shown.find("\xE2\x96\xBE 1 step") != std::string::npos && shown.find("COMMENTMARK") != std::string::npos &&
-              shown.find("TOOLMARK") != std::string::npos && row_of("1 step") == fold,
-          "clicking the fold shows the steps");
+              shown.find("TOOLMARK") != std::string::npos && shown.find("THOUGHTMARK") != std::string::npos &&
+              row_of("1 step") == fold,
+          "clicking the fold shows the steps and the thinking");
     chat.on_mouse(MouseEvent{MouseKind::Press, MouseButton::Left, Point{4, fold}}, Point{4, fold});
     chat.on_mouse(MouseEvent{MouseKind::Release, MouseButton::Left, Point{4, fold}}, Point{4, fold});
 
     // A new turn, still running: everything shows, nothing is an answer yet.
     put(path,
         R"({"type":"user","message":{"role":"user","content":"then fix it"}})" "\n" +
+            asst(R"({"type":"thinking","thinking":"Trying THINKPREVIEW first."})", "tool_use") +
             asst(R"({"type":"text","text":"Trying LIVEMARK first."})", "tool_use") +
             asst(R"({"type":"tool_use","id":"t2","name":"Bash","input":{"command":"make LIVETOOL"}})", "tool_use"),
         true);
@@ -2662,8 +2665,9 @@ int run_regression_tests() {
     shown = screen(sf);
     const int live = row_of("LIVEMARK");
     check(live >= 0 && shown.find("LIVETOOL") != std::string::npos &&
-              line(live).find("\xE2\x96\x8E") == std::string::npos && shown.find("COMMENTMARK") != std::string::npos,
-          "a running turn is not folded, and its text is not an answer");
+              line(live).find("\xE2\x96\x8E") == std::string::npos && shown.find("COMMENTMARK") != std::string::npos &&
+              shown.find("THINKPREVIEW") != std::string::npos,
+          "a running turn is not folded, its thinking previews, and its text is not an answer");
     // It ends: its steps fold as well.
     put(path,
         R"({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}})" "\n" +
@@ -2673,8 +2677,9 @@ int run_regression_tests() {
     chat.render(p, theme, filters);
     shown = screen(sf);
     check(shown.find("LIVEMARK") != std::string::npos && shown.find("DONEMARK") != std::string::npos &&
+              shown.find("THINKPREVIEW") == std::string::npos &&
               line(row_of("DONEMARK")).find("\xE2\x96\x8E") != std::string::npos,
-          "a turn folds when it ends");
+          "a turn folds, and collapses its thinking, when it ends");
 
     // Finding text in a folded turn opens it.
     chat.set_find_query("TOOLMARK");
@@ -3477,8 +3482,8 @@ time.sleep(10)
     chat.poll_growth();
     chat.set_draft("S05 and S06 are re-rendered, so I'm forcing THINKLINE and then reassembling.");
     chat.render(p, theme, filters);
-    check(!chat.draft_shown() && count("THINKLINE") == 0,
-          "a thinking line shown on screen over a running command is not drawn as a draft");
+    check(!chat.draft_shown() && count("THINKLINE") == 1,
+          "a thinking line shown on screen over a running command is held by the transcript, not drawn as a draft");
 
     put(path, user, true);
     chat.poll_growth();
