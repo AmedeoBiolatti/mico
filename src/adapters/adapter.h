@@ -313,6 +313,11 @@ class Adapter {
   // that (LiveSession::takes_input): claude keeps text typed while it loads
   // but drops the Enter. By default, once the agent has drawn anything.
   virtual bool input_ready(const Vt& vt) const;
+  // A setting command must start in an empty box and be echoed in full
+  // before Enter. Agents with a readable input line can verify both.
+  virtual bool command_input(const Vt& vt, std::string_view expected) const { return true; }
+  // First row of the expected picker, or -1 while it hasn't appeared yet.
+  virtual int command_menu(const Vt& vt, std::string_view command, size_t step) const { return 0; }
 
   // --- Reading a running session's screen ----------------------------------
 

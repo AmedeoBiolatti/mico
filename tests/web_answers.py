@@ -84,7 +84,9 @@ while True:
     key = os.read(0, 1024)
     log(key)
     if mode == 'chip':
-        os.write(1, key)  # claude's prompt echoes what is typed: the feedback paced keys wait for
+        # Echo in the box, then restore the empty prompt on submission.
+        echo = key if key.startswith(b'/') else b''
+        os.write(1, b'\x1b[2J\x1b[H' + BOX.replace('❯ '.encode(), '❯ '.encode() + echo))
         continue
     if mode == 'btw':
         if key == b'\x1b':

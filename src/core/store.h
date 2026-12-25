@@ -71,6 +71,8 @@ class Store {
   // compares it to know when to read again.
   uint64_t version() const { return version_; }
   const std::vector<Project>& projects() const { return projects_; }
+  // The tracked folder a live chat would be filed under by the next scan.
+  Project* project_for(const std::string& cwd);
   // Chats, subagents' runs aside.
   size_t session_count() const;
 
@@ -129,7 +131,6 @@ class Store {
     return agent + "\t" + id;
   }
   void add(SessionRef s);
-  Project* project_for(const std::string& cwd);
 
   std::vector<std::string> folders_;
   std::vector<Project> projects_;

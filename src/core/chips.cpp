@@ -226,7 +226,8 @@ std::vector<ChipChoice> chip_choices(const SessionState& st, const std::string& 
 ChipApplied apply_chip_choice(LiveSession& s, std::string_view action, std::string* key, std::string* value) {
   key->clear();
   value->clear();
-  if (s.answer_sending()) return ChipApplied::Busy;
+  if (s.answer_sending() || s.command_blocked() || (s.startup_prompt() && action.starts_with("chipmode:")))
+    return ChipApplied::Busy;
   // "<key>|<value>|<rest>", as chipsteps and chipmode carry it.
   const auto split = [&](std::string_view rest, std::string& tail) {
     const size_t b1 = rest.find('|');

@@ -122,7 +122,7 @@ void ClaudeAdapter::plan_limits(std::vector<PlanLimit>& out) const {
     if (sscanf(line.c_str(), "%7s %lf %lld", key, &pct, &resets) != 3) continue;
     const std::string_view k = key;
     if (k != "5h" && k != "7d") continue;
-    out.push_back(PlanLimit{"claude", k == "5h" ? "5 hours" : "week", pct, int64_t(resets), as_of});
+    out.push_back(PlanLimit{"claude", k == "5h" ? "5 hours" : "week", pct, int64_t(resets), as_of * 1000});
   }
 }
 

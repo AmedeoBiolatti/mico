@@ -101,10 +101,17 @@ void WorkSet::refresh(const Conversation& conv, const LiveSession* live, const W
   const auto& events = conv.events();
   const auto& arena = conv.arena();
   std::unordered_map<uint64_t, const Event*> results;
+  std::unordered_map<std::string_view, const Event*> finished;
+  std::unordered_map<std::string_view, uint64_t> launches;
   const size_t from = events.size() > 2048 ? events.size() - 2048 : 0;
   for (size_t n = events.size(); n > from; n--) {
     const Event& e = events[n - 1];
-    if (e.kind == EventKind::ToolResult) results.try_emplace(e.tool_id, &e);
+    if (e.kind == EventKind::ToolResult) {
+      results.try_emplace(e.tool_id, &e);
+      if (!e.name.empty()) launches.try_emplace(arena.view(e.name), e.tool_id);
+    }
+    if (e.kind == EventKind::TaskStatus && !e.name.empty())
+      finished.try_emplace(arena.view(e.name), &e);
   }
   const auto& pending = conv.pending_tools();
   size_t calls = 0;
@@ -126,6 +133,13 @@ void WorkSet::refresh(const Conversation& conv, const LiveSession* live, const W
       i.title = said != described_.end() && !said->second.empty() ? said->second : text::oneline(without_cd(i.command), 160);
       if (i.title.empty()) i.title = std::string(arena.view(e.name));
       i.status = running ? "working" : result != results.end() && !result->second->ok ? "failed" : "done";
+      if (result != results.end() && !result->second->name.empty()) {
+        const auto done = finished.find(arena.view(result->second->name));
+        if (done != finished.end()) {
+          i.status = done->second->ok ? "done" : "failed";
+          i.text = arena.view(done->second->detail);
+        }
+      }
       put(std::move(i));
     }
     const auto name = arena.view(e.name);
@@ -166,6 +180,8 @@ void WorkSet::refresh(const Conversation& conv, const LiveSession* live, const W
       i.title = t.what.empty() ? t.id : t.what; i.at = t.offset; i.status = "working";
       i.info = progress_text(t); i.output_file = t.output; i.text = t.last_event;
       auto old = std::find_if(items_.begin(), items_.end(), [&](const WorkItem& a) { return a.id == i.id; });
+      if (auto call = launches.find(t.id); call != launches.end())
+        old = std::find_if(items_.begin(), items_.end(), [&](const WorkItem& a) { return a.tool == call->second; });
       if (i.kind == "agent") {
         const auto resolved = std::find_if(items_.begin(), items_.end(), [&](const WorkItem& a) {
           return a.kind == "agent" && !a.path.empty() &&

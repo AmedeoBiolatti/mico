@@ -54,47 +54,44 @@ UsageEntry usage_for_file(const std::string& path, const std::string& agent,
 // Fills in claude's dollars on `e` (and its models) from `book`.
 void apply_prices(const PriceBook& book, UsageEntry& e);
 
-// An incremental index over the sessions a Store knows about. A pass is started
-// with start(); each step() reads a few files and returns, so a slow disk never
-// blocks a frame. A file whose mtime and size are unchanged is reused untouched;
-// start() rebuilds the visible list from that cache before the pass runs, so a
-// refresh after nothing moved is a stat() per session and no parsing.
+// Checks the files themselves on worker threads. A Store's listing can be
+// hours older than the active transcripts. Keep the last complete readings
+// visible through a refresh, and read only new lines for growing log files.
 class UsageIndex {
  public:
-  void start(const std::vector<Project>& projects);
-  // Scans for up to `budget_ms`. Returns true when the current pass is complete.
+  struct Source {
+    std::string path, agent, cwd, project, sub;
+  };
+  void start(const std::vector<Project>& projects, const std::vector<Source>& live = {});
   bool step(int budget_ms);
-  bool complete() const { return jobs_.empty() && !batch_.running(); }
-  size_t done() const { return entries_.size(); }
-  size_t total() const { return entries_.size() + jobs_.size() + batch_.pending(); }
+  bool complete() const { return !batch_.running(); }
+  size_t done() const { return total() - batch_.pending(); }
+  size_t total() const { return order_.size(); }
+  int64_t last_complete() const { return last_complete_; }
   const std::vector<UsageEntry>& entries() const { return entries_; }
 
  private:
-  void reprice();
+  void publish();
 
   struct Cache {
-    int64_t mtime = 0;
-    uint64_t size = 0;
+    int64_t mtime_ns = 0;
+    uint64_t size = 0, inode = 0, device = 0;
     UsageEntry entry;
     UsageResume resume;
+    bool listed = false;
   };
-  struct Job {
-    std::string path, agent, cwd, project;
-    int64_t mtime = 0;
-    uint64_t size = 0;
-    size_t order = 0;  // its place in the listing, kept whatever finishes first
-  };
-  // Files read on worker threads: a job, and the cache entry it brings up to date.
   struct Work {
-    Job job;
-    Cache c;
+    Source file;
+    Cache* cache;
+    bool changed = false;
   };
-  std::vector<Job> jobs_;
-  Batch<Work> batch_;
-  std::vector<UsageEntry> entries_;
-  std::vector<size_t> order_;  // per entry, its place in the listing
   std::map<std::string, Cache> cache_;
-  PriceBook prices_;
+  std::vector<Cache*> order_;
+  std::vector<UsageEntry> entries_;
+  int64_t last_complete_ = 0;
+  bool changed_ = false, first_pass_ = false;
+  // Destroyed first: workers own distinct slots of cache_ until collected.
+  Batch<Work> batch_;
 };
 
 }  // namespace mico

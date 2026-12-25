@@ -37,6 +37,8 @@ class AntigravityAdapter final : public Adapter {
   bool key_rewinds() const override { return true; }
   uint64_t record_key(std::string_view raw) const override;
   std::string tool_description(std::string_view line, uint64_t tool_id) const override;
+  void read_background(std::string_view raw, uint64_t offset, BackgroundTasks& t) const override;
+  std::string_view todo_needle() const override { return "\"update_steps\""; }
 
   // records.cpp
   void read_tools(std::string_view raw, uint64_t offset, ToolSink& sink) const override;
@@ -111,6 +113,9 @@ uint64_t agy_call_id(int64_t step, int nth);
 // A tool result's text: what agy told the model, without the header it puts
 // on every result ("Created At: …", "Completed At: …").
 std::string agy_result_text(std::string_view content);
+std::string agy_message_body(const AgyStep& step, std::string& sender);
+std::string agy_running_task(std::string_view result);
+bool agy_finished_task(std::string_view text, const std::string& id);
 // True for a conversation's id: a lowercase UUID.
 bool agy_conversation_id(std::string_view s);
 // A background task's or the system's news to the model, in one line:

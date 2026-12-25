@@ -44,10 +44,21 @@ std::string call_command(const AgyCall& c) {
 }  // namespace
 
 void AntigravityAdapter::read_tools(std::string_view raw, uint64_t offset, ToolSink& sink) const {
-  if (!text::contains(raw, "\"type\":\"PLANNER_RESPONSE\"") && !text::contains(raw, "\"type\":\"GENERIC\"")) return;
+  if (!text::contains(raw, "\"type\":\"PLANNER_RESPONSE\"") && !text::contains(raw, "\"type\":\"GENERIC\"") &&
+      !text::contains(raw, "finished with result:")) return;
   AgyStep s;
   if (!read_agy_step(raw, s)) return;
   const int64_t at = step_time(s);
+  if (s.type == "SYSTEM_MESSAGE") {
+    std::string sender;
+    const std::string text = agy_message_body(s, sender);
+    if (agy_finished_task(text, sender)) {
+      bool ok;
+      agy_task_line(text, &ok);
+      sink.result(sender, at, !ok, -1, text);
+    }
+    return;
+  }
   if (s.type == "PLANNER_RESPONSE") {
     int nth = 0;
     for_each_agy_call(s.tool_calls, [&](const AgyCall& c) {
@@ -55,12 +66,20 @@ void AntigravityAdapter::read_tools(std::string_view raw, uint64_t offset, ToolS
     });
     return;
   }
+  if (s.type != "GENERIC") return;
   const std::string id = call_key(s.index - 1, 0);
   std::string output;
-  if (sink.wants_output(id, {})) output = agy_result_text(str(s.content));
+  if (s.status == "RUNNING" || sink.wants_output(id, {})) output = agy_result_text(str(s.content));
+  if (s.status == "RUNNING") {
+    const auto task = agy_running_task(output);
+    if (!task.empty()) {
+      sink.background(id, task);
+      return;
+    }
+  }
   // The step is made when the tool starts; it says when it finished.
   const int64_t done = agy_completed_at(s.content.body());
-  sink.result(id, done > at ? done : at, s.status != "DONE", -1, output);
+  sink.result(id, done > at ? done : at, s.status != "DONE" && s.status != "RUNNING", -1, output);
 }
 
 void AntigravityAdapter::read_usage(LineReader& j, UsageEntry& e, UsageResume&) const {

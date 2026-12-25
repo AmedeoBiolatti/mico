@@ -153,45 +153,68 @@ js::Value member(const js::Value& obj, std::string_view key) {
   return found;
 }
 
-// update_steps' plan: how far it is, and the step under way.
-std::string steps_summary(const js::Value& steps) {
-  int done = 0, all = 0;
-  std::string now;
-  if (steps.is_array())
-    js::scan_array(steps.raw, [&](const js::Value& step) {
-      if (!step.is_object()) return true;
-      all++;
-      const std::string status = unescape(member(step, "status"));
-      if (status == "done" || status == "completed") done++;
-      else if (status == "in_progress" && now.empty()) now = unescape(member(step, "title"));
-      return true;
-    });
-  if (all == 0) return {};
-  std::string out = std::to_string(done) + "/" + std::to_string(all) + " done";
-  if (!now.empty()) out += " \xC2\xB7 " + now;
-  return tools::one_line(out, 400);
+}  // namespace
+
+std::string agy_message_body(const AgyStep& s, std::string& sender) {
+  // A note agy gives the model, wrapped: "<SYSTEM_MESSAGE>\n[Message] …
+  // sender=… priority=… content=<text>\n</SYSTEM_MESSAGE>". Low priority
+  // ones are housekeeping, as the one every resume brings ("your subagents
+  // have been stopped"): agy shows none of them, nor does mico.
+  std::string text = unescape(s.content);
+  if (const size_t m = text.find("[Message] "); m != std::string::npos) {
+    const size_t eol = text.find('\n', m);
+    const std::string_view head = std::string_view(text).substr(m, eol == std::string::npos ? std::string::npos : eol - m);
+    if (const size_t f = head.find(" sender="); f != std::string_view::npos) {
+      const std::string_view v = head.substr(f + 8);
+      sender = std::string(v.substr(0, v.find(' ')));
+    }
+    if (sender.find("/task-") == std::string::npos &&
+        head.find(" priority=MESSAGE_PRIORITY_LOW ") != std::string_view::npos) return {};
+    if (const size_t c = head.find(" content="); c != std::string_view::npos) {
+      std::string body(head.substr(c + 9));
+      if (eol != std::string::npos) {
+        const size_t end = text.find("</SYSTEM_MESSAGE>", eol);
+        body += text.substr(eol, end == std::string::npos ? std::string::npos : end - eol);
+      }
+      text = std::move(body);
+    }
+  }
+  while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+  return text;
 }
 
-// The plan as a list, a mark for each step's state.
-Str steps_detail(Arena& arena, const js::Value& steps) {
-  if (!steps.is_array()) return {};
-  const uint32_t at = arena.open();
-  js::scan_array(steps.raw, [&](const js::Value& step) {
-    if (!step.is_object()) return true;
-    const std::string status = unescape(member(step, "status"));
-    arena.put(status == "done" || status == "completed" ? "\xE2\x9C\x93 "    // ✓
-              : status == "in_progress"                 ? "\xE2\x97\x90 "    // ◐
-                                                        : "\xE2\x97\x8B ");  // ○
-    arena.put(unescape(member(step, "title")));
-    arena.put("\n");
-    return true;
-  });
-  return arena.close(at);
+// The handoff is a result, not a request to treat arbitrary command output
+// containing a task id as a new task.
+std::string agy_running_task(std::string_view result) {
+  constexpr std::string_view prefix = "Tool is running as a background task with task id: ";
+  if (!result.starts_with(prefix)) return {};
+  result.remove_prefix(prefix.size());
+  const auto id = result.substr(0, result.find_first_of(" \r\n\t"));
+  return id.find("/task-") != std::string_view::npos ? std::string(id) : std::string();
+}
+
+bool agy_finished_task(std::string_view text, const std::string& id) {
+  return id.find("/task-") != std::string::npos && text.starts_with("Task id \"" + id + "\" finished with result:");
+}
+
+namespace {
+
+// update_steps carries a complete snapshot, like Codex's update_plan.
+TodoList steps_list(const js::Value& steps) {
+  TodoList list;
+  TodoPhase phase;
+  if (steps.is_array())
+    js::scan_array(steps.raw, [&](const js::Value& step) {
+      const std::string title = unescape(member(step, "title"));
+      if (!blank(title)) phase.tasks.push_back({title, todo_status(member(step, "status").body())});
+      return true;
+    });
+  if (!phase.tasks.empty()) list.phases.push_back(std::move(phase));
+  return list;
 }
 
 // What a call works on, for its row: the command, the file, the query.
 std::string call_summary(const AgyCall& c) {
-  if (c.name == "update_steps") return steps_summary(member(c.args, "steps"));
   if (c.name == "manage_task") {
     // "status", "kill": and of which task, by the name after its conversation.
     std::string task = unescape(member(c.args, "TaskId"));
@@ -231,7 +254,6 @@ void put_prefixed(Arena& a, std::string_view text, char prefix, size_t max_lines
 // What an edit is about to do: a written file's content as added lines, each
 // replacement as its old lines then its new.
 Str call_detail(Arena& arena, const AgyCall& c) {
-  if (c.name == "update_steps") return steps_detail(arena, member(c.args, "steps"));
   if (c.name == "write_file") {
     const std::string content = unescape(member(c.args, "Content"));
     if (content.empty()) return {};
@@ -272,6 +294,18 @@ void add_call(Arena& arena, const AgyCall& c, uint64_t id, std::vector<Event>& o
     return;
   }
   e.name = arena.add(c.name);
+  if (c.name == "update_steps") {
+    const TodoList list = steps_list(member(c.args, "steps"));
+    if (!list.empty()) {
+      std::string summary = std::to_string(list.closed()) + "/" + std::to_string(list.total()) + " done";
+      for (const auto& task : list.phases.front().tasks)
+        if (task.status == '>') { summary += " · " + task.text; break; }
+      e.summary = arena.add(tools::one_line(summary, 400));
+      out.push_back(e);
+      out.push_back(make_todo_event(arena, list, id));
+      return;
+    }
+  }
   if (!(c.name == "ask_question" && build_question(e, arena, c.args))) {
     e.summary = arena.add(call_summary(c));
     e.detail = call_detail(arena, c);
@@ -280,6 +314,52 @@ void add_call(Arena& arena, const AgyCall& c, uint64_t id, std::vector<Event>& o
 }
 
 }  // namespace
+
+void AntigravityAdapter::read_background(std::string_view raw, uint64_t offset, BackgroundTasks& tasks) const {
+  if (tasks.calls.empty() && raw.find("run_command") == std::string_view::npos &&
+      raw.find("manage_task") == std::string_view::npos && raw.find("/task-") == std::string_view::npos) return;
+  AgyStep s;
+  if (!read_agy_step(raw, s)) return;
+  const int64_t at = parse_time(s.created_at);
+  if (s.type == "PLANNER_RESPONSE") {
+    int nth = 0;
+    for_each_agy_call(s.tool_calls, [&](const AgyCall& c) {
+      const auto step = std::to_string(s.index + 1 + nth++);
+      if (c.name == "run_command")
+        tasks.calls[step] = {"shell", call_summary(c), at, 0, offset};
+      else if (c.name == "manage_task" && member(c.args, "Action").body() == "kill")
+        tasks.calls[step] = {"stop", unescape(member(c.args, "TaskId")), at, 0, offset};
+    });
+  } else if (s.type == "GENERIC") {
+    const auto call = tasks.calls.extract(std::to_string(s.index));
+    if (!call.empty() && call.mapped().kind == "stop") {
+      if (s.status == "DONE") tasks.end(call.mapped().what);
+    } else if (s.status == "RUNNING") {
+      const std::string id = agy_running_task(agy_result_text(unescape(s.content)));
+      if (!id.empty()) {
+        // A live tail can begin between a launch and its result.
+        if (call.empty()) tasks.start(id, {"shell", id.substr(id.rfind('/') + 1), at, 0, offset});
+        else tasks.start(id, call.mapped());
+      }
+    }
+  } else if (s.type == "SYSTEM_MESSAGE") {
+    std::string sender;
+    const std::string text = agy_message_body(s, sender);
+    if (sender.find("/task-") == std::string::npos) return;
+    if (agy_finished_task(text, sender)) {
+      tasks.end(sender);
+    } else if (!text.empty()) {
+      // On a resumed chat the first record we see can be a progress notice.
+      // A repeated start preserves the original command, offset and time.
+      if (text.starts_with("Background command is still running")) {
+        const auto colon = text.find(": ");
+        const auto what = colon == std::string::npos ? sender.substr(sender.rfind('/') + 1) : text.substr(colon + 2);
+        tasks.start(sender, {"shell", tools::one_line(what, 400), at, 0, offset});
+      }
+      tasks.event(sender, tools::one_line(text, 400), at);
+    }
+  }
+}
 
 uint64_t AntigravityAdapter::record_key(std::string_view raw) const {
   // agy writes the step's number first.
@@ -348,6 +428,7 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
     // A command sent to the background returns at once, still running.
     r.ok = s.status == "DONE" || s.status == "RUNNING";
     std::string text = agy_result_text(unescape(s.content));
+    if (s.status == "RUNNING") r.name = arena.add(agy_running_task(text));
     if (!r.ok && text.empty()) text = unescape(s.error);
     if (text.starts_with("Encountered error in step execution: ")) text.erase(0, 37);
     r.text = add_capped(arena, text);
@@ -356,30 +437,8 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
   }
 
   if (s.type == "SYSTEM_MESSAGE") {
-    // A note agy gives the model, wrapped: "<SYSTEM_MESSAGE>\n[Message] …
-    // sender=… priority=… content=<text>\n</SYSTEM_MESSAGE>". Low priority
-    // ones are housekeeping, as the one every resume brings ("your subagents
-    // have been stopped"): agy shows none of them, nor does mico.
-    std::string text = unescape(s.content);
     std::string sender;
-    if (const size_t m = text.find("[Message] "); m != std::string::npos) {
-      const size_t eol = text.find('\n', m);
-      const std::string_view head = std::string_view(text).substr(m, eol == std::string::npos ? std::string::npos : eol - m);
-      if (head.find(" priority=MESSAGE_PRIORITY_LOW ") != std::string_view::npos) return;
-      if (const size_t f = head.find(" sender="); f != std::string_view::npos) {
-        const std::string_view v = head.substr(f + 8);
-        sender = std::string(v.substr(0, v.find(' ')));
-      }
-      if (const size_t c = head.find(" content="); c != std::string_view::npos) {
-        std::string body(head.substr(c + 9));
-        if (eol != std::string::npos) {
-          const size_t end = text.find("</SYSTEM_MESSAGE>", eol);
-          body += text.substr(eol, end == std::string::npos ? std::string::npos : end - eol);
-        }
-        text = std::move(body);
-      }
-    }
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+    const std::string text = agy_message_body(s, sender);
     if (blank(text)) return;
     Event e;
     if (agy_conversation_id(sender)) {
@@ -394,6 +453,12 @@ void AntigravityAdapter::parse(std::string_view raw, Arena& arena, std::vector<E
       bool ok = true;
       e.kind = EventKind::TaskStatus;
       e.text = arena.add(agy_task_line(text, &ok));
+      // Link the final output to the original terminal in Work, even after
+      // the running task has been removed from the live list.
+      if (agy_finished_task(text, sender)) {
+        e.name = arena.add(sender);
+        e.detail = add_capped(arena, text);
+      }
       e.ok = ok;
     } else {
       e.kind = EventKind::Notice;

@@ -145,25 +145,50 @@ bool same_label(std::string_view row, std::string_view want) {
 
 }  // namespace
 
-std::string pick_key(const Vt& vt, std::string_view step, bool* again) {
+std::string pick_key(const Vt& vt, std::string_view step, bool* again, int first, int* scroll) {
   *again = false;
   const size_t bar = step.find('|');
   const std::string_view want = step.substr(0, bar);
   const std::string_view via = bar == std::string_view::npos ? std::string_view() : step.substr(bar + 1);
   const int total = vt.total_rows();
-  int found = -1, opener = -1;
-  // The menu is the screen's latest: its lowest rows win.
-  for (int y = total - 1; y >= std::max(0, total - vt.height()) && found < 0; y--) {
+  int found = -1, opener = -1, cursor = -1, high = 0;
+  bool above = false, below = false;
+  for (int y = total - 1; y >= std::max(first, total - vt.height()); y--) {
     int n = 0;
     std::string label;
-    if (!menu_row(row_text(vt.row(y)), &n, &label)) continue;
-    if (same_label(label, want)) found = n;
+    const auto t = row_text(vt.row(y));
+    if (!menu_row(t, &n, &label)) {
+      above |= trim_left(t) == "↑";
+      below |= trim_left(t) == "↓";
+      continue;
+    }
+    if (trim_left(t).starts_with("›")) cursor = n;
+    high = std::max(high, n);
+    if (found < 0 && same_label(label, want)) found = n;
     else if (!via.empty() && opener < 0 && same_label(label, via)) opener = n;
   }
-  if (found > 0) return std::to_string(found);
+  if (found > 0 && found < 10) return std::to_string(found);
   if (opener > 0) {
+    if (scroll && *scroll < 0) return {};  // the submenu hasn't mounted yet
+    if (scroll) *scroll = -1;
     *again = true;
     return std::to_string(opener);
+  }
+  // Codex windows long lists. Look above the starting page first, then
+  // below. Two digits would be two selections in two different menus.
+  if (scroll && cursor > 0 && *scroll >= 0 && *scroll < 32) {
+    if (found == cursor) return "\r";
+    int delta = 0;
+    if (found > 0) delta = found - cursor;
+    else if (above && *scroll == 0) delta = 1 - cursor;
+    else if (below) delta = high + 1 - cursor;
+    if (delta && std::abs(delta) <= 64) {
+      ++*scroll;
+      *again = true;
+      std::string keys;
+      for (int i = 0; i < std::abs(delta); ++i) keys += delta < 0 ? "\x1b[A" : "\x1b[B";
+      return keys;
+    }
   }
   return {};
 }
@@ -284,6 +309,8 @@ bool LiveSession::restart(const Launch& l) {
   buf_.clear();
   cancel_answer();
   answer_failed_ = false;
+  command_blocked_ = false;
+  startup_gen_ = input_gen_ = UINT64_MAX;
   spawned_ = was_working_ = was_exited_ = unseen_ = false;
   settle_at_ms_ = 0;
   trust_tries_ = 0;
@@ -323,6 +350,7 @@ void LiveSession::handoff(Handoff& h) {
   if (h.reading()) {
     fresh_chat_ = false;
     first_input_ = false;
+    answer_when_ready_ = answer_sending() && answer_steps_.front().starts_with('/');
     adapter_ = adapter_for(agent_);
     if (!transcript_.empty()) claimed_transcripts()[transcript_] = this;
   }
@@ -432,9 +460,18 @@ bool LiveSession::needs_input() const {
   if (!spawned_ || pty_.exited()) return false;
   if (vt_.generation() != input_gen_) {
     input_gen_ = vt_.generation();
-    input_ = driver().awaits_input(vt_);
+    input_ = startup_prompt() || driver().awaits_input(vt_);
   }
-  return input_;
+  return input_ || command_blocked_;
+}
+
+bool LiveSession::startup_prompt() const {
+  if (!spawned_ || pty_.exited()) return false;
+  if (vt_.generation() != startup_gen_) {
+    startup_gen_ = vt_.generation();
+    startup_prompt_ = driver().startup_prompt(vt_);
+  }
+  return startup_prompt_;
 }
 
 const Adapter& LiveSession::driver() const { return adapter_ ? *adapter_ : plain_adapter(); }
@@ -684,7 +721,7 @@ bool LiveSession::read_background_progress() {
     }
   if (commands != 1) on_screen = nullptr;
   for (auto& t : bg_.running) {
-    if (t.output.empty()) t.output = find_task_output(t.id);
+    if (t.output.empty() && agent_ == "claude") t.output = find_task_output(t.id);
     progress::Progress p;
     bool has = !t.output.empty() && read_tail(t.output, 8192, tail) && last_progress(tail, p);
     if (!has && !t.last_event.empty()) has = progress::parse(t.last_event, p);
@@ -725,9 +762,8 @@ void LiveSession::delivering() {
 }
 
 bool LiveSession::takes_input() const {
-  if (!spawned_ || pty_.exited()) return false;
+  if (!spawned_ || pty_.exited() || startup_prompt() || command_blocked_) return false;
   if (!first_input_) return true;
-  if (driver().startup_prompt(vt_)) return false;
   const int64_t now = now_ms();
   if (box_since_ms_ && now - box_since_ms_ >= kBoxSettleMs) return true;
   return now - spawned_ms_ >= kFirstInputMaxMs;
@@ -798,9 +834,12 @@ bool LiveSession::send_message(std::vector<Step> steps) {
 
 bool LiveSession::send_answer(std::vector<std::string> steps, bool when_ready) {
   if (!spawned_ || pty_.exited() || answer_sending() || steps.empty()) return false;
+  if (when_ready && (command_blocked_ || (!first_input_ && !startup_prompt() &&
+                                          !driver().command_input(vt_, {})))) return false;
   answer_steps_ = std::move(steps);
   answer_when_ready_ = when_ready;
   answer_step_ = 0;
+  menu_scroll_ = 0;
   answer_key_ms_ = now_ms();
   answer_feedback_ = false;
   answer_failed_ = false;
@@ -808,6 +847,10 @@ bool LiveSession::send_answer(std::vector<std::string> steps, bool when_ready) {
 }
 
 void LiveSession::cancel_answer() {
+  if (answer_sending() && answer_when_ready_) {
+    answer_failed_ = true;
+    command_blocked_ = !driver().command_input(vt_, {});
+  }
   answer_steps_.clear();
   answer_step_ = 0;
 }
@@ -853,11 +896,18 @@ bool LiveSession::pump() {
 
   // Until its first input, how long the agent's input box has been there.
   if (first_input_) {
-    if (!driver().input_ready(vt_) || driver().startup_prompt(vt_)) box_since_ms_ = 0;
+    if (!driver().input_ready(vt_) || startup_prompt()) box_since_ms_ = 0;
     else if (!box_since_ms_) box_since_ms_ = now_ms();
   }
 
   bool answer_changed = false;
+  // A cancelled or timed-out picker can leave a command or a submenu open.
+  // Never append the next held message to it, even after the first turn.
+  if (command_blocked_ && !startup_prompt() && driver().command_input(vt_, {}) &&
+      now_ms() - last_output_ms_ >= 80) {
+    command_blocked_ = false;
+    answer_changed = true;
+  }
   if (message_sending()) {
     const int64_t now = now_ms();
     if (pty_.exited()) {
@@ -873,7 +923,7 @@ bool LiveSession::pump() {
       const bool ready = !prev ? !answer_sending() && takes_input()
                                : (since >= prev->settle_ms &&
                                   ((msg_feedback_ && now - last_output_ms_ >= 40) || since >= 1500));
-      if (ready) {
+      if (ready && !startup_prompt()) {
         if (!prev) delivering();
         const std::string& bytes = msg_steps_[msg_step_++].bytes;
         if (bytes.starts_with(kPasteStep))
@@ -896,35 +946,51 @@ bool LiveSession::pump() {
     // key. In particular, the review screen must mount before its Enter.
     if (answer_step_ == 0 && !pty_.exited() && (msg_step_ > 0 || (answer_when_ready_ && !takes_input()))) {
       answer_key_ms_ = now;  // held, not failing
-    } else if (pty_.exited() || now - answer_key_ms_ > 3000) {
+    } else if (pty_.exited() || now - answer_key_ms_ > (answer_when_ready_ ? 5000 : 3000)) {
       cancel_answer();
       answer_failed_ = true;
       answer_changed = true;
     } else if (now - answer_key_ms_ >= 120 && now - last_output_ms_ >= 40 &&
-               (answer_step_ == 0 || answer_feedback_)) {
-      if (answer_step_ == answer_steps_.size()) {
-        cancel_answer();
-        // The form is gone; give the agent's prompt a moment to come back.
+               (answer_step_ == 0 || answer_feedback_) && !startup_prompt()) {
+      // Output from a spinner, a partial repaint or the previous picker is
+      // not acknowledgement of this step. Leave the key pending until the
+      // expected screen appears, with the same deadline as a silent agent.
+      const auto& line = answer_steps_.front();
+      const bool done = answer_step_ == answer_steps_.size();
+      const bool open_picker = done && answer_steps_.size() == 2 && line.find(' ') == std::string::npos;
+      bool ready = true;
+      int first = 0;
+      if (answer_when_ready_) {
+        if (answer_step_ == 0 || (done && !open_picker)) ready = driver().command_input(vt_, {});
+        else if (answer_step_ == 1) ready = driver().command_input(vt_, line);
+        else {
+          first = driver().command_menu(vt_, line, answer_step_);
+          ready = first >= 0;
+        }
+      }
+      if (ready && done) {
+        command_blocked_ = answer_when_ready_ && open_picker && !driver().command_input(vt_, {});
+        answer_steps_.clear();
+        answer_step_ = 0;
         after_answer_ms_ = now + 250;
-      } else {
+        answer_changed = true;
+      } else if (ready) {
         std::string key = answer_steps_[answer_step_];
         bool again = false;
-        if (key.starts_with(kPickStep)) key = pick_key(vt_, std::string_view(key).substr(kPickStep.size()), &again);
-        if (key.empty()) {
-          // The menu is not what the steps expected: leave it to the user
-          // rather than press keys into whatever is there.
-          MLOG("answer: no menu row for %s on %s's screen", answer_steps_[answer_step_].c_str(), agent_.c_str());
-          cancel_answer();
-          answer_failed_ = true;
-        } else {
+        if (key.starts_with(kPickStep))
+          key = pick_key(vt_, std::string_view(key).substr(kPickStep.size()), &again, first, &menu_scroll_);
+        if (!key.empty()) {
           if (answer_step_ == 0) delivering();
-          if (!again) answer_step_++;
+          if (!again) {
+            answer_step_++;
+            menu_scroll_ = 0;
+          }
           pty_.write(key);
           answer_key_ms_ = now;
           answer_feedback_ = false;
+          answer_changed = true;
         }
       }
-      answer_changed = true;
     }
   }
 

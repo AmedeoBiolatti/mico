@@ -3,7 +3,10 @@
 
 #include "adapters/adapters.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <ctime>
 #include <charconv>
 #include <cmath>
 #include <chrono>
@@ -136,93 +139,99 @@ UsageEntry usage_for_file(const std::string& path, const std::string& agent,
   return e;
 }
 
-void UsageIndex::start(const std::vector<Project>& projects) {
-  // A pass still reading is abandoned: its entries are read again below.
-  batch_.stop();
-  jobs_.clear();
-  entries_.clear();
-  order_.clear();
+void UsageIndex::start(const std::vector<Project>& projects, const std::vector<Source>& live) {
+  if (!complete()) return;
+  std::vector<Work> work;
+  std::vector<Cache*> order;
+  for (auto* c : order_) c->listed = false;
+  auto add = [&](Source file) {
+    if (file.path.empty()) return;
+    Cache& c = cache_[file.path];
+    if (c.listed) return;
+    c.listed = true;
+    order.push_back(&c);
+    work.push_back({std::move(file), &c});
+  };
+  // A chat can already have a transcript before it appears in the Store.
+  for (const auto& file : live) add(file);
+  for (const auto& p : projects)
+    for (const auto& s : p.sessions)
+      add({s.path, s.agent, s.cwd, p.name, s.sub});
 
-  size_t order = 0;
-  for (const auto& p : projects) {
-    for (const auto& s : p.sessions) {
-      auto it = cache_.find(s.path);
-      if (it != cache_.end() && it->second.mtime == s.mtime && it->second.size == s.bytes) {
-        entries_.push_back(it->second.entry);
-        order_.push_back(order++);
-        continue;
-      }
-      jobs_.push_back(Job{s.path, s.agent, s.cwd, p.name, s.mtime, s.bytes, order++});
-    }
+  changed_ = order != order_;
+  order_ = std::move(order);
+  std::erase_if(cache_, [](const auto& item) { return !item.second.listed; });
+  first_pass_ = entries_.empty();
+  if (work.empty()) {
+    publish();
+    return;
   }
-  reprice();
+  batch_.start(std::move(work), [](Work& w) {
+    const auto& file = w.file;
+    Cache& c = *w.cache;
+    struct stat st{};
+    if (stat(file.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+      w.changed = !c.entry.path.empty();
+      c.entry = {};
+      c.resume = {};
+      return;
+    }
+    const int64_t mtime_ns = int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+    const auto size = uint64_t(st.st_size);
+    const bool same = c.entry.agent == file.agent && !c.entry.path.empty() &&
+                      c.device == st.st_dev && c.inode == st.st_ino;
+    if (!same || size != c.size || mtime_ns != c.mtime_ns) {
+      logs::Doing doing("adding up usage of", file.path.c_str());
+      // An atomic replacement or a rewrite can be as long as the original.
+      if (!same || size <= c.size) c.resume = {};
+      c.entry = usage_for_file(file.path, file.agent, file.cwd, file.project, st.st_mtime, &c.resume, &c.entry);
+      c.mtime_ns = mtime_ns;
+      c.size = size;
+      c.device = st.st_dev;
+      c.inode = st.st_ino;
+      w.changed = true;
+    }
+    if (c.entry.project != file.project || c.entry.sub != file.sub || c.entry.cwd != file.cwd) {
+      c.entry.project = file.project;
+      c.entry.sub = file.sub;
+      c.entry.cwd = file.cwd;
+      w.changed = true;
+    }
+  }, Batch<Work>::default_threads());
 }
 
-// As the activity index does: files read on worker threads, merged here.
 bool UsageIndex::step(int budget_ms) {
-  if (jobs_.empty() && !batch_.running()) return true;
-  if (!jobs_.empty() && !batch_.running()) {
-    std::vector<Work> work;
-    work.reserve(jobs_.size());
-    for (Job& job : jobs_) {
-      Work w;
-      if (auto it = cache_.find(job.path); it != cache_.end()) {
-        w.c = std::move(it->second);
-        cache_.erase(it);
-      }
-      w.job = std::move(job);
-      work.push_back(std::move(w));
-    }
-    jobs_.clear();
-    batch_.start(std::move(work), [](Work& w) {
-      Cache& c = w.c;
-      const Job& job = w.job;
-      logs::Doing doing("adding up usage of", job.path.c_str());
-      // A transcript only grows; one that shrank was rewritten and is read anew.
-      if (job.size < c.size) c.resume = UsageResume{};
-      c.entry = usage_for_file(job.path, job.agent, job.cwd, job.project, job.mtime, &c.resume, &c.entry);
-      c.mtime = job.mtime;
-      c.size = job.size;
-    }, Batch<Work>::default_threads());
-  }
-  bool merged = false;
-  // Waits up to the budget for the pass to finish, merging as files do: a
-  // view's first frame can afford a moment for real numbers, the background
-  // warm-up (budget 0) only merges what is done.
+  if (complete()) return true;
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
   for (;;) {
     batch_.collect([&](Work& w) {
-      Cache& c = cache_[w.job.path] = std::move(w.c);
-      entries_.push_back(c.entry);
-      order_.push_back(w.job.order);
-      merged = true;
+      changed_ |= w.changed;
+      // Only a cold scan needs partial results. A refresh must never briefly
+      // subtract active sessions from the totals while their files are read.
+      if (first_pass_ && !w.cache->entry.path.empty()) entries_.push_back(w.cache->entry);
     });
-    if (!batch_.running() || std::chrono::steady_clock::now() >= until) break;
-    batch_.wait(int(std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count()) + 1);
+    if (complete()) {
+      publish();
+      return true;
+    }
+    const auto left = until - std::chrono::steady_clock::now();
+    if (left <= decltype(left)::zero()) return false;
+    batch_.wait(int(std::chrono::duration_cast<std::chrono::milliseconds>(left).count()) + 1);
   }
-  if (!complete()) {
-    if (merged) reprice();
-    return false;
-  }
-  // Finished: back in listing order, as a pass read on one thread had them.
-  std::vector<size_t> idx(entries_.size());
-  for (size_t i = 0; i < idx.size(); i++) idx[i] = i;
-  std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return order_[a] < order_[b]; });
-  std::vector<UsageEntry> sorted;
-  sorted.reserve(idx.size());
-  for (size_t i : idx) sorted.push_back(std::move(entries_[i]));
-  entries_ = std::move(sorted);
-  std::sort(order_.begin(), order_.end());
-  reprice();
-  return true;
 }
 
-void UsageIndex::reprice() {
-  prices_.clear();
-  for (const auto& [path, c] : cache_)
-    for (const auto& s : c.entry.price_samples) prices_.add(s);
-  prices_.fit();
-  for (auto& e : entries_) apply_prices(prices_, e);
+void UsageIndex::publish() {
+  last_complete_ = int64_t(time(nullptr));
+  if (!changed_) return;
+  entries_.clear();
+  PriceBook prices;
+  for (const auto* c : order_) {
+    if (c->entry.path.empty()) continue;
+    entries_.push_back(c->entry);
+    for (const auto& s : c->entry.price_samples) prices.add(s);
+  }
+  prices.fit();
+  for (auto& e : entries_) apply_prices(prices, e);
 }
 
 }  // namespace mico

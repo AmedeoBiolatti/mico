@@ -36,9 +36,9 @@ void ClaudeAdapter::prepare(Launch& l, const LaunchExtras& x) const {
   // Claude keeps an AskUserQuestion call in memory while its dialog is up and
   // writes it only with the answer, so the chat saw nothing and the agent
   // looked stopped. It does flush the transcript before running a hook (hooks
-  // are handed transcript_path), so a do-nothing PreToolUse hook on that one
-  // tool lands the call in the transcript before the dialog opens. The same
-  // goes for a call waiting on permission: the PermissionRequest hook fires
+  // are handed transcript_path), so a do-nothing PreToolUse hook on that
+  // tool and ExitPlanMode lands the question or plan before the dialog opens.
+  // For a call waiting on permission the PermissionRequest hook fires
   // only when the dialog is about to show, so the chat can show the command
   // or edit being approved, not an agent that seems to have stopped. Flag
   // settings merge with the user's own and are never written to ~/.claude.
@@ -51,6 +51,7 @@ void ClaudeAdapter::prepare(Launch& l, const LaunchExtras& x) const {
   // they set one, on the same input.
   if (!cmdline::has_flag(argv, "--settings")) {
     std::string settings = R"({"hooks":{"PreToolUse":[{"matcher":"AskUserQuestion",)"
+                           R"("hooks":[{"type":"command","command":"true"}]},{"matcher":"ExitPlanMode",)"
                            R"("hooks":[{"type":"command","command":"true"}]}],)"
                            R"("PermissionRequest":[{"matcher":"",)"
                            R"("hooks":[{"type":"command","command":"true"}]}]})";
@@ -169,19 +170,29 @@ bool ClaudeAdapter::busy(const Liveness& l) const {
 // can land as a bare Enter. So one step at a time, each judged from the
 // screen: an arrow while the cursor is elsewhere, and Enter only once the
 // screen shows it on "Yes".
-bool ClaudeAdapter::startup_prompt(const Vt& vt) const { return screen_is_trust_prompt(vt); }
-
 // Its input box: a ❯ row directly under a rule, in the screen's last rows,
 // whichever renderer drew it. What is typed while claude loads lands in the
 // box once it shows, but an Enter typed then is lost: the message stays in
 // the box, and the next one is written after it.
-bool ClaudeAdapter::input_ready(const Vt& vt) const {
+static int claude_box(const Vt& vt) {
   const int top = std::max(0, vt.total_rows() - vt.height());
   int bottom = vt.total_rows() - 1;
   while (bottom > top && row_is_blank(vt.row(bottom))) bottom--;
   for (int y = bottom; y > std::max(top, bottom - 12); y--)
-    if (row_lead(vt.row(y)) == 0x276F && row_is_chrome(vt.row(y - 1))) return !screen_is_trust_prompt(vt);
-  return false;
+    if (row_lead(vt.row(y)) == 0x276F && row_is_chrome(vt.row(y - 1))) return y;
+  return -1;
+}
+
+bool ClaudeAdapter::input_ready(const Vt& vt) const {
+  return claude_box(vt) >= 0 && !startup_prompt(vt);
+}
+
+bool ClaudeAdapter::command_input(const Vt& vt, std::string_view expected) const {
+  const int y = claude_box(vt);
+  if (y < 0) return false;
+  const std::string line = row_text(vt.row(y));
+  const auto rest = trim_left(trim_left(line).substr(3));
+  return rest == expected || (expected.empty() && rest.starts_with("Try \""));
 }
 
 std::string ClaudeAdapter::startup_answer(const Vt& vt, bool* confirms) const {

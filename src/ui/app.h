@@ -158,6 +158,10 @@ class App {
     std::string scope;
     std::vector<std::string> ids;
     int64_t held_until_ms = 0;
+    // Selecting another chat replaces the layout, including the sidebar.
+    // Keep its last rows with the order until the list itself changes.
+    struct Snapshot;
+    std::shared_ptr<const Snapshot> snapshot;
   };
   ChatOrder& chat_order() { return chat_order_; }
   const std::string& selected_path() const { return selected_path_; }

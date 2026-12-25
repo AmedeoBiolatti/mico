@@ -149,10 +149,7 @@ class ChatRenderer {
   void set_unlinked(const std::vector<std::string>& sent) {
     if (sent != unlinked_) { unlinked_ = sent; unlinked_w_ = -1; }
   }
-  // A side question and its answer (claude's /btw), drawn under everything
-  // else, draft included, until cleared: it never reaches the transcript, so
-  // the screen is where it comes from. `status` is the line under it
-  // ("answering…", the keys). An empty question clears it.
+  // A live side panel, drawn under the draft until its heading is cleared.
   void set_aside(std::string_view question, std::string_view answer, std::string_view status) {
     aside_q_.assign(question);
     aside_a_.assign(answer);

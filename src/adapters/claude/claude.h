@@ -54,6 +54,7 @@ class ClaudeAdapter final : public Adapter {
   std::string startup_answer(const Vt& vt, bool* confirms) const override;
   bool startup_prompt(const Vt& vt) const override;
   bool input_ready(const Vt& vt) const override;
+  bool command_input(const Vt& vt, std::string_view expected) const override;
 
   // screen.cpp
   bool permission_prompt(const Vt& vt, PermissionPrompt& out) const override;

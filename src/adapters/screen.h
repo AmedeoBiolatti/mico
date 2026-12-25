@@ -60,6 +60,7 @@ struct PermissionPrompt {
   // Codex's "Implement this plan?" at the end of a plan, which takes the same
   // panel: a choice of how to go on rather than a permission.
   bool plan = false;
+  std::string plan_text;             // the agent's visible plan, as markdown
 };
 
 
@@ -100,15 +101,18 @@ int row_indent(const VtRow& r);
 // The first visible glyph of a row, or 0 for a blank row.
 char32_t row_lead(const VtRow& r);
 // A row as UTF-8 with the trailing blanks dropped.
-std::string row_text(const VtRow& r);
+std::string row_text(const VtRow& r, int from = 0, int to = -1);
+std::string lower_row(const VtRow& r);
 std::string_view trim_left(std::string_view s);
+// Non-interactive notices in the terminal footer, absent from the transcript.
+std::string screen_notice(const Vt& vt);
 
 // Upwards from a dialog's footer: its choices, each "N. label" (the focused
 // one led by `cursor`) and the deeper-indented rows a long label wraps onto.
 // Returns the first row above the choices, or -1 when they are not one
 // numbered menu of two or more; `focus` is the choice the cursor is on.
 int read_choices(const Vt& vt, int footer, std::string_view cursor, std::vector<std::string>& options,
-                 int& focus);
+                 int& focus, int to = -1);
 
 // Rows [start, end) from column `from` as markdown, wrapped lines joined when
 // they ran to `wrap_at`, bold and italic marked from the cells' attributes.

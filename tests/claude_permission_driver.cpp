@@ -39,9 +39,14 @@ int main(int argc, char** argv) {
   bool ok = false;
   for (int i = 0; i < 600 && !ok; ++i) {
     frame();
+    const auto text = screen();
     ok = std::filesystem::exists(root + "/ready") &&
-         screen().find("Do you want to proceed?") != std::string::npos &&
-         screen().find("\xE2\x96\xB2 Bash command") != std::string::npos;  // ▲
+         (mode == "plan" ? text.find("▲ Plan") != std::string::npos &&
+                           text.find("Verify the last page.") != std::string::npos &&
+                           text.find("Yes, manually approve edits") != std::string::npos &&
+                           text.find("First line of the preview") == std::string::npos
+                         : text.find("Do you want to proceed?") != std::string::npos &&
+                           text.find("▲ Bash command") != std::string::npos);
     usleep(5000);
   }
   if (!ok) { std::cerr << "No permission panel\n" << screen(); return 1; }
@@ -68,7 +73,7 @@ int main(int argc, char** argv) {
       if (row(r).find("3. No") != std::string::npos) y = r;
     if (y < 0) { std::cerr << "No option row\n" << screen(); return 1; }
     pane->on_mouse({mico::MouseKind::Press, mico::MouseButton::Left}, {10, y});
-  } else if (mode == "escape") {
+  } else if (mode == "escape" || mode == "plan") {
     pane->on_key({mico::Key::Escape});
   }
   // Delivery continues without rendering, as when the chat is not on screen.

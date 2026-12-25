@@ -59,6 +59,8 @@ class CodexAdapter final : public Adapter {
   // claude's is.
   bool startup_prompt(const Vt& vt) const override;
   bool input_ready(const Vt& vt) const override;
+  bool command_input(const Vt& vt, std::string_view expected) const override;
+  int command_menu(const Vt& vt, std::string_view command, size_t step) const override;
   std::string startup_answer(const Vt& vt, bool* confirms) const override;
   bool permission_prompt(const Vt& vt, PermissionPrompt& out) const override;
 

@@ -728,14 +728,18 @@ lists the levels those models report (`low` through `max`) rather than a
 hardcoded three. The other agents' models come from their own command
 lines, asked once per folder in a throwaway process: `codex debug models`,
 `pi --list-models`, `omp models --json`, each model with the levels it takes
-where the agent says. Codex's `/model` takes no value — typed with one, the
-line goes to the model as a message — so its chips walk codex's own menus:
-`/model`, then the model's row and the level's row, each found by its name on
-screen and picked by its number (Max and Ultra sit behind "More reasoning…").
-Codex's permissions chip opens its own `/permissions` picker in the terminal
-view, sending the command and Enter on separate settled frames. Use F2 to
-return to chat. The chips read `thread_settings_applied` records so permission,
-sandbox, model and effort changes appear without sending another message.
+where the agent says. For Codex, mico opens `/model`, looks up each row by
+name and follows the reasoning submenu when needed. It can scroll to a
+model below the first page. For Codex and Claude, mico checks the input
+box before typing and waits for the exact command to appear before sending
+Enter. A queued message waits until the picker closes. If a picker stalls,
+press **F2** to finish or dismiss it in the agent's terminal.
+
+The Codex permissions chip opens the agent's own `/permissions` picker.
+The chat view returns when the agent is ready for input again. The chips
+read `thread_settings_applied` records so permission, sandbox, model and
+effort changes appear without sending another message.
+
 pi takes `/model provider/id` and `/thinking <level>`; omp, which has no
 command for the level alone, takes `/switch provider/id:level` for the
 session. Both open a completion menu as the line is typed, so the chip sends
@@ -781,6 +785,11 @@ no longer lists them as running. Codex's: a code cell its `exec` tool yields
 command still running when its call returned (its output names a
 `session_id` and no exit code) until its `CommandExecution` item completes —
 what codex's own `/ps` lists.
+
+agy's `run_command` can hand a command to a background task. The chat
+status and **Work** (`F11`) keep showing it while it runs, including across
+progress notices. The command keeps one row with its final output and exit
+status. **Tools** measures its duration until completion.
 
 Each task's progress shows too, read the way the activity row reads a
 foreground command's: from the end of what it prints, its last line that is
@@ -994,51 +1003,43 @@ row reaches the "All" row and `↓` leaves it. Each tab names its scope in its
 heading ("Usage  gamedev · Kin open source readiness"), and `Search` runs its
 query again when the selection changes. A search asked with a query — a
 chat's find bar's "all chats", or `:search <text>` — starts at All folders.
-The accounts' usage limits are the account's, so they show whatever the
-filter: Codex's from its transcripts, and Claude's subscription limits (the
-5-hour session and the week) from Claude itself. Claude hands its status line
-command the limits it reads off the API's replies; mico gives Claude itself as
-that command (`mico --claude-status`, in the settings it passes on the command
-line, never written to `~/.claude`), keeps the latest in
-`~/.local/state/mico/claude-limits`, and runs your own status line, if you set
-one, on the same input. So the reading is as fresh as Claude's last request;
-an old one says how old, and a window that has started over since is not
-shown. Settings → Agents → Usage limits turns it off for agents started after.
+Account limits stay visible across filters. Codex reports them in its
+transcripts. Claude sends its readings to the `mico --claude-status`
+command that mico supplies when launching Claude. mico saves them in
+`~/.local/state/mico/claude-limits` and passes the same input to your own
+status line command if you have one. Settings → Agents → Usage limits
+controls this for newly started Claude sessions.
 
 Chrome yields on small screens: the tab strip goes below six rows, the
 command line below four.
 
 ## Usage
 
-The `Usage` tab reads the usage the agents already write into their transcripts
-— no hooks, no writes, and nothing guessed. It shows the account's codex rate
-limit when a session has reported a still-open window, the grand total, and a
-breakdown by project and by model:
+**Usage** checks active and saved transcripts when you open the tab and
+about every four seconds while it is visible. Press **r** or click
+**Refresh** to discover new sessions started outside mico as well.
+During a refresh, mico keeps the previous totals visible until the new
+readings are ready.
 
 ```
- Usage  just now
- codex  ████████████░░░░░░░░░░░░  47.5%  resets in 3d 4h
- total  $423.29 · 817M in / 1.8M out · 98% cached · 35 sessions
- project   sessions      cost         in       out   cached
- mico            35   $423.29     817.2M      1.8M      98%
- model              cost         in       out   cached
- claude-opus-5  $184.59     247.0M      772k      98%
- gpt-5.6-sol    $146.88     189.6M      326k      95%
+ mico                                         Files checked just now  r Refresh
+ codex  5 hours  █████████░░░░░░░░░░   47.5%  resets in 2h 4m   reported 20s ago
+ codex  week     ██████░░░░░░░░░░░░░   32.0%  resets in 3d 4h   reported 20s ago
+
+ 817M in / 1.8M out  ·  98% cached  ·  35 sessions
 ```
 
-The four formats name the same quantities differently, so each is normalized:
-claude's `cost-state` gives exact per-model tokens and USD, pi and omp report a
-per-message cost that is summed, and codex reports cumulative tokens (its
-cached input is split out of its input) plus the account's `rate_limits`.
-Claude and pi report money; codex is a subscription and shows a dash. A cache
-percentage is a cache-read share of prompt tokens, so it means the same thing
-for every agent.
+**Files checked** tells you when mico last checked the local files.
+**Reported** tells you when the agent supplied a particular limit. A
+reading ten minutes or older is highlighted. After a reset, the row
+disappears until the agent supplies a new reading. Refreshing makes no
+requests to the provider.
 
-Files are read once and cached by mtime and size; a pass is restarted every few
-seconds and only the transcripts the agents actually touched are parsed again,
-so the tab follows a running session without costing anything while idle. The
-first frame reads with a larger budget; after that each frame reads a slice, so
-a slow disk never stalls the UI. `r` forces a rescan.
+The tables break down tokens by project and model. The cache percentage
+is the share of prompt tokens read from cache. Claude's message counts
+and recorded model prices provide its cost estimate. pi and omp report
+per-message costs. Codex reports tokens and account limits. The cost
+column appears only when the table includes priced usage.
 
 ## Settings
 
@@ -1467,9 +1468,14 @@ added lines on red and green tints, coloured as the file's language (from its
 name or the diff's header), with removed and added lines paired up so the
 characters that actually changed stand out on a stronger tint.
 
-**Task lists.** An agent's own task list — omp's `todo`, Claude's
-`TodoWrite`, Codex's `update_plan` — is drawn as a checklist under the call
-that set it, read from the transcript rather than off the agent's panel:
+**Claude plan approval.** When Claude asks to proceed, mico draws the
+plan above the approval choices in chat. It uses the full Markdown from
+Claude when available. Otherwise it shows the visible part of the plan,
+including plans displayed beside the choices.
+
+**Task lists.** mico draws a checklist under the call that set it. It reads
+omp's `todo`, Claude's `TodoWrite`, Codex's `update_plan` and agy's
+`update_steps` from the transcript. The symbols show each task's state.
 `☐` to do, `◐` being done (bold), `☑` done and `☒` dropped (both dim and
 struck through). A call that only moved tasks along shows the tasks it
 moved; the first call, one that changed the list itself, or any call you
@@ -1777,14 +1783,12 @@ a fold reads them again. Scrolling back past a long autonomous turn then costs
 a few bytes per step instead of filling the window with text that is never
 drawn.
 
-**Chat is the default view for supported agents**, even for a brand-new
-session. A recognised startup trust dialog before the transcript exists
-temporarily shows the agent's terminal; an agent that exits without a
-transcript also shows its terminal output. Normal messages and prompt-like
-output never switch an ongoing chat to raw. F2 toggles the view and pins that
-choice. Prompts needing the agent's terminal show a `Needs you · F2 terminal`
-hint. Editors and commands without a chat adapter always use terminal view;
-F2 does not switch them to an empty chat.
+**Chat is the default view for supported agents.** When Codex or Claude
+needs a trust or update decision, mico temporarily shows the terminal,
+even in an existing chat. Queued messages wait until the dialog closes.
+F2 switches between chat and terminal and remembers your preference.
+An agent that exits before creating a transcript shows its terminal
+output. Editors and commands without a chat adapter stay in terminal view.
 
 **The terminal view draws the agent's cursor**, highlighted like the prompt
 box's caret, on the pane that has focus. It follows the agent's own

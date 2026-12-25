@@ -154,6 +154,7 @@ class Conversation {
   bool todo_tool(uint64_t id) const { return id != 0 && todo_tools_.count(id) != 0; }
   size_t todo_count() const { return todo_tools_.size(); }
   bool tool_pending(uint64_t id) const;
+  std::string_view pending_plan() const;
 
   // Optional questions in the window, oldest first. One is Open until a user
   // message quotes it (Answered) or the user sends anything else (Skipped).

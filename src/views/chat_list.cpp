@@ -2,6 +2,7 @@
 #include <chrono>
 #include <csignal>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -29,6 +30,7 @@ struct Row {
   // one's last write. The list is newest first.
   int64_t updated = 0;
   bool archived = false;
+  bool operator==(const Row&) const = default;
   // Who the row is while it is laid out: its key, or for a new chat that has
   // no id yet, its session.
   std::string id() const { return key.empty() ? "live:" + std::to_string(uintptr_t(live)) : key; }
@@ -49,8 +51,8 @@ enum State { Asking, Unread, Running, Ready, Old };
 State state_of(const Row& r) {
   if (!r.live) return Old;
   if (r.live->exited()) return Old;
-  // A trust dialog while it starts is answered by mico, not by you.
-  if (r.live->needs_input() && !r.live->starting()) return Asking;
+  // A startup dialog may require an explicit decision.
+  if (r.live->needs_input() && (!r.live->starting() || r.live->startup_prompt())) return Asking;
   if (r.live->busy()) return Running;
   if (r.live->unseen()) return Unread;
   return Ready;
@@ -69,15 +71,36 @@ void split_key(const std::string& key, std::string* agent, std::string* id) {
   *id = key.substr(t + 1);
 }
 
+// The store owns the pointers in saved rows. Its version changes on scan,
+// rename, archive and folder changes. Live rows are cheap to rebuild and
+// can change identity, title or order between scans. Their current status
+// and the ages of saved rows are still drawn afresh every frame.
+struct RowInputs {
+  uint64_t store = 0, sessions = 0;
+  std::string scope;
+  bool held = false;
+  std::vector<Row> live;
+  std::vector<std::string> live_ids;
+  bool operator==(const RowInputs&) const = default;
+};
+
+}  // namespace
+
+struct App::ChatOrder::Snapshot {
+  RowInputs inputs;
+  std::vector<Row> rows;
+};
+
+namespace {
+
 // Every chat for the selected project: live sessions in it, plus stored
 // transcripts that are not already open live, subagents' runs aside. Archived
 // chats are hidden unless the list is showing them, and never dropped from
 // the store.
-void build_rows(App* app, std::vector<Row>& out, bool show_archived, bool held) {
-  out.clear();
+std::shared_ptr<const App::ChatOrder::Snapshot> build_rows(App* app, bool show_archived, bool held) {
   const Project* cur = app->current_project();
   const bool every = app->all_folders();
-  if (!cur && !every) return;
+  if (!cur && !every) return {};
 
   Store& store = app->store();
   // With every folder in the list, nothing narrows it to a sub-project.
@@ -87,7 +110,13 @@ void build_rows(App* app, std::vector<Row>& out, bool show_archived, bool held) 
     for (const auto& p : store.projects()) folders.push_back(&p);
   else folders.push_back(cur);
 
-  std::vector<std::string> live_ids;
+  RowInputs inputs;
+  inputs.store = store.version();
+  inputs.sessions = app->workspace().sessions_version();
+  inputs.scope = (every ? std::string("*") : cur->path) + "\n" + (sub ? sub->name : std::string()) + "\n" +
+                 (show_archived ? "a" : "");
+  inputs.held = held;
+  auto& live_ids = inputs.live_ids;
   for (const Project* pr : folders) {
     // The project's chats run in its folder, or in a sub-project folder of it.
     const auto in_project = [&](const std::string& cwd) {
@@ -123,9 +152,14 @@ void build_rows(App* app, std::vector<Row>& out, bool show_archived, bool held) 
       // the pointer all the time.
       r.updated = s->used_at();
       live_ids.push_back(key_of(s->agent(), s->session_id()));
-      out.push_back(std::move(r));
+      inputs.live.push_back(std::move(r));
     }
   }
+  App::ChatOrder& order = app->chat_order();
+  if (order.snapshot && inputs == order.snapshot->inputs) return order.snapshot;
+  auto next = std::make_shared<App::ChatOrder::Snapshot>();
+  auto& out = next->rows;
+  out = inputs.live;
   for (const Project* pr : folders) {
     for (const auto& sr : pr->sessions) {
       if (std::find(live_ids.begin(), live_ids.end(), key_of(sr.agent, sr.id)) != live_ids.end()) continue;
@@ -150,11 +184,7 @@ void build_rows(App* app, std::vector<Row>& out, bool show_archived, bool held) 
 
   // While the list is in use its rows stay where they were; a chat that was
   // not there before, one just started, goes on top.
-  App::ChatOrder& order = app->chat_order();
-  const std::string scope =
-      (every ? std::string("*") : cur->path) + "\n" + (sub ? sub->name : std::string()) + "\n" +
-      (show_archived ? "a" : "");
-  if (held && order.scope == scope) {
+  if (held && order.scope == inputs.scope) {
     std::unordered_map<std::string, size_t> was;
     for (size_t i = 0; i < order.ids.size(); i++) was.emplace(order.ids[i], i);
     std::vector<size_t> place(out.size());
@@ -170,9 +200,12 @@ void build_rows(App* app, std::vector<Row>& out, bool show_archived, bool held) 
     for (size_t i : idx) held_rows.push_back(std::move(out[i]));
     out = std::move(held_rows);
   }
-  order.scope = scope;
+  order.scope = inputs.scope;
   order.ids.clear();
   for (const Row& r : out) order.ids.push_back(r.id());
+  next->inputs = std::move(inputs);
+  order.snapshot = next;
+  return next;
 }
 
 class ChatList final : public Pane {
@@ -195,7 +228,8 @@ class ChatList final : public Pane {
     Painter p = whole.sub(Rect{0, head_, whole.width(), whole.height() - head_});
     // In use: focused, or touched a moment ago (a click moves the focus to
     // the chat it opens, and the pointer is still over the list).
-    build_rows(app_, rows_, show_archived_, focused || now_ms() < app_->chat_order().held_until_ms);
+    snapshot_ = build_rows(app_, show_archived_, focused || now_ms() < app_->chat_order().held_until_ms);
+    rows_ = snapshot_ ? std::span<const Row>(snapshot_->rows) : std::span<const Row>();
     prune_marks();
     const int add = int(rows_.size());  // "+ new chat" button
 
@@ -612,7 +646,8 @@ class ChatList final : public Pane {
     app_->open_selected_chat();
   }
 
-  std::vector<Row> rows_;
+  std::shared_ptr<const App::ChatOrder::Snapshot> snapshot_;
+  std::span<const Row> rows_;
   std::set<std::string> marked_;  // row keys
   TallList list_;
   int sel_ = 0;

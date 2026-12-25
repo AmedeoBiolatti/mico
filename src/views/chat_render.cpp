@@ -668,7 +668,10 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
       emit_scratch(scratch_.close(off), RowStyle::Tool, 2, e.tool_id, 0, 0xFF);
 
       // Opened, a task list's call shows the whole list, not its arguments.
-      if (open && !e.summary.empty() && !conv_.todo_tool(e.tool_id)) {
+      if (open && conv_.arena().view(e.name) == "ExitPlanMode" && !e.summary.empty()) {
+        if (aside_q_.empty() || !conv_.tool_pending(e.tool_id))
+          emit_text(e.summary, RowStyle::Assistant, 2, w, kWholeMessage, e.tool_id, true, false);
+      } else if (open && !e.summary.empty() && !conv_.todo_tool(e.tool_id)) {
         // An expanded Edit or apply_patch is a diff; show it as one, in the
         // language of the file it edits.
         const bool diff = !e.detail.empty();
@@ -1107,7 +1110,7 @@ void ChatRenderer::layout_draft(int w, const Filters& f) {
     // The side question reads as an aside, not a turn: headed like a question
     // card, the answer indented under it, the keys in a hint line.
     rows_.push_back(Row{0, 0, cur_line_, 0, 0, RowStyle::Gap, Gutter::None});
-    const std::string head = "\xE2\x97\x87 btw  " + aside_q_;  // ◇
+    const std::string head = "\xE2\x97\x87 " + aside_q_;  // ◇
     std::vector<text::Span> spans;
     text::wrap_spans(head, std::max(4, w), spans, 4);
     for (const auto& sp : spans)

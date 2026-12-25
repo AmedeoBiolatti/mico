@@ -56,12 +56,21 @@ struct PriceSample {
 // An account's rolling usage limit, as its agent last reported it: how much
 // of the window is used, and when the window starts over.
 struct PlanLimit {
-  std::string agent;      // "claude"
+  std::string agent;
   std::string window;     // what it spans, as shown: "5 hours", "week"
   double used_pct = 0;
   int64_t resets_at = 0;  // unix seconds
-  int64_t as_of = 0;      // when the agent reported it, unix seconds
+  int64_t as_of_ms = 0;   // when the agent reported it, unix milliseconds
 };
+
+inline void update_limit(std::vector<PlanLimit>& limits, const PlanLimit& reading) {
+  for (auto& l : limits) {
+    if (l.agent != reading.agent || l.window != reading.window) continue;
+    if (reading.as_of_ms >= l.as_of_ms) l = reading;
+    return;
+  }
+  limits.push_back(reading);
+}
 
 // A transcript's usage. `models` is empty when the agent does not break it out.
 struct UsageEntry {
@@ -69,17 +78,14 @@ struct UsageEntry {
   std::string agent;
   std::string cwd;
   std::string project;  // display name of the tracked folder
+  std::string sub;
   int64_t mtime = 0;
   UsageStat stat;
   std::vector<ModelUsage> models;
 
-  // codex only: the account's rolling rate limit, from its newest token_count
-  // record. Every codex session on the account reports the same window. codex
-  // records no prices, so its sessions carry tokens and no dollars.
-  bool has_quota = false;
-  double quota_used_pct = 0;
-  int64_t quota_resets_at = 0;       // unix seconds
-  int64_t quota_window_minutes = 0;
+  // The latest account reading per window in this transcript. Many sessions
+  // report the same reset time, sometimes with different readings in a second.
+  std::vector<PlanLimit> limits;
 
   // claude only: its cost-state records, for the PriceBook. The dollars on
   // stat and models are filled in from that book, not read off the file.

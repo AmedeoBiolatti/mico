@@ -2504,6 +2504,11 @@ int App::dump(int w, int h) {
   Surface s;
   s.resize(w, h);
   render(s);
+  // A dump has no later frames to collect background results.
+  if (tab_ == 1 && !ws_.usage().complete()) {
+    ws_.usage().step(300);
+    render(s);
+  }
 
   std::string out;
   for (int y = 0; y < h; y++) {

@@ -34,7 +34,7 @@ inline constexpr std::string_view kPickStep = "\x01pick:";
 // The key that picks that row off `vt`: its number. When only the submenu's
 // row is there, its number, with `again` set: the step is to be taken again
 // once the submenu shows. Empty when neither is on the screen.
-std::string pick_key(const Vt& vt, std::string_view step, bool* again);
+std::string pick_key(const Vt& vt, std::string_view step, bool* again, int first = 0, int* scroll = nullptr);
 
 // Whether agents report their usage limits to mico (claude, through its
 // status line). On unless turned off.
@@ -74,6 +74,7 @@ class LiveSession {
   // most): when an agent asks its startup questions, a folder's trust. A
   // resumed chat has its transcript from the start, so that cannot say.
   bool starting() const;
+  bool startup_prompt() const;
   // A fresh agent which has received no user input or queued work. The
   // startup deadline stays set after it expires, until the first input, so
   // this also recognizes an empty chat left open for more than a minute.
@@ -86,7 +87,7 @@ class LiveSession {
   void note_user_input() {
     starting_until_ms_ = 0;
     fresh_chat_ = false;
-    first_input_ = false;
+    if (!startup_prompt()) first_input_ = false;
   }
   // Whether keys written now reach the agent's input box. An agent just
   // started is sent nothing until it has drawn that box and kept it, with no
@@ -128,6 +129,8 @@ class LiveSession {
     return -1;
   }
   bool answer_failed() const { return answer_failed_; }
+  bool command_failed() const { return answer_when_ready_ && answer_failed_; }
+  bool command_blocked() const { return command_blocked_; }
   void cancel_answer();
 
   // A message to send once the answer being delivered has landed: notes on
@@ -258,6 +261,8 @@ class LiveSession {
   // times: the answers are kept until the screen, the turn or the clock moves.
   mutable uint64_t input_gen_ = UINT64_MAX;
   mutable bool input_ = false;
+  mutable uint64_t startup_gen_ = UINT64_MAX;
+  mutable bool startup_prompt_ = false;
   mutable uint64_t busy_gen_ = UINT64_MAX;
   mutable int64_t busy_tick_ = -1, busy_out_ = -1;
   mutable bool busy_turn_ = false, busy_ = false;
@@ -297,6 +302,8 @@ class LiveSession {
   std::vector<std::string> answer_steps_;
   size_t answer_step_ = 0;
   bool answer_when_ready_ = false;
+  bool command_blocked_ = false;
+  int menu_scroll_ = 0;
   int64_t answer_key_ms_ = 0;
   bool answer_feedback_ = false;
   bool answer_failed_ = false;
