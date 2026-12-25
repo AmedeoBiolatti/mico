@@ -116,13 +116,15 @@ class SessionPane final : public Pane {
 
   void render(Painter& p, bool focused) override {
     work_rect_ = Rect{};
+    // The work panel is hidden in raw view, so it must not take the focus.
+    const bool main_focused = focused && (showing_raw() || !work_focus_);
     if (work_open_ && !showing_raw() && p.width() >= 100) {
       // Wide enough to read output and an agent's report beside the chat.
       const int w = std::clamp(p.width() * 2 / 5, 40, 96);
       work_rect_ = Rect{p.width() - w, 0, w, p.height()};
       Painter main = p.sub(Rect{0, 0, p.width() - w, p.height()});
-      render_main(main, focused && !work_focus_);
-    } else render_main(p, focused && !work_focus_);
+      render_main(main, main_focused);
+    } else render_main(p, main_focused);
     if (work_open_ && !showing_raw()) {
       if (work_rect_.w == 0) { work_rect_ = Rect{0, 0, p.width(), p.height()}; work_focus_ = true; }
       render_work(p.sub(work_rect_), focused && work_focus_);
@@ -134,7 +136,6 @@ class SessionPane final : public Pane {
     // On screen counts as seen, focused or not: a chat open beside the list
     // is being read.
     s_->mark_seen();
-    (void)focused;
 
     // The pty is spawned here, at the size it will be drawn at, and resized
     // only when the pane changes. Switching views must never resize it: both
@@ -211,7 +212,7 @@ class SessionPane final : public Pane {
     }
 
     if (showing_raw()) {
-      render_raw(p, th);
+      render_raw(p, th, focused);
       return;
     }
 
@@ -1830,7 +1831,7 @@ class SessionPane final : public Pane {
     if (show_timer) p.text(timer_x, 0, timer, Style{th.dim, th.strip_bg});
   }
 
-  void render_raw(Painter& p, const Theme& th) {
+  void render_raw(Painter& p, const Theme& th, bool focused) {
     p.clear(Style{th.text, th.panel});
     const Vt& vt = s_->vt();
     int total = vt.total_rows();
@@ -1848,6 +1849,23 @@ class SessionPane final : public Pane {
         p.put(x, y, c.cp, st, c.width);
       }
     }
+
+    // The host terminal's cursor is hidden and mico paints panes as cells, so
+    // the agent's own cursor is drawn here: on the focused pane, while the
+    // agent has left it visible, and never on a command that has exited.
+    if (!focused || s_->exited() || !vt.cursor_visible()) return;
+    const Point at = vt.cursor();
+    const int y = total - vt.height() + at.y - first;
+    if (y < 0 || y >= p.height()) return;
+    const VtRow& r = vt.row(first + y);
+    int x = at.x;
+    if (size_t(x) >= r.size() || x >= p.width()) return;
+    if (r[size_t(x)].width == 0 && x > 0) x--;  // on the tail of a wide glyph
+    const Cell& c = r[size_t(x)];
+    if (c.width == 0) return;
+    // Highlight the cell instead of replacing it: the character stays legible
+    // and keeps its width, as the prompt box's caret does.
+    p.put(x, y, c.cp, Style{th.panel, th.accent}, c.width);
   }
 
   int prompt_rows(int width) const {
