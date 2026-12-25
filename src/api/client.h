@@ -201,6 +201,8 @@ class Client {
 
   Workspace& ws_;
   std::vector<std::string> queued_;  // answers and chats opened, for the next poll
+  struct PendingChoice { std::string rid, field, value; };
+  std::map<uint64_t, PendingChoice> pending_choices_;
   bool hello_ = false;
   uint64_t store_seen_ = 0;
   uint64_t agents_seen_ = 0;

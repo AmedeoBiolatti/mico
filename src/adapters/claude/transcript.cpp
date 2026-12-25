@@ -468,6 +468,13 @@ void ClaudeAdapter::parse(std::string_view raw, Arena& arena, std::vector<Event>
       e.tool_id = hash_id(id.body());
       if (is_mico_plot(arena.view(e.name)) && input.is_object()) {
         make_chart_event(e, arena, input.raw);
+      } else if (name.body() == "ExitPlanMode" && input.is_object()) {
+        // The plan in the terminal is a scrolling window. The call carries
+        // the complete markdown, even when planFilePath comes before it.
+        js::scan_object(input.raw, [&](std::string_view k, const js::Value& v) {
+          if (k == "plan" && v.is_string()) e.summary = arena.add_json(v, Arena::kWhole);
+          return e.summary.empty();
+        });
       } else if (!(is_question_tool(arena.view(e.name)) && build_question(e, arena, input))) {
         e.summary = tool_arg_summary(arena, input);
         e.detail = build_detail(arena, arena.view(e.name), input);

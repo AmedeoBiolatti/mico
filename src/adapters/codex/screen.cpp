@@ -126,52 +126,57 @@ bool CodexAdapter::permission_prompt(const Vt& vt, PermissionPrompt& out) const 
 // the dialog is not taken for it.
 namespace {
 
-constexpr std::string_view kTrustQuestions[] = {"Trust this folder?", "Do you trust the contents of this directory"};
-constexpr std::string_view kTrustYes[] = {"Trust and continue", "Yes, continue"};
+enum class Dialog { None, Trust, Update, Manual };
+struct Startup {
+  Dialog kind = Dialog::None;
+  int heading = -1;
+};
 
-bool codex_trust_dialog(const Vt& vt) {
+// The hint can wrap in a split pane. Search only the current screen and
+// stop at the heading nearest the choices, even on a resumed conversation.
+Startup codex_dialog(const Vt& vt) {
+  const int top = std::max(0, vt.total_rows() - vt.height());
   int bottom = vt.total_rows() - 1;
-  while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
-  if (bottom < 0) return false;
-  const std::string last = row_text(vt.row(bottom));
-  if (last.find("enter continue") == std::string::npos && last.find("Press enter") == std::string::npos)
-    return false;
-  for (int y = bottom; y >= std::max(0, bottom - 16); y--) {
-    const std::string t = row_text(vt.row(y));
-    for (std::string_view q : kTrustQuestions)
-      if (t.find(q) != std::string::npos) return true;
+  while (bottom >= top && row_is_blank(vt.row(bottom))) --bottom;
+  if (bottom < top) return {};
+  std::string hint = lower_row(vt.row(bottom));
+  if (bottom > top && hint.find("esc") != std::string::npos)
+    hint = lower_row(vt.row(bottom - 1)) + " " + hint;
+  if (hint.find("enter continue") == std::string::npos && hint.find("press enter") == std::string::npos &&
+      hint.find("enter to confirm") == std::string::npos && hint.find("enter select") == std::string::npos &&
+      hint.find("enter to select") == std::string::npos &&
+      hint.find("enter to continue") == std::string::npos) return {};
+  bool choice = false;
+  for (int y = bottom - 1; y >= std::max(top, bottom - 24); --y) {
+    const std::string t = lower_row(vt.row(y));
+    auto line = trim_left(t);
+    if (line.starts_with("›")) {
+      line = trim_left(line.substr(3));
+      if (!is_numbered_choice(line)) return {};
+      choice = true;
+    }
+    if (!choice) continue;
+    if (line.starts_with("select model") || line.starts_with("select reasoning") ||
+        line.starts_with("update model permissions")) return {};
+    if (line.find("update available") != std::string_view::npos || line.starts_with("update codex"))
+      return {Dialog::Update, y};
+    if (line.starts_with("trust this folder?") || line.starts_with("do you trust the contents of this directory"))
+      return {Dialog::Trust, y};
+    if (line.starts_with("trust this") || line.starts_with("do you trust this") ||
+        line.find("not trusted") != std::string_view::npos)
+      return {Dialog::Manual, y};
   }
-  return false;
-}
-
-// Codex's update dialog, which it opens over its input box at startup when a
-// newer release is out:
-//   Update available · 0.172.0 → 0.173.0 / Release notes: … /
-//   › 1. Update now (runs `npm install -g @openai/codex`) / 2. Skip /
-//   3. Skip until next version / enter continue · esc skip
-// The cursor starts on "Update now": an Enter meant for a message ran npm,
-// which fails without root, and codex exited with it.
-bool codex_update_dialog(const Vt& vt) {
-  int bottom = vt.total_rows() - 1;
-  while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
-  if (bottom < 0) return false;
-  const std::string last = row_text(vt.row(bottom));
-  if (last.find("enter continue") == std::string::npos && last.find("Press enter") == std::string::npos)
-    return false;
-  for (int y = bottom; y >= std::max(0, bottom - 16); y--)
-    if (row_text(vt.row(y)).find("Update available") != std::string::npos) return true;
-  return false;
+  return {};
 }
 
 // How far the cursor is from the choice `wanted` picks, in rows; kNoMove when
 // either is not on screen.
 constexpr int kNoMove = -1000;
 template <class Wanted>
-int codex_moves_to(const Vt& vt, Wanted wanted) {
-  // The dialog fills the screen from its top: every visible row.
+int codex_moves_to(const Vt& vt, int heading, Wanted wanted) {
   const int bottom = vt.total_rows() - 1;
   int cursor = -1, target = -1, choice = 0;
-  for (int y = std::max(0, bottom - vt.height() + 1); y <= bottom; y++) {
+  for (int y = heading + 1; y <= bottom; y++) {
     const std::string t = row_text(vt.row(y));
     std::string_view v = trim_left(t);
     const bool focused = v.starts_with("\xE2\x80\xBA");  // ›
@@ -185,32 +190,40 @@ int codex_moves_to(const Vt& vt, Wanted wanted) {
   return target - cursor;
 }
 
-int codex_trust_moves(const Vt& vt) {
-  return codex_moves_to(vt, [](std::string_view label) {
-    for (std::string_view y_label : kTrustYes)
-      if (label.find(y_label) != std::string_view::npos) return true;
-    return false;
-  });
-}
-
-// "Skip": this once. "Skip until next version" would write to codex's files.
-int codex_skip_moves(const Vt& vt) {
-  return codex_moves_to(vt, [](std::string_view label) { return label == "Skip"; });
-}
-
 }  // namespace
 
-bool CodexAdapter::startup_prompt(const Vt& vt) const { return codex_trust_dialog(vt) || codex_update_dialog(vt); }
+bool CodexAdapter::startup_prompt(const Vt& vt) const { return codex_dialog(vt).kind != Dialog::None; }
 
-// One step at a time, each judged from the screen, as claude's: an arrow
-// while the cursor is elsewhere, Enter once it is on the choice wanted.
+// Move only to a known choice. "Skip until next version" changes preferences.
 std::string CodexAdapter::startup_answer(const Vt& vt, bool* confirms) const {
-  const int moves = codex_trust_dialog(vt)    ? codex_trust_moves(vt)
-                    : codex_update_dialog(vt) ? codex_skip_moves(vt)
-                                              : kNoMove;
+  const auto dialog = codex_dialog(vt);
+  if (dialog.kind == Dialog::None || dialog.kind == Dialog::Manual) return {};
+  const int moves = codex_moves_to(vt, dialog.heading, [&](std::string_view label) {
+    if (dialog.kind == Dialog::Update) return label == "Skip";
+    return label == "Trust and continue" || label == "Yes, continue";
+  });
   if (moves == kNoMove) return {};
   *confirms = moves == 0;
   return moves > 0 ? "\x1b[B" : moves < 0 ? "\x1b[A" : "\r";
+}
+
+// The splash already has an editable box, but no model/status line. Its
+// only footer is "? for shortcuts". Trust and update prompts can still
+// replace it seconds later. The same logo can remain once startup finishes.
+static bool codex_loading(const Vt& vt, int box) {
+  for (int y = box + 1; y < vt.total_rows(); ++y) {
+    const auto& row = vt.row(y);
+    if (row_is_chrome(row) || row_is_blank(row)) continue;
+    const auto text = lower_row(row);
+    if (text.find("waiting for startup") != std::string::npos) return true;
+    if (trim_left(text) != "? for shortcuts") return false;
+  }
+  const int top = std::max(0, vt.total_rows() - vt.height());
+  for (int y = box - 1; y >= top; --y) {
+    if (row_is_committed_bullet(vt.row(y))) break;
+    if (row_text(vt.row(y)).find(">_ OpenAI Codex (v") != std::string::npos) return true;
+  }
+  return false;
 }
 
 // Its input box: the lowest "›" row, when that is not a dialog's choice.
@@ -218,7 +231,44 @@ std::string CodexAdapter::startup_answer(const Vt& vt, bool* confirms) const {
 // screen is not enough by itself (LiveSession::takes_input waits a moment).
 bool CodexAdapter::input_ready(const Vt& vt) const {
   std::string rest;
-  return codex_cursor_row(vt, rest) >= 0 && !is_numbered_choice(rest) && !startup_prompt(vt);
+  const int y = codex_cursor_row(vt, rest);
+  return y >= 0 && !is_numbered_choice(rest) && !startup_prompt(vt) && !codex_loading(vt, y);
+}
+
+bool CodexAdapter::command_input(const Vt& vt, std::string_view expected) const {
+  std::string rest;
+  const int y = codex_cursor_row(vt, rest);
+  if (y < 0 || codex_loading(vt, y)) return false;
+  if (rest == expected) return true;
+  if (!expected.empty() || rest.starts_with('/') || is_numbered_choice(rest)) return false;
+  // The text in an untouched box is a dim hint. Older versions use a
+  // rotating set of examples in place of "Ask Codex to do anything".
+  if (rest == "Ask Codex to do anything") return true;
+  for (const Cell& c : vt.row(y))
+    if (c.width && c.cp && c.cp != U' ' && c.cp != U'›') return (c.st.a & attr::kDim) != 0;
+  return false;
+}
+
+int CodexAdapter::command_menu(const Vt& vt, std::string_view command, size_t step) const {
+  std::string rest;
+  const int cursor = codex_cursor_row(vt, rest);
+  if (cursor < 0 || !is_numbered_choice(rest)) return -1;
+  // Never pick a number from the conversation above the active menu, or
+  // take the previous menu's default while waiting for the next redraw.
+  for (int y = cursor - 1; y >= std::max(0, vt.total_rows() - vt.height()); --y) {
+    const std::string t = lower_row(vt.row(y));
+    const auto v = trim_left(t);
+    if (v.starts_with("›") || v.ends_with('?')) break;
+    if (command == "/model") {
+      if (v.starts_with("select model")) return step == 2 ? y + 1 : -1;
+      if (v.starts_with("select reasoning") || v.starts_with("advanced reasoning"))
+        return step == 3 ? y + 1 : -1;
+    } else if (command == "/permissions" && (v == "permissions" || v == "update model permissions" ||
+                                              v.starts_with("select permissions"))) {
+      return y + 1;
+    }
+  }
+  return -1;
 }
 
 std::string CodexAdapter::screen_reply(const Vt& vt) const {

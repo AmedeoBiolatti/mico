@@ -1,5 +1,6 @@
 #include "adapters/codex/codex.h"
 #include "base/text.h"
+#include "base/time.h"
 
 #include <cstdlib>
 #include <string>
@@ -41,28 +42,38 @@ UsageStat codex_usage(const js::Value& v) {
   return s;
 }
 
-void scan_codex_rate_limit(const js::Value& limits, UsageEntry& e) {
-  js::Value primary{};
+std::string window_name(int64_t minutes) {
+  if (minutes == 10080) return "week";
+  if (minutes > 0 && minutes % 1440 == 0) return std::to_string(minutes / 1440) + " days";
+  if (minutes > 0 && minutes % 60 == 0) return std::to_string(minutes / 60) + " hours";
+  return minutes > 0 ? std::to_string(minutes) + " minutes" : "window";
+}
+
+void scan_codex_rate_limit(const js::Value& limits, int64_t at, UsageEntry& e) {
   js::scan_object(limits.raw, [&](std::string_view k, const js::Value& v) {
-    if (k == "primary") { primary = v; return false; }
+    if ((k != "primary" && k != "secondary") || !v.is_object()) return true;
+    double used = -1;
+    int64_t resets = 0, minutes = 0;
+    js::scan_object(v.raw, [&](std::string_view key, const js::Value& x) {
+      if (key == "used_percent" && x.type == js::Type::Number) used = f64(x);
+      else if (key == "resets_at") resets = int64_t(u64(x));
+      else if (key == "window_minutes") minutes = int64_t(u64(x));
+      return true;
+    });
+    if (used >= 0 && resets > 0)
+      update_limit(e.limits, {"codex", window_name(minutes), used, resets, at ? at : e.mtime * 1000});
     return true;
   });
-  if (!primary.is_object()) return;
-  js::scan_object(primary.raw, [&](std::string_view k, const js::Value& v) {
-    if (k == "used_percent") e.quota_used_pct = f64(v);
-    else if (k == "resets_at") e.quota_resets_at = int64_t(u64(v));
-    else if (k == "window_minutes") e.quota_window_minutes = int64_t(u64(v));
-    return true;
-  });
-  e.has_quota = true;
 }
 
 void scan_codex_line(std::string_view raw, UsageEntry& e, UsageResume& r) {
   const bool turn = text::contains(raw, "\"turn_context\"");
   if (!turn && !text::contains(raw, "\"token_count\"")) return;
   js::Value payload{};
+  int64_t at = 0;
   js::scan_object(raw, [&](std::string_view k, const js::Value& v) {
-    if (k == "payload") { payload = v; return false; }
+    if (k == "timestamp") at = parse_time(v.body());
+    else if (k == "payload") payload = v;
     return true;
   });
   if (!payload.is_object()) return;
@@ -81,7 +92,7 @@ void scan_codex_line(std::string_view raw, UsageEntry& e, UsageResume& r) {
     return;
   }
   if (ptype != "token_count") return;
-  if (limits.is_object()) scan_codex_rate_limit(limits, e);
+  if (limits.is_object()) scan_codex_rate_limit(limits, at, e);
   if (!info.is_object()) return;
 
   js::Value total{}, last{};

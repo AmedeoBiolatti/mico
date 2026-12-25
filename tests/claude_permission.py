@@ -25,6 +25,18 @@ def fixture(root, mode):
     cursor, amend, note = 0, False, ''
 
     def draw():
+        if mode == 'plan':
+            rows = [
+                (' Ready to code?', "Claude's plan"),
+                (' Would you like to proceed?', 'First line of the preview'),
+                (' ❯ 1. Yes, and use auto mode', 'See the full plan'),
+                ('   2. Yes, manually approve edits', ''),
+                ('   3. Tell Claude what to change', ''),
+                ('      shift+tab to approve with this feedback', ''),
+                (' esc to cancel', ''),
+            ]
+            os.write(1, ('\x1b[2J\x1b[H' + '\r\n'.join(f'{a:<60}│ {b}' for a, b in rows)).encode())
+            return
         out = '\x1b[2J\x1b[H' + '─' * 60 + '\r\n'
         out += ' Bash command\r\n   touch fixture.txt\r\n\r\n Do you want to proceed?\r\n'
         for i, label in enumerate(OPTIONS):
@@ -95,15 +107,19 @@ def run():
                             b'Note on my answer to "Do you want to proceed?": fyi'),
             'click_no': ({'choice': 3, 'note': ''}, b''),
             'escape': ({'choice': 'esc', 'note': ''}, b''),
+            'plan': ({'choice': 'esc', 'note': ''}, b''),
         }
         for mode, (want, extra) in expected.items():
             root = base / mode
             root.mkdir()
             transcript = root / '.claude/projects/fixture/permission-fixture.jsonl'
             transcript.parent.mkdir(parents=True)
-            transcript.write_text(json.dumps({'type': 'assistant', 'message': {'content': [
-                {'type': 'tool_use', 'id': 'bash-fixture', 'name': 'Bash',
-                 'input': {'command': 'touch fixture.txt'}}]}}) + '\n')
+            call = {'type': 'tool_use', 'id': 'bash-fixture', 'name': 'Bash',
+                    'input': {'command': 'touch fixture.txt'}}
+            if mode == 'plan':
+                call.update(name='ExitPlanMode', input={'planFilePath': 'fixture.md',
+                            'plan': '## Test the printer\n\n1. Check the tray.\n2. Verify the last page.'})
+            transcript.write_text(json.dumps({'type': 'assistant', 'message': {'content': [call]}}) + '\n')
             env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'))
             env.pop('DISPLAY', None)
             subprocess.run([str(binary), str(Path(__file__).resolve()), str(root), mode],

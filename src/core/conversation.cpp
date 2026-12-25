@@ -539,6 +539,17 @@ bool Conversation::tool_pending(uint64_t id) const {
          std::find(pending_tools_.begin(), pending_tools_.end(), id) != pending_tools_.end();
 }
 
+std::string_view Conversation::pending_plan() const {
+  if (pending_tools_.empty() || !at_tail()) return {};
+  for (size_t i = events_.size(); i-- > 0;) {
+    const auto& e = events_[i];
+    if (e.kind == EventKind::User || e.kind == EventKind::TurnEnd) break;
+    if (e.kind == EventKind::ToolCall && arena_.view(e.name) == "ExitPlanMode" && tool_pending(e.tool_id))
+      return arena_.view(e.summary);
+  }
+  return {};
+}
+
 const Conversation::AsyncSlot* Conversation::async_slot(uint64_t id) const {
   for (const auto& a : async_)
     if (a.id == id) return &a;

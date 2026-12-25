@@ -51,94 +51,158 @@ std::string claude_activity_line(const Vt& vt) {
   return {};
 }
 
+namespace {
+
+bool plan_heading(std::string_view text) {
+  return text == "Plan" || text == "Plan:" || text.starts_with("Plan ·") ||
+         text.starts_with("Claude's plan") || text.starts_with("Claude’s plan") ||
+         text.starts_with("Here is Claude's plan") || text.starts_with("Here is Claude’s plan") ||
+         text.starts_with("Plan preview") ||
+         text.starts_with("~/.claude/plans/");
+}
+
+// Strip the frame and common padding, preserving indentation within the plan.
+// This is a fallback when the call containing the original markdown hasn't
+// reached the transcript yet. Never open a path taken from terminal output.
+std::string plan_rows(const Vt& vt, int start, int end, int from, int to) {
+  int indent = to;
+  for (int y = start; y < end; ++y) {
+    const auto& row = vt.row(y);
+    const auto line = row_text(row, from, to);
+    const auto v = trim_left(line);
+    if (v.empty()) continue;
+    if (v.starts_with("╌") || v.starts_with("──") || v == "↓" || v.starts_with("ctrl+g ")) {
+      if (indent < to) { end = y; break; }
+      start = y + 1;
+      continue;
+    }
+    if (indent == to) start = y;
+    for (int x = from; x < std::min(int(row.size()), indent); ++x)
+      if (row[x].width && row[x].cp && row[x].cp != U' ') { indent = x; break; }
+  }
+  return indent == to ? std::string() : rows_markdown(vt, start, end, indent, to, to);
+}
+
+}  // namespace
+
 bool parse_permission_prompt(const Vt& vt, PermissionPrompt& out) {
   out = PermissionPrompt{};
-  int bottom = vt.total_rows() - 1;
-  while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
-  if (bottom < 0) return false;
+  int first = std::max(0, vt.total_rows() - vt.height()), bottom = vt.total_rows() - 1;
+  while (bottom >= first && row_is_blank(vt.row(bottom))) --bottom;
+  if (bottom < first) return false;
+  while (first < bottom && row_is_blank(vt.row(first))) ++first;
 
-  // The footer: "Esc to cancel", possibly with "Tab to amend", on one of the
-  // last rows.
+  // A plan may occupy the right side, with the approval at the left. The
+  // next column must never become part of a label or its wrapped text.
   int footer = -1;
-  for (int y = bottom; y >= std::max(0, bottom - 2); y--) {
-    const std::string t = row_text(vt.row(y));
-    if (t.find("Esc to cancel") != std::string::npos) {
+  for (int y = bottom; y >= std::max(first, bottom - 3); --y) {
+    const std::string t = lower_row(vt.row(y));
+    if (t.find("esc to cancel") != std::string::npos) {
       footer = y;
-      out.amend = t.find("Tab to amend") != std::string::npos;
+      out.amend = t.find("tab to amend") != std::string::npos;
+      break;
+    }
+  }
+  const int edge = side_panel_edge(vt, first, bottom + 1, 0);
+  if (edge >= vt.width() / 3 && edge > 0) {
+    for (int y = first; y <= bottom; ++y) {
+      const auto line = row_text(vt.row(y), edge + 1);
+      if (!plan_heading(trim_left(line))) continue;
+      out.plan_text = plan_rows(vt, y + 1, bottom + 1, edge + 1, vt.width());
       break;
     }
   }
   if (footer < 0) return false;
 
+  // A hint below "Tell Claude what to change" is not another choice.
+  int choices_end = footer;
+  while (choices_end > first) {
+    const std::string line = row_text(vt.row(choices_end - 1), 0, edge);
+    auto v = trim_left(line);
+    if (!v.empty() && !v.starts_with("shift+tab to approve") && !v.starts_with("Shift+Tab to approve")) break;
+    --choices_end;
+  }
   std::vector<std::string> options;
-  const int y = read_choices(vt, footer, "\xE2\x9D\xAF", options, out.cursor);  // ❯
-  if (y < 0) return false;
-
-  // The question: what makes this a permission dialog and not some other
-  // numbered menu (the model picker, a resume list).
-  const std::string q(trim_left(row_text(vt.row(y))));
-  if (!(q.starts_with("Do you want") || q.starts_with("Would you like")) || q.back() != '?')
-    return false;
+  const int y = read_choices(vt, choices_end, "❯", options, out.cursor, edge);
+  if (y < first) return false;
+  const std::string q(trim_left(row_text(vt.row(y), 0, edge)));
+  if (!((q.starts_with("Do you want") || q.starts_with("Would you like")) && q.ends_with('?')) &&
+      q != "Ready to code?") return false;
   out.question = q;
   out.options = std::move(options);
-
-  // The heading: rows between the dialog's top rule and the question, down
-  // to the first dashed rule (which opens a file's contents or a plan).
+  out.plan = !out.plan_text.empty() || q == "Ready to code?" ||
+             lower_row(vt.row(footer)).find(".claude/plans/") != std::string::npos;
+  // A solid rule can separate the plan from its choices, so look above
+  // that rule too, stopping at a previous prompt or reply.
+  for (int t = y - 1; t >= first; --t) {
+    const std::string line = row_text(vt.row(t), 0, edge);
+    const auto v = trim_left(line);
+    if (v.starts_with("❯") || v.starts_with("●")) break;
+    if (v == "Ready to code?" || plan_heading(v)) {
+      out.plan = true;
+      if (out.plan_text.empty()) out.plan_text = plan_rows(vt, t + 1, y, 0, edge < 0 ? vt.width() : edge);
+      break;
+    }
+  }
+  if (out.plan) return true;
   int top = y - 1;
-  // The dialog opens under a solid rule; the dashed ones (╌) inside it frame
-  // a file's contents.
-  while (top >= 0 && y - top < 60 &&
-         !(row_lead(vt.row(top)) == U'\u2500' && row_is_chrome(vt.row(top))))
-    top--;
-  for (int t = top + 1; t < y && out.title.size() < 4; t++) {
-    const VtRow& r = vt.row(t);
-    if (row_is_blank(r)) continue;
-    if (row_lead(r) == U'╌') break;  // ╌
-    out.title.emplace_back(trim_left(row_text(r)));
+  while (top >= first && y - top < 60 && row_lead(vt.row(top)) != U'─') --top;
+  for (int t = top + 1; t < y && out.title.size() < 4; ++t) {
+    const auto line = row_text(vt.row(t), 0, edge);
+    const auto v = trim_left(line);
+    if (v.starts_with("╌")) break;
+    if (!v.empty()) out.title.emplace_back(v);
   }
   return true;
 }
 
-int trust_prompt_moves(const Vt& vt) {
+// Keep recognition separate from what can be answered automatically. Newer
+// Claude versions may also ask to trust the home folder or a parent repo.
+static int startup_heading(const Vt& vt, bool include_update) {
+  const int top = std::max(0, vt.total_rows() - vt.height());
   int bottom = vt.total_rows() - 1;
-  while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
+  while (bottom >= top && row_is_blank(vt.row(bottom))) --bottom;
+  if (bottom < top) return -1;
+  const std::string last = lower_row(vt.row(bottom));
+  if (last.find("enter to confirm") == std::string::npos && last.find("esc to cancel") == std::string::npos &&
+      last.find("enter to continue") == std::string::npos) return -1;
+  bool choice = false;
+  for (int y = bottom - 1; y >= std::max(top, bottom - 24); --y) {
+    const std::string t = lower_row(vt.row(y));
+    const auto v = trim_left(t);
+    if (v.starts_with("❯")) choice = true;
+    if (choice && include_update && (v.starts_with("update claude") || v.starts_with("update available"))) return y;
+    if (choice && (v.starts_with("trust this ") || v.starts_with("do you trust ") ||
+                   v.starts_with("quick safety check") || v.find("not trusted") != std::string_view::npos))
+      return y;
+  }
+  return -1;
+}
+
+int trust_prompt_moves(const Vt& vt) {
+  const int heading = startup_heading(vt, false);
+  if (heading < 0) return kNoTrustMove;
+  const auto question = lower_row(vt.row(heading));
+  if (question.find("home folder") != std::string::npos || question.find("repository") != std::string::npos ||
+      question.find("not trusted") != std::string::npos) return kNoTrustMove;
   int cursor = -1, yes = -1, choice = 0;
-  for (int y = std::max(0, bottom - 18); y <= bottom; y++) {
+  for (int y = heading + 1; y < vt.total_rows(); ++y) {
     const std::string t = row_text(vt.row(y));
-    const std::string_view v = trim_left(t);
-    const bool focused = v.starts_with("\xE2\x9D\xAF");  // ❯
-    // A choice row: the cursor, or the two spaces it leaves when elsewhere.
-    const bool is_choice = focused || (t.size() > 3 && t.starts_with(" ") &&
-                                       (v.starts_with("Yes") || v.starts_with("No")));
-    if (!is_choice) continue;
+    auto v = trim_left(t);
+    const bool focused = v.starts_with("❯");
+    if (focused) v = trim_left(v.substr(3));
+    if (v.size() >= 3 && v[0] >= '1' && v[0] <= '9' && v[1] == '.') v = trim_left(v.substr(2));
+    if (!focused && !v.starts_with("Yes") && !v.starts_with("No")) continue;
     if (focused) cursor = choice;
-    if (v.find("Yes, I trust") != std::string_view::npos) yes = choice;
-    choice++;
+    if (v == "Yes, I trust this folder") yes = choice;
+    ++choice;
   }
   if (cursor < 0 || yes < 0) return kNoTrustMove;
   return yes - cursor;
 }
 
-bool screen_is_trust_prompt(const Vt& vt) {
-  int bottom = vt.total_rows() - 1;
-  while (bottom >= 0 && row_is_blank(vt.row(bottom))) bottom--;
-  std::string text;
-  for (int y = std::max(0, bottom - 18); y <= bottom; y++) {
-    for (const Cell& c : vt.row(y)) {
-      if (c.width == 0) continue;
-      text.push_back(c.cp >= 0x20 && c.cp < 0x7f ? char(c.cp) : ' ');
-    }
-    text.push_back(' ');
-  }
-  const bool q = text.find("trust this folder") != std::string::npos ||
-                 text.find("Quick safety check") != std::string::npos;
-  // Its key line is the screen's last: a resumed chat reprints old messages,
-  // and one may quote the dialog.
-  const std::string last = row_text(vt.row(std::max(0, bottom)));
-  const bool confirm = last.find("Enter to confirm") != std::string::npos ||
-                       last.find("Esc to cancel") != std::string::npos;
-  return q && confirm;
-}
+bool screen_is_trust_prompt(const Vt& vt) { return startup_heading(vt, false) >= 0; }
+bool ClaudeAdapter::startup_prompt(const Vt& vt) const { return startup_heading(vt, true) >= 0; }
 
 bool parse_btw_panel(const Vt& vt, BtwPanel& out) {
   out = BtwPanel{};

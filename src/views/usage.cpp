@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -42,7 +43,8 @@ std::string ago(int64_t sec) {
   char b[24];
   if (d < 60) snprintf(b, sizeof b, "%llds ago", (long long)d);
   else if (d < 3600) snprintf(b, sizeof b, "%lldm ago", (long long)(d / 60));
-  else snprintf(b, sizeof b, "%lldh ago", (long long)(d / 3600));
+  else if (d < 86400) snprintf(b, sizeof b, "%lldh ago", (long long)(d / 3600));
+  else snprintf(b, sizeof b, "%lldd ago", (long long)(d / 86400));
   return b;
 }
 
@@ -54,8 +56,9 @@ std::string reset_in(int64_t when) {
     snprintf(b, sizeof b, "%lldd %lldh", (long long)(d / 86400), (long long)((d % 86400) / 3600));
   else if (d >= 3600)
     snprintf(b, sizeof b, "%lldh %lldm", (long long)(d / 3600), (long long)((d % 3600) / 60));
-  else
+  else if (d >= 60)
     snprintf(b, sizeof b, "%lldm", (long long)(d / 60));
+  else return "<1m";
   return b;
 }
 
@@ -81,17 +84,22 @@ std::string pad_left(const std::string& s, int w) {
 }
 
 // A table row: name on the left, then fixed right-aligned numeric columns.
-std::string row(const std::string& name, int name_w, const std::string* sessions,
+std::string row(const std::string& name, int width, const std::string& sessions,
                 const std::string& cost, const std::string& prompt,
                 const std::string& output, const std::string& cached) {
+  const int gap = width >= 64 ? 2 : 1;
+  const int num = width >= 64 ? 9 : 7;
+  std::string cells;
+  auto cell = [&](const std::string& s, int n) { cells += std::string(gap, ' ') + pad_left(s, n); };
+  if (!sessions.empty() && width >= 50) cell(sessions, 8);
+  if (!cost.empty() && width >= 34) cell(cost, 9);
+  cell(prompt, num);
+  cell(output, num);
+  if (width >= 40) cell(cached, 6);
+  const int name_w = std::max(1, width - text::str_width(cells));
   std::string out = trunc(name, name_w);
-  out += std::string(size_t(std::max(0, name_w - int(text::str_width(out)))), ' ');
-  if (sessions) out += "  " + pad_left(*sessions, 8);
-  out += "  " + pad_left(cost, 9);
-  out += "  " + pad_left(prompt, 9);
-  out += "  " + pad_left(output, 9);
-  out += "  " + pad_left(cached, 7);
-  return out;
+  out += std::string(size_t(std::max(0, name_w - text::str_width(out))), ' ');
+  return out + cells;
 }
 
 struct Group {
@@ -130,17 +138,19 @@ class UsageView final : public Pane {
     const auto& es = index_.entries();
     UsageStat total;
     std::vector<Group> projects, models;
-    const UsageEntry* quota = nullptr;
+    std::vector<PlanLimit> limits;
+    for (const Adapter* a : all_adapters()) a->plan_limits(limits);
     const int64_t now = int64_t(time(nullptr));
     // What the sidebar selects: every folder, one, or one chat in it. The
     // rate limit is the account's, whichever chat reported it.
     const App::ViewFilter f = app_->view_filter();
     int counted = 0;
     for (const auto& e : es) {
-      if (e.has_quota && e.quota_resets_at > now &&
-          (!quota || e.quota_resets_at > quota->quota_resets_at))
-        quota = &e;
-      if (!app_->in_filter(e.project, e.path)) continue;
+      for (const auto& l : e.limits) update_limit(limits, l);
+      if (f.project && e.project != f.project->name) continue;
+      if (!f.chat_path.empty()) {
+        if (e.path != f.chat_path) continue;
+      } else if (f.sub && !sub_within(e.sub, f.sub->name)) continue;
       counted++;
       total.add(e.stat);
       add_group(projects, e.project.empty() ? "(unknown)" : e.project, e.stat);
@@ -149,51 +159,45 @@ class UsageView final : public Pane {
         if (m.stat.prompt_tokens() + m.stat.output > 0 || m.stat.cost_usd > 0)
           add_group(models, m.model, m.stat);
     }
-    // The account's rolling limit comes from the newest still-open window: a
-    // stored session can carry a record whose window already reset, and
-    // "0%, resets now" would be worse than showing nothing.
     sort_groups(projects);
     sort_groups(models);
 
-    int y = 0;
-    int hx = p.text(1, y, "Usage", Style{th.text, th.bg, attr::kBold}) + 3;
-    hx += p.text_clipped(hx, y, f.label, Style{th.accent, th.bg}, std::max(0, p.width() - hx - 12));
-    const std::string state =
-        index_.complete()
-            ? (index_.total() == 0 ? "no sessions" : ago(last_complete_))
-            : "scanning " + std::to_string(index_.done()) + "/" + std::to_string(index_.total());
-    p.text_clipped(hx + 3, y, state, Style{th.dim, th.bg}, std::max(0, p.width() - hx - 4));
-    y++;
-    p.hline(1, y, std::max(0, p.width() - 2), U'─', Style{th.border, th.bg});
-    y += 1;
+    const int w = p.width();
+    const std::string key = w >= 38 ? "r Refresh" : "r";
+    std::string state = index_.complete()
+        ? (w >= 56 ? "Files checked " : "Checked ") + ago(index_.last_complete())
+        : "Checking " + std::to_string(index_.done()) + "/" + std::to_string(index_.total());
+    if (int(state.size() + key.size()) + 12 > w)
+      state = index_.complete() ? ago(index_.last_complete()) : "Checking";
+    refresh_x_ = std::max(1, w - 1 - int(key.size()));
+    p.text(refresh_x_, 0, key, Style{th.accent, th.bg});
+    const int right = refresh_x_ - int(state.size()) - 2;
+    if (right >= 8) p.text(right, 0, state, Style{th.dim, th.bg});
+    p.text_clipped(1, 0, f.label, Style{th.text, th.bg, attr::kBold}, std::max(0, right - 3));
+    p.hline(1, 1, std::max(0, w - 2), U'─', Style{th.border, th.bg});
 
-    // The accounts' limits: claude's as its status line last saw them, and
-    // codex's from its newest window. One whose window has started over since
-    // is not shown: what it holds now nobody has reported.
-    std::vector<PlanLimit> limits;
-    for (const Adapter* a : all_adapters()) a->plan_limits(limits);
-    if (quota)
-      limits.push_back(PlanLimit{quota->agent, window_name(quota->quota_window_minutes), quota->quota_used_pct,
-                                 quota->quota_resets_at, quota->mtime});
+    // Expired percentages are unknown until the agent reports another window.
     std::erase_if(limits, [&](const PlanLimit& l) { return l.resets_at <= now; });
-    y = render_limits(p, th, y, limits);
+    int y = render_limits(p, th, 2, limits);
 
-    if (y < p.height()) {
-      char line[192];
-      snprintf(line, sizeof line, "total    %s   ·   %s in / %s out   ·   %s cached   ·   %d sessions",
-               money(total).c_str(), tok(total.prompt_tokens()).c_str(),
-               tok(total.output).c_str(), pct(total.cached_pct()).c_str(), counted);
-      p.text_clipped(1, y, line, Style{th.text, th.bg, attr::kBold}, std::max(0, p.width() - 2));
-      y++;
+    if (y < p.height() && counted > 0) {
+      const std::string summary = (total.has_cost ? money(total) + "  ·  " : "") +
+          tok(total.prompt_tokens()) + " in / " + tok(total.output) + " out";
+      const std::string detail = pct(total.cached_pct()) + " cached  ·  " +
+          std::to_string(counted) + (counted == 1 ? " session" : " sessions");
+      const std::string line = summary + "  ·  " + detail;
+      const bool wrap = text::str_width(line) > w - 2;
+      p.text_clipped(1, y++, wrap ? summary : line, Style{th.text, th.bg, attr::kBold}, std::max(0, w - 2));
+      if (wrap && y < p.height())
+        p.text_clipped(1, y++, detail, Style{th.text, th.bg}, std::max(0, w - 2));
+      if (p.height() - y > 8) ++y;
     }
-
-    const int name_w = std::max(10, p.width() - 2 - 2 - (8 + 9 + 9 + 9 + 7) - 5 * 2);
-    y = render_table(p, th, y, projects, name_w, true, "project");
-    y = render_table(p, th, y, models, name_w, false, "model");
+    y = render_table(p, th, y, projects, true, "project");
+    y = render_table(p, th, y, models, false, "model");
 
     if (projects.empty() && index_.complete())
       p.text(1, std::min(y + 1, p.height() - 1),
-             es.empty() ? "no usage found — start an agent, or press r to rescan"
+             es.empty() ? "no usage found — start an agent, or press r to refresh"
                         : "no usage in " + f.label + " — pick another folder or chat on the left",
              Style{th.dim, th.bg});
   }
@@ -203,85 +207,94 @@ class UsageView final : public Pane {
     return false;
   }
 
+  bool on_mouse(const MouseEvent& m, Point at) override {
+    if (m.kind != MouseKind::Press || m.button != MouseButton::Left || at.y != 0 || at.x < refresh_x_)
+      return false;
+    rescan();
+    return true;
+  }
+
   std::vector<MenuItem> context_menu(Point) override {
-    return {MenuItem{"Rescan usage now", "rescan"}};
+    return {MenuItem{"Refresh usage", "rescan"}};
   }
   void on_action(const std::string& a) override {
     if (a == "rescan") rescan();
   }
 
  private:
-  // A pass is restarted every few seconds. start() drops the job list and fills
-  // the visible entries from the mtime cache, so a refresh after nothing moved
-  // is a stat() per session; only files the agents changed are read again.
+  // Check on entry and while visible. A manual refresh also discovers
+  // sessions started outside mico. Do not cancel an in-flight read.
+  using Clock = std::chrono::steady_clock;
   void poll() {
-    const int64_t now = int64_t(time(nullptr));
-    if (index_.complete()) {
-      if (now < next_pass_) return;
-      index_.start(app_->store().projects());
-      next_pass_ = now + kRefreshSeconds;
-      if (index_.complete()) { last_complete_ = now; return; }  // all cached
+    if (!index_.complete()) return;
+    if (Clock::now() < next_pass_ && store_version_ == app_->store().version()) return;
+    std::vector<UsageIndex::Source> live;
+    for (const auto* s : app_->live_sessions()) {
+      if (s->transcript().empty()) continue;
+      if (const auto* p = app_->store().project_for(s->cwd()))
+        live.push_back({s->transcript(), s->agent(), s->cwd(), p->name, app_->live_sub(*s)});
     }
-    // The first frame gets a larger slice: opening the tab should show real
-    // numbers, not an empty "scanning 0/N". After that a frame's worth keeps
-    // the UI responsive while the rest of the pass lands.
-    if (index_.step(index_.done() == 0 ? 300 : App::kIndexSliceMs)) last_complete_ = now;
+    store_version_ = app_->store().version();
+    next_pass_ = Clock::now() + std::chrono::seconds(4);
+    index_.start(app_->store().projects(), live);
+    // Let small updates land on this frame. Workspace collects the rest.
+    index_.step(index_.last_complete() ? 2 : 12);
   }
 
   void rescan() {
-    index_.start(app_->store().projects());
-    next_pass_ = int64_t(time(nullptr)) + kRefreshSeconds;
-    if (index_.complete()) last_complete_ = int64_t(time(nullptr));
+    app_->store().scan();
+    next_pass_ = {};
+    poll();
   }
 
-  // One row per limit: the agent and the window it spans, a bar, how much
-  // is used, when it starts over, and how old the reading is once that
-  // matters (claude's comes with its requests: none lately, none newer).
+  // Keep the age of the agent's reading visible even in a narrow pane.
+  // Refreshing local files does not refresh the account at the provider.
   int render_limits(Painter& p, const Theme& th, int y, const std::vector<PlanLimit>& limits) {
     if (limits.empty()) return y;
-    int agent_w = 0, window_w = 0;
-    for (const auto& l : limits) {
-      agent_w = std::max(agent_w, text::str_width(l.agent));
-      window_w = std::max(window_w, text::str_width(l.window));
-    }
-    const int bar_w = std::min(24, std::max(8, p.width() / 4));
+    const int w = p.width();
     const int64_t now = int64_t(time(nullptr));
+    const int left = w >= 56 ? 17 : 12;
+    const int age_w = w >= 75 ? 17 : 8;
+    const int reset_w = w >= 60 ? 17 : 13;
+    const int bar_w = std::min(24, w - 1 - age_w - left - 12 - reset_w);
     for (const auto& l : limits) {
       if (y >= p.height()) return y;
-      const double frac = std::clamp(l.used_pct / 100.0, 0.0, 1.0);
-      const int filled = int(frac * bar_w + 0.5);
+      const int64_t at = l.as_of_ms / 1000;
+      const bool old = now - at >= 600;
+      const std::string age = (w >= 75 ? "reported " : "") + ago(at);
+      const std::string window = w >= 56 ? l.window :
+          l.window == "5 hours" ? "5h" : l.window == "week" ? "7d" : l.window;
+      const std::string reset = (w >= 60 ? "resets in " : "reset ") + reset_in(l.resets_at);
+      const int age_x = w - 1 - int(age.size());
       p.text(1, y, l.agent, Style{th.accent, th.bg, attr::kBold});
-      int x = 1 + agent_w + 2;
-      p.text(x, y, l.window, Style{th.dim, th.bg});
-      x += window_w + 2;
-      for (int i = 0; i < bar_w; i++)
-        p.put(x + i, y, i < filled ? U'█' : U'░',
-              Style{i < filled ? (frac > 0.85 ? th.err : th.accent) : th.border, th.bg});
-      x += bar_w + 2;
+      p.text_clipped(8, y, window, Style{th.dim, th.bg}, left - 9);
+      int x = left;
+      if (bar_w >= 5) {
+        const double frac = std::clamp(l.used_pct / 100.0, 0.0, 1.0);
+        const int filled = int(frac * bar_w + 0.5);
+        for (int i = 0; i < bar_w; i++)
+          p.put(x + i, y, i < filled ? U'█' : U'░',
+                Style{i < filled ? (frac > 0.85 ? th.err : th.accent) : th.border, th.bg});
+        x += bar_w + 2;
+      }
       char buf[40];
       snprintf(buf, sizeof buf, "%5.1f%%", l.used_pct);
       x += p.text(x, y, buf, Style{th.text, th.bg, attr::kBold}) + 2;
-      std::string when = "resets in " + reset_in(l.resets_at);
-      if (now - l.as_of >= 600) when += " \xC2\xB7 as of " + ago(l.as_of);
-      p.text_clipped(x, y, when, Style{th.dim, th.bg}, std::max(0, p.width() - x - 1));
-      y++;
+      if (x + int(reset.size()) < age_x)
+        p.text(x, y, reset, Style{th.dim, th.bg});
+      if (age_x >= x - 1)
+        p.text(age_x, y, age, Style{old ? th.warn : th.dim, th.bg});
+      ++y;
     }
     return y + 1;
   }
 
-  // A codex window, by its length.
-  static std::string window_name(int64_t minutes) {
-    if (minutes == 10080) return "week";
-    if (minutes > 0 && minutes % 1440 == 0) return std::to_string(minutes / 1440) + " days";
-    if (minutes > 0 && minutes % 60 == 0) return std::to_string(minutes / 60) + " hours";
-    return minutes > 0 ? std::to_string(minutes) + " minutes" : "window";
-  }
-
   int render_table(Painter& p, const Theme& th, int y, const std::vector<Group>& gs,
-                   int name_w, bool with_sessions, const char* label) {
+                   bool with_sessions, const char* label) {
     if (gs.empty() || y + 1 >= p.height()) return y;
-    const std::string sessions = with_sessions ? "sessions" : std::string();
-    p.text_clipped(1, y, row(label, name_w, with_sessions ? &sessions : nullptr, "cost",
+    const int width = p.width() - 2;
+    const bool show_cost = gs.front().stat.has_cost;  // priced rows sort first
+    p.text_clipped(1, y, row(label, width, with_sessions ? "sessions" : "", show_cost ? "cost" : "",
                              "in", "out", "cached"),
                    Style{th.dim, th.bg, attr::kBold}, std::max(0, p.width() - 2));
     y++;
@@ -289,7 +302,7 @@ class UsageView final : public Pane {
       if (y >= p.height()) break;
       std::string sc = with_sessions ? std::to_string(g.sessions) : std::string();
       p.text_clipped(1, y,
-                     row(g.name, name_w, with_sessions ? &sc : nullptr, money(g.stat),
+                     row(g.name, width, sc, show_cost ? money(g.stat) : "",
                          tok(g.stat.prompt_tokens()), tok(g.stat.output),
                          pct(g.stat.cached_pct())),
                      Style{th.text, th.bg}, std::max(0, p.width() - 2));
@@ -298,10 +311,10 @@ class UsageView final : public Pane {
     return y + 1;
   }
 
-  static constexpr int kRefreshSeconds = 4;
   UsageIndex& index_;
-  int64_t next_pass_ = 0;
-  int64_t last_complete_ = 0;
+  Clock::time_point next_pass_{};
+  uint64_t store_version_ = 0;
+  int refresh_x_ = 0;
 };
 
 }  // namespace

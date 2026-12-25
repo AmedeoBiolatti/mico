@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'build/mico').resolve())
@@ -79,9 +80,13 @@ with tempfile.TemporaryDirectory(prefix='mico-daemon-reset-') as directory:
         if pid == 0:
             os.chdir(work)
             os.execve(binary, [binary, 'reset'], env)
+        os.set_blocking(fd, False)  # let the detach deadline run on a quiet terminal
         return pid, fd
 
     def finish(pid, fd):
+        # The daemon can log the reload before the client enters raw mode.
+        # TCSAFLUSH would discard a detach key sent during that interval.
+        wait_for('the attached terminal', lambda: not (termios.tcgetattr(fd)[3] & termios.ICANON), 5)
         try:
             os.write(fd, b'q')  # detach
         except OSError:

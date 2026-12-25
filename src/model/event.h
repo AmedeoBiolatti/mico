@@ -68,7 +68,7 @@ enum class EventKind : uint8_t {
 // rather than from agent-specific JSON.
 struct Event {
   Str text;      // message body / result payload
-  Str name;      // tool name
+  Str name;      // tool name, or background task id linking a result to its final TaskStatus
   Str summary;   // one-line argument preview, e.g. the bash command
   Str detail;    // expanded payload: a diff for edit-shaped tool calls
   uint64_t tool_id = 0;  // hash of the call id; links a result to its call

@@ -14,6 +14,8 @@ class ToolSink {
   // A call, timed by the result that answers it. `offset` is where its
   // transcript line starts; times are unix milliseconds.
   virtual void call(std::string id, int64_t at_ms, uint64_t offset, std::string tool, std::string command) = 0;
+  // The result of this command will arrive later under a task id.
+  virtual void background(const std::string& id, const std::string& task) {}
   // Whether what a call printed is wanted: the result answering call `id`,
   // or a run of `command`. Reading a result's text costs, and almost none is
   // ever wanted, so an adapter asks before it decodes one.

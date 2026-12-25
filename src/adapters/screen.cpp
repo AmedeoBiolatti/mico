@@ -158,9 +158,11 @@ std::string reported_state(const Vt& vt, std::string* kind) {
 }
 
 // A row as UTF-8 with the trailing blanks dropped.
-std::string row_text(const VtRow& r) {
+std::string row_text(const VtRow& r, int from, int to) {
   std::string out;
-  for (const Cell& c : r) {
+  const int end = to < 0 ? int(r.size()) : std::min(int(r.size()), to);
+  for (int x = from; x < end; x++) {
+    const Cell& c = r[size_t(x)];
     if (c.width == 0) continue;
     text::encode(c.cp ? c.cp : U' ', out);
   }
@@ -168,9 +170,43 @@ std::string row_text(const VtRow& r) {
   return out;
 }
 
-std::string_view trim_left(std::string_view s) {
-  while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+std::string lower_row(const VtRow& r) {
+  std::string s = row_text(r);
+  for (char& c : s)
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
   return s;
+}
+
+std::string_view trim_left(std::string_view s) {
+  // Claude draws a non-breaking space just after the prompt cursor.
+  while (s.starts_with(' ') || s.starts_with("\xc2\xa0")) s.remove_prefix(s.front() == ' ' ? 1 : 2);
+  return s;
+}
+
+std::string screen_notice(const Vt& vt) {
+  const int top = std::max(0, vt.total_rows() - vt.height());
+  int bottom = vt.total_rows() - 1;
+  while (bottom >= top && row_is_blank(vt.row(bottom))) --bottom;
+  bool box = false;
+  for (int y = bottom; y >= std::max(top, bottom - 10); --y) {
+    const auto& row = vt.row(y);
+    const auto lead = row_lead(row);
+    if (row_is_committed_bullet(row) || lead == U'•') break;
+    if (lead == U'❯' || lead == U'›') {
+      if (box) break;
+      box = true;
+      continue;
+    }
+    // Above the box, require a warning marker. A reply can quote the
+    // exact wording of a notice.
+    if (!lead || (box && lead != U'⚠' && lead != U'!' && lead != U'▎')) continue;
+    const std::string line = lower_row(row);
+    if (line.find("not trusted") != std::string::npos || line.find("update available") != std::string::npos ||
+        line.find("update codex") != std::string::npos || line.find("update claude") != std::string::npos ||
+        line.find("untrusted") != std::string::npos)
+      return std::string(trim_left(row_text(row)));
+  }
+  return {};
 }
 
 // Upwards from a dialog's footer: its choices, each "N. label" (the focused
@@ -179,7 +215,7 @@ std::string_view trim_left(std::string_view s) {
 // row above the choices, or -1 when they are not one numbered menu of two or
 // more; `focus` is the choice the cursor is on.
 int read_choices(const Vt& vt, int footer, std::string_view cursor, std::vector<std::string>& options,
-                        int& focus) {
+                 int& focus, int to) {
   options.clear();
   focus = 0;
   std::vector<int> numbers;
@@ -187,18 +223,20 @@ int read_choices(const Vt& vt, int footer, std::string_view cursor, std::vector<
   int y = footer - 1;
   for (; y >= std::max(0, footer - 30); y--) {
     const VtRow& r = vt.row(y);
-    if (row_is_blank(r)) continue;
-    const std::string t = row_text(r);
+    const std::string t = row_text(r, 0, to);
+    if (t.empty()) continue;
     std::string_view v = trim_left(t);
     bool focused = false;
     if (v.starts_with(cursor)) {
       focused = true;
       v = trim_left(v.substr(cursor.size()));
     }
+    if (v.empty()) continue;
     size_t digits = 0;
     while (digits < v.size() && v[digits] >= '0' && v[digits] <= '9') digits++;
     if (digits > 0 && digits + 1 < v.size() && v[digits] == '.' && v[digits + 1] == ' ') {
       std::string label(trim_left(v.substr(digits + 2)));
+      if (label.empty()) return -1;
       // A path or a hyphenated word wraps at its '/' or '-', not at a space.
       if (!wrapped.empty())
         label += (label.back() == '-' || label.back() == '/' ? "" : " ") + wrapped;

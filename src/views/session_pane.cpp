@@ -96,14 +96,13 @@ class SessionPane final : public Pane {
   // only view. F2 switches planes only for supported agents.
   View effective_view() const {
     if (!s_->adapter()) return View::Raw;
+    // A resumed or already-used chat can still receive a blocking dialog.
+    // Keep the user's view preference for when the dialog is dismissed.
+    if (s_->startup_prompt() || (agent_picker_ && (s_->answer_sending() || s_->command_blocked()))) return View::Raw;
     if (view_chosen_) return view_;
     // An exited session put its reason on its own screen; a session waiting on
     // a startup prompt (a trust dialog) needs that screen to be answerable.
     if (s_->exited() && s_->transcript().empty()) return View::Raw;
-    // Only a recognisable startup trust dialog may choose the terminal for
-    // us. Ordinary prompt cursors and quoted questions also match needs_input;
-    // using that heuristic here made sending a message switch views.
-    if (s_->starting() && s_->driver().startup_prompt(s_->vt())) return View::Raw;
     return View::Chat;
   }
   bool showing_raw() const { return effective_view() == View::Raw; }
@@ -141,6 +140,7 @@ class SessionPane final : public Pane {
     // only when the pane changes. Switching views must never resize it: both
     // agents render inline, so a resize repaints and rewrites scrollback.
     s_->set_geometry(p.width(), p.height());
+    if (!s_->answer_sending() && !s_->command_blocked()) agent_picker_ = false;
 
     // The chat plane is polled while chat is painted, and also whenever the
     // agent has stopped on a prompt: a model question is only visible once its
@@ -155,6 +155,11 @@ class SessionPane final : public Pane {
     const bool working = s_->busy() && !chat_.has_pending_question() && !s_->answer_sending();
     if (!working) activity_since_.reset();
     chat_.seed_agent(s_->adapter());
+    if (!pending_choice_.first.empty() && !s_->answer_sending()) {
+      if (s_->command_failed()) app_->set_status("Setting unconfirmed · F2 to check the terminal");
+      else choose_state(pending_choice_.first, pending_choice_.second);
+      pending_choice_ = {};
+    }
     // A choice made before the transcript reported the setting: opening the
     // transcript starts the chat's state over, so it is put back until the
     // agent writes its own.
@@ -188,7 +193,7 @@ class SessionPane final : public Pane {
     if (answering_question_ && s_->answer_sending() && !chat_.has_pending_question())
       s_->cancel_answer();
     refresh_permission();
-    refresh_btw();
+    refresh_side_panel();
     // Notes that never went out, because their answer did not land, come
     // back to the box rather than vanish.
     if (s_->answer_failed()) {
@@ -261,7 +266,7 @@ class SessionPane final : public Pane {
     chat_.set_activity_bar(act_h > 0);
     int ch = std::max(1, p.height() - footer_rows - act_h - body_top_);
     Painter body = p.sub(Rect{0, body_top_, p.width(), ch});
-    if (s_->transcript().empty() && !s_->sent_unlinked().empty() && !s_->exited()) {
+    if (s_->transcript().empty() && (!s_->sent_unlinked().empty() || chat_.aside_shown()) && !s_->exited()) {
       // Sent, and the agent's transcript not written yet: what was sent and
       // the reply as it is written.
       chat_.render(body, th, app_->filters());
@@ -420,14 +425,17 @@ class SessionPane final : public Pane {
   // Claude answers "/btw …" in a panel of its own that never reaches the
   // transcript. New side answers open the shared Work panel; the main
   // transcript keeps its own scroll position and draft.
-  void refresh_btw() {
+  void refresh_side_panel() {
     btw_live_ = s_->spawned() && !s_->exited() && !perm_live_ &&
                 screen_side_panel();
-    if (!btw_live_) {
-      if (chat_.aside_shown()) chat_.set_aside({}, {}, {});
-      return;
+    std::string_view plan;
+    if (!btw_live_ && !s_->exited() && !showing_raw() && !chat_.has_pending_question()) {
+      if (perm_.plan || !perm_.plan_text.empty() || (!perm_live_ && s_->needs_input()))
+        plan = chat_.conversation().pending_plan();
+      if (plan.empty()) plan = perm_.plan_text;
     }
-    if (chat_.aside_shown()) chat_.set_aside({}, {}, {});
+    if (!plan.empty()) chat_.set_aside("Claude’s plan", plan, {});
+    else if (chat_.aside_shown()) chat_.set_aside({}, {}, {});
   }
 
   bool permission_takes_note(int i) const { return mico::permission_takes_note(perm_, i); }
@@ -486,6 +494,9 @@ class SessionPane final : public Pane {
     const Theme& th = app_->theme();
     const auto status = s_->status();
     const std::string state = s_->exited() ? "Stopped" : !s_->spawned() ? "Starting"
+                            : s_->startup_prompt() ? "Agent prompt · terminal"
+                            : s_->command_blocked() ? "Finish setting · F2 terminal"
+                            : s_->answer_sending() && !pending_choice_.first.empty() ? "Changing setting…"
                             : (s_->message_sending() || s_->answer_sending()) && !s_->takes_input()
                                 ? "Starting…"
                             : s_->answer_sending() ? "Sending answers…"
@@ -700,9 +711,34 @@ class SessionPane final : public Pane {
     }
   }
 
+  bool open_agent_picker(const std::string& command) {
+    if (!s_->send_answer({command, "\r"}, true)) {
+      app_->set_status("Agent input busy · F2 to check the terminal");
+      return false;
+    }
+    // Keep the chat's draft and view preference. The terminal is needed
+    // only until the agent has its empty box back.
+    if (s_->agent() == "claude" || s_->agent() == "codex") agent_picker_ = true;
+    else {
+      view_ = View::Raw;
+      view_chosen_ = true;
+    }
+    raw_scroll_ = 0;
+    return true;
+  }
+
   // Sends the prompt now. While the agent works that is steering: claude
   // takes it at its next tool call, codex at once.
   bool send_prompt() {
+    if (s_->command_blocked()) {
+      app_->set_status("Finish the setting in the terminal with F2. Your draft is here.");
+      return false;
+    }
+    // Completing a bare /model from the slash menu adds a trailing space.
+    // Give it the same paced delivery and visible picker as the model chip.
+    if (!btw_live_ && (prompt_.text() == "/model" || prompt_.text() == "/model ") &&
+        s_->driver().chip_control("model").picker == "/model")
+      return open_agent_picker("/model");
     // "/btw …" goes to the chat's side thread, the same one as the Work
     // panel's: answered beside the chat, never in it.
     if (Workspace::side_thread(*s_) && prompt_.text().starts_with("/btw ") && prompt_.parts().size() == 1) {
@@ -819,7 +855,8 @@ class SessionPane final : public Pane {
       return true;
     }
     if (work_open_ && work_focus_ && !showing_raw() && work_key(k)) return true;
-    if (s_->answer_sending()) {
+    if (s_->answer_sending() && !s_->startup_prompt() &&
+        (pending_choice_.first.empty() || showing_raw() || k.key == Key::Escape)) {
       if (k.key == Key::Escape) {
         s_->cancel_answer();
         s_->pty().write("\x1b");
@@ -1289,7 +1326,7 @@ class SessionPane final : public Pane {
       return;
     }
     if (handle_outline_action(app_, this, chat_, a)) return;
-    if (s_->answer_sending() && a.starts_with("chip")) {
+    if ((s_->answer_sending() || s_->startup_prompt() || s_->command_blocked()) && a.starts_with("chip")) {
       app_->set_status("wait for answer delivery before changing agent settings");
       return;
     }
@@ -1301,12 +1338,15 @@ class SessionPane final : public Pane {
       return;
     }
     if (a.starts_with("chipmode:") || a.starts_with("chipsteps:") || a.starts_with("chipset:")) {
-      // A value chosen from the chip menu: sent to the agent, and the chip
-      // updated now — the agent writes the change into its transcript only on
-      // its next turn.
+      // Wait until the picker has actually closed before changing the chip.
       std::string key, val;
       if (apply_chip_choice(*s_, a, &key, &val) != ChipApplied::Done) {
-        app_->set_status("busy; try again in a moment");
+        app_->set_status("Agent input busy · F2 to check the terminal");
+        return;
+      }
+      if (s_->answer_sending()) {
+        pending_choice_ = {key, val};
+        app_->set_status("Changing " + (key.empty() ? std::string("setting") : key) + "…");
         return;
       }
       if (!key.empty()) choose_state(key, val);
@@ -1314,24 +1354,11 @@ class SessionPane final : public Pane {
         app_->set_status(val == "acceptEdits" ? "mode: accept edits"
                          : val == "plan"      ? "mode: plan"
                                               : "mode: default");
-      else if (a.starts_with("chipset:"))
-        app_->set_status("set " + a.substr(9));
-      else
-        app_->set_status("set " + key + " " + val);
       return;
     }
     if (a.rfind("chipcmd:", 0) == 0) {
       // Open the agent's own picker for a chip mico does not enumerate.
-      const std::string cmd = a.substr(8);
-      // Let its command completion settle before Enter. A single PTY read
-      // containing both can be treated as pasted text by the agent's TUI.
-      if (!s_->send_answer({cmd, "\r"}, true)) {
-        app_->set_status("busy; try again in a moment");
-        return;
-      }
-      view_ = View::Raw;
-      view_chosen_ = true;
-      app_->set_status("opened " + cmd);
+      open_agent_picker(a.substr(8));
       return;
     }
     if (a == "fork_self") {
@@ -1702,11 +1729,13 @@ class SessionPane final : public Pane {
 
   void toggle_view() {
     if (!s_->adapter()) return;
+    const bool was_raw = showing_raw();
+    agent_picker_ = false;
     if (s_->answer_sending()) {
       s_->cancel_answer();
       app_->set_status("finish answering in the terminal");
     }
-    view_ = effective_view() == View::Raw ? View::Chat : View::Raw;
+    view_ = was_raw ? View::Chat : View::Raw;
     view_chosen_ = true;
     if (view_ == View::Chat) chat_.to_bottom();
     else raw_scroll_ = 0;  // raw snaps to live tail; chat keeps its position
@@ -1728,7 +1757,15 @@ class SessionPane final : public Pane {
   void render_activity(Painter p, const Theme& th, bool working) {
     // Idle, the row is held so the chat does not jump when work starts, but it
     // is drawn as part of the chat: a tinted empty band reads as a dead strip.
-    if (!working) { p.clear(Style{th.text, th.panel}); return; }
+    if (!working) {
+      p.clear(Style{th.text, th.panel});
+      if (s_->vt().generation() != notice_gen_) {
+        notice_gen_ = s_->vt().generation();
+        notice_ = screen_notice(s_->vt());
+      }
+      if (!notice_.empty()) p.text_clipped(1, 0, notice_, Style{th.attention, th.panel}, p.width() - 1);
+      return;
+    }
     p.clear(Style{th.text, th.strip_bg});
     std::string action = "Thinking\xE2\x80\xA6";
     std::string_view name, summary;
@@ -1992,9 +2029,11 @@ class SessionPane final : public Pane {
   // Preference, not what is shown: effective_view() resolves the fallback.
   View view_ = View::Chat;
   bool view_chosen_ = false;
+  bool agent_picker_ = false;
   ChatRenderer chat_;
   // What the user set from a state chip, shown at once; see render_main.
   std::vector<std::pair<std::string, std::string>> chosen_;
+  std::pair<std::string, std::string> pending_choice_;
   void choose_state(std::string_view key, std::string_view val) {
     chat_.set_state(key, val);
     std::erase_if(chosen_, [&](const auto& c) { return c.first == key; });
@@ -2015,6 +2054,8 @@ class SessionPane final : public Pane {
   // rather than every frame: the dialogs, the side panel, the reply being
   // written, the live rows, compaction.
   mutable uint64_t live_gen_ = UINT64_MAX, compact_gen_ = UINT64_MAX;
+  uint64_t notice_gen_ = UINT64_MAX;
+  std::string notice_;
   mutable bool compacting_ = false;
   uint64_t perm_gen_ = UINT64_MAX, btw_gen_ = UINT64_MAX, draft_gen_ = UINT64_MAX, thinking_gen_ = UINT64_MAX;
   bool perm_seen_ = false, btw_seen_ = false;

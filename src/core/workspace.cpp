@@ -661,7 +661,7 @@ unsigned Workspace::service(bool usage_wanted) {
     changed |= kActivity;
   }
   if (usage_wanted && !usage_.complete()) {
-    usage_.step(kIndexSliceMs);
+    usage_.step(0);
     changed |= kUsage;
   }
   return changed;

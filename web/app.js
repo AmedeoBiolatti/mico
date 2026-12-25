@@ -1606,7 +1606,7 @@ function renderPermission(a) {
   const p = a && a.permission;
   if (!p) { box.hidden = true; permSig = ""; box.replaceChildren(); return; }
   // Redrawn only when the dialog is another one: a half-typed note stays.
-  const sig = JSON.stringify([a.key, p.title, p.question, p.options]);
+  const sig = JSON.stringify([a.key, p.title, p.question, p.options, p.plan_text]);
   box.hidden = false;
   if (sig === permSig) return;
   permSig = sig;
@@ -1614,6 +1614,7 @@ function renderPermission(a) {
   const head = el("div", "perm-head", p.plan ? "Plan" : "Needs your permission");
   box.append(head);
   for (const t of p.title || []) box.append(el("div", "perm-title", t));
+  if (p.plan_text) box.append(markdown(p.plan_text));
   if (p.question) box.append(el("div", "perm-q", p.question));
   let note = null;
   if (p.amend) {

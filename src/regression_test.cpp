@@ -318,8 +318,9 @@ int run_regression_tests() {
     const auto& a = claude.argv();
     const auto at = std::find(a.begin(), a.end(), "--settings");
     check(at != a.end() && at + 1 != a.end() && at[1].find("\"AskUserQuestion\"") != std::string::npos &&
+              at[1].find("\"ExitPlanMode\"") != std::string::npos &&
               at[1].find("PreToolUse") != std::string::npos,
-          "claude is launched with a question hook so pending questions reach the transcript");
+          "claude flushes pending questions and plans before showing the dialog");
     check(!has_settings(other_program), "a non-claude program under the claude agent gets no claude flags");
     // Agents are told about charts at launch, unless that is turned off; a
     // command line that already sets the prompt or instructions is left alone.
@@ -2443,6 +2444,74 @@ int run_regression_tests() {
   }
 
   {
+    // A daemon's listing can predate the current turn by hours. The old
+    // session has a later reset and a newer file mtime, but an older report.
+    const std::string root = base + "/usage";
+    const std::string dir = root + "/codex/sessions/2026/10/22/";
+    EnvScope codex("CODEX_HOME", root + "/codex");
+    EnvScope cfg("XDG_CONFIG_HOME", root + "/config");
+    EnvScope state("XDG_STATE_HOME", root + "/state");
+    put(root + "/config/mico/folders", root + "\n");
+    const auto meta = [&](const std::string& id) {
+      return R"({"type":"session_meta","payload":{"id":")" + id + R"(","cwd":")" + root + "\"}}\n";
+    };
+    const std::string a = dir + "rollout-a.jsonl", b = dir + "rollout-b.jsonl";
+    const std::string first =
+        R"({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":125,"output_tokens":30}},"rate_limits":{"primary":{"used_percent":47.5,"resets_at":4102444800,"window_minutes":300},"secondary":{"used_percent":58.1,"resets_at":4102444800,"window_minutes":10080}}},"timestamp":"2025-01-01T10:00:00.500Z"})" "\n";
+    const std::string next =
+        R"({"timestamp":"2025-01-01T10:00:00.800Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":215,"output_tokens":37}},"rate_limits":{"primary":{"used_percent":50.2,"resets_at":4102444800,"window_minutes":300}}}})" "\n";
+    put(a, meta("a") + first);
+    put(b, meta("b") +
+        R"({"timestamp":"2025-01-01T10:00:00.100Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":11.9,"resets_at":4102444801,"window_minutes":300}}}})" "\n");
+
+    App app;
+    Surface sf; sf.resize(132, 28);
+    auto& usage = app.workspace().usage();
+    auto show = [&] {
+      app.draw(sf);
+      for (int i = 0; i < 100 && !usage.complete(); ++i) usage.step(10);
+      app.draw(sf);
+      return screen(sf);
+    };
+    app.open_tab(1);
+    auto shown = show();
+    check(shown.find("47.5%") != std::string::npos && shown.find("58.1%") != std::string::npos &&
+              shown.find("11.9%") == std::string::npos && shown.find("reported ") != std::string::npos &&
+              shown.find("r Refresh") != std::string::npos && shown.find("125 in / 30 out") != std::string::npos,
+          "usage: picks each window by report time across chats and shows the age and refresh key");
+    const uint64_t version = app.store().version();
+    put(a, next, true);
+    // Keep using the exact same Store snapshot and include live duplicates.
+    usage.start(app.store().projects(), {{a, "codex", root, "usage", ""}});
+    check(usage.total() == 2 && usage.entries().size() == 2,
+          "usage: a refresh keeps the previous numbers visible and counts live files once");
+    shown = show();
+    check(app.store().version() == version && shown.find("50.2%") != std::string::npos &&
+              shown.find("58.1%") != std::string::npos && shown.find("215 in / 37 out") != std::string::npos,
+          "usage: appended turns and partial limit updates arrive without rebuilding the Store");
+
+    put(dir + "rollout-c.jsonl", meta("c") +
+        R"({"timestamp":"2025-01-01T11:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":68.3,"resets_at":4102444800,"window_minutes":300},"secondary":{"used_percent":99.8,"resets_at":100,"window_minutes":10080}}}})" "\n");
+    app.feed(InputEvent{InputEvent::Type::Key, KeyEvent{Key::Char, 'r'}, {}, {}});
+    shown = show();
+    check(usage.total() == 3 && shown.find("68.3%") != std::string::npos &&
+              shown.find("58.1%") == std::string::npos && shown.find("99.8%") == std::string::npos,
+          "usage: r discovers external sessions and drops expired limits");
+
+    put(a + ".new", meta("a") + first + std::string(next.size() + 1, ' ') + "\n");
+    std::filesystem::rename(a + ".new", a);
+    usage.start(app.store().projects());
+    shown = show();
+    check(shown.find("125 in / 30 out") != std::string::npos,
+          "usage: replacement with a longer file resets incremental totals");
+    sf.resize(46, 22);
+    shown = show();
+    check(shown.find("68.3%") != std::string::npos && shown.find("125 in / 30 out") != std::string::npos &&
+              shown.find("r Refresh") != std::string::npos && shown.find("cached") != std::string::npos,
+          "usage: a narrow pane keeps the limit, token totals and refresh key");
+  }
+
+  {
     // The Tools tab, as a user sees it: a chat's slow build is counted as a
     // build, listed among the slowest calls, and Enter opens the chat there.
     const std::string dir = base + "/.claude/projects/tools-fixture";
@@ -2527,6 +2596,21 @@ int run_regression_tests() {
     app.chat_order().held_until_ms = 0;
     list->render(painter, false);
     check(above("ORDERALPHA", "ORDERBETA"), "then it catches up");
+    const auto snapshot = app.chat_order().snapshot;
+    auto other = make_chat_list();
+    other->set_app(&app);
+    other->render(painter, false);
+    check(snapshot && snapshot == app.chat_order().snapshot, "a new layout reuses unchanged chat rows");
+    const std::string beta_id = "44444444-0000-0000-0000-00000000000b";
+    app.store().set_custom_name("claude", beta_id, "BETANEW");
+    list->render(painter, false);
+    check(snapshot != app.chat_order().snapshot && above("ORDERALPHA", "BETANEW"),
+          "renaming a chat invalidates the sidebar");
+    app.store().set_archived("claude", beta_id, true);
+    list->render(painter, false);
+    check(screen(sf).find("BETANEW") == std::string::npos, "archiving a chat invalidates the sidebar");
+    app.store().set_archived("claude", beta_id, false);
+    app.store().set_custom_name("claude", beta_id, {});
     (void)beta;
     std::filesystem::remove_all(dir);
     app.store().scan();
@@ -3335,7 +3419,7 @@ time.sleep(.06)
 if select.select([0], [], [], 0)[0]:
     (root / 'error').write_text('Enter arrived before command completion redrew')
     sys.exit(1)
-os.write(1, b'COMMAND_COMPLETION\r\n')
+os.write(1, '\x1b[2J\x1b[HCOMMAND_COMPLETION\r\n› /permissions\r\n'.encode())
 if os.read(0, 1024) != b'\r':
     (root / 'error').write_text('missing Enter')
     sys.exit(1)
@@ -3620,11 +3704,11 @@ line = early
 while True:
     b = os.read(0, 1024)
     line += b
-    os.write(1, b'.')  # the box redraws: the feedback paced keys wait for
     while b'\r' in line:
         msg, line = line.split(b'\r', 1)
         msg = msg.replace(b'\x1b[200~', b'').replace(b'\x1b[201~', b'')
         (root / 'submitted').open('ab').write(msg + b'\n')
+    os.write(1, b'\x1b[2J\x1b[H' + rule + '❯\u00a0'.encode() + line + b'\r\n' + rule)
 )PY");
     put(root + "/codex.py", R"PY(import os, pathlib, select, sys, time, tty
 root = pathlib.Path(sys.argv[1])
@@ -3704,6 +3788,98 @@ while True:
       }
       session.pty().terminate();
     }
+    // Spinner output precedes the echo. Between pickers Codex briefly
+    // repaints the old screen, including another numbered list. A second
+    // command or a queued message must never land in either one.
+    put(root + "/picker.py", R"PY(import os, pathlib, sys, time, tty
+root = pathlib.Path(sys.argv[1])
+tty.setraw(0)
+def draw(s):
+    os.write(1, ('\x1b[2J\x1b[H' + s).encode())
+def get():
+    key = os.read(0, 1024)
+    with (root / 'picker-keys').open('ab') as log:
+        log.write(key)
+    return key
+box = '› Ask Codex to do anything\r\n  ? for shortcuts'
+draw(box)
+for i in range(2):
+    if get() != b'/model': sys.exit(1)
+    draw('› /mo')
+    time.sleep(.25)
+    draw('› /model')
+    if get() != b'\r': sys.exit(2)
+    draw('  3. Sol\r\n› 1. Unrelated menu')
+    time.sleep(.25)
+    draw('  Select Model and Effort\r\n› 1. Astra\r\n  2. Sol')
+    if get() != b'2': sys.exit(3)
+    draw('  Select Reasoning Level for Sol\r\n› 1. Low\r\n  2. Medium\r\n  3. High')
+    if get() != b'3': sys.exit(4)
+    draw('› /model')
+    time.sleep(.25)
+    draw(box)
+def message():
+    line = b''
+    while not line.endswith(b'\r'):
+        line += get()
+        draw(box if line.endswith(b'\r') else '› ' + line.decode())
+message()
+if get() != b'/model': sys.exit(5)
+draw('› /modelmodel')
+if get() != b'\x1b': sys.exit(6)
+draw(box)
+message()
+draw('  Update Codex?\r\n› 1. Update now\r\n  2. Skip\r\n  enter continue · esc skip')
+while True: get()
+)PY");
+    LiveSession picker;
+    Launch l;
+    l.agent = "codex";
+    l.cwd = root;
+    l.argv = {"python3", root + "/picker.py", root};
+    picker.start(l);
+    picker.set_geometry(80, 20);
+    const std::string action = "chipsteps:model|sol|/model\x1f\r\x1f\x01pick:Sol\x1f\x01pick:High";
+    for (int n = 0; n < 2; ++n) {
+      std::string key, value;
+      check(apply_chip_choice(picker, action, &key, &value) == ChipApplied::Done &&
+                apply_chip_choice(picker, action, &key, &value) == ChipApplied::Busy,
+            "model picker: one selection at a time");
+      if (n == 1) picker.send_parts({MessagePart{false, "hello"}});
+      for (int i = 0; i < 1400 && (picker.answer_sending() || picker.message_sending()); i++) {
+        picker.pump();
+        usleep(5000);
+      }
+      check(!picker.answer_sending() && !picker.answer_failed(), "model picker: waited for each expected redraw");
+    }
+    for (int i = 0; i < 200; ++i) {
+      picker.pump();
+      if (read(root + "/picker-keys").ends_with("hello\r") && picker.driver().command_input(picker.vt(), {})) break;
+      usleep(5000);
+    }
+    check(read(root + "/picker-keys") == "/model\r23/model\r23hello\r",
+          "model picker: repeated changes and a queued prompt never overlap");
+    std::string key, value;
+    check(apply_chip_choice(picker, action, &key, &value) == ChipApplied::Done, "model picker: start a third change");
+    for (int i = 0; i < 130; ++i) { picker.pump(); usleep(5000); }
+    picker.cancel_answer();
+    check(picker.command_blocked() && picker.command_failed() && !picker.takes_input() &&
+              apply_chip_choice(picker, action, &key, &value) == ChipApplied::Busy,
+          "model picker: wrong echo blocks Enter, retries and follow-on messages");
+    picker.send_parts({MessagePart{false, "after"}});
+    for (int i = 0; i < 30; ++i) { picker.pump(); usleep(5000); }
+    check(read(root + "/picker-keys").ends_with("hello\r/model"),
+          "model picker: an abandoned command cannot swallow a queued message");
+    picker.pty().write("\x1b");  // the user clears the agent's prompt in F2
+    for (int i = 0; i < 500 && !picker.startup_prompt(); ++i) {
+      picker.pump();
+      usleep(5000);
+    }
+    check(read(root + "/picker-keys").ends_with("hello\r/model\x1b" "after\r") && !picker.command_blocked(),
+          "model picker: the held prompt is released once the terminal is clear");
+    check(!picker.starting() && picker.startup_prompt() && picker.needs_input() && !picker.takes_input(),
+          "a late update dialog remains visible and blocks messages after the first turn");
+    picker.pty().terminate();
   }
 
   std::filesystem::remove_all(base);

@@ -474,6 +474,10 @@ struct Reader final : ToolSink {
   void call(std::string id, int64_t at, uint64_t offset, std::string tool, std::string command) override {
     r.pending[std::move(id)] = ActivityIndex::Pending{at, offset, std::move(tool), std::move(command)};
   }
+  void background(const std::string& id, const std::string& task) override {
+    if (auto pending = r.pending.extract(id); !pending.empty())
+      r.pending.insert_or_assign(task, std::move(pending.mapped()));
+  }
   // Only a command that commits is worth its output: the commits it made.
   bool wants_output(const std::string& id, std::string_view command) const override {
     if (id.empty()) return makes_commits(command);

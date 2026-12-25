@@ -317,10 +317,31 @@ void agy_selftest() {
         "agy: a compaction is a notice");
   ev.clear();
   g.parse(R"({"step_index":15,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"t","content":"","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"Read"},{"status":"in_progress","title":"Fix the bug"},{"status":"pending","title":"Test"}]}},{"name":"manage_task","args":{"Action":"status","TaskId":"84db295a-fd39-4229-b87c-c616f542881c/task-34"}}]})", a, ev);
-  check(ev.size() == 2 && a.view(ev[0].summary) == "1/3 done \xC2\xB7 Fix the bug" &&
-            a.view(ev[0].detail).starts_with("\xE2\x9C\x93 Read\n\xE2\x97\x90 Fix the bug\n") &&
-            a.view(ev[1].summary) == "status task-34",
+  check(ev.size() == 3 && a.view(ev[0].summary) == "1/3 done \xC2\xB7 Fix the bug" &&
+            ev[1].kind == EventKind::Todo && ev[0].tool_id == ev[1].tool_id &&
+            a.view(ev[1].text) == "[x] Read\n[>] Fix the bug\n[ ] Test" &&
+            a.view(ev[2].summary) == "status task-34",
         "agy: a plan shows how far it is; a task call names its task");
+  {
+    BackgroundTasks tasks;
+    const auto feed = [&](std::string_view line) { g.read_background(line, 123, tasks); };
+    feed(R"({"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{}},{"name":"run_command","args":{"CommandLine":"make"}},{"name":"run_command","args":{"CommandLine":"test"}}]})");
+    feed(R"({"step_index":2,"type":"GENERIC","status":"DONE","content":"Tool is running as a background task with task id: ignored/task-0"})");
+    feed(R"({"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Created At: now\nTool is running as a background task with task id: x/task-3"})");
+    feed(R"({"step_index":4,"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: y/task-3"})");
+    check(tasks.calls.empty() && tasks.running.size() == 2 && tasks.running[0].what == "make" &&
+              tasks.running[0].offset == 123 && tasks.running[1].what == "test",
+          "agy: parallel background results match the right commands, even with the same short task id");
+    const auto notice = R"({"step_index":5,"type":"SYSTEM_MESSAGE","content":"[Message] sender=x/task-3 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: make"})";
+    feed(notice);
+    feed(notice);
+    check(tasks.running.size() == 2 && tasks.running.front().events == 1, "agy: deduplicate progress, keep running");
+    feed(R"({"step_index":6,"type":"SYSTEM_MESSAGE","content":"[Message] sender=x/task-3 priority=MESSAGE_PRIORITY_HIGH content=Task id \"x/task-3\" finished with result:\nCommand exited with code 2."})");
+    check(tasks.running.size() == 1 && tasks.running[0].id == "y/task-3", "agy: finish only the task that exited");
+    feed(R"({"step_index":6,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"y/task-3"}}]})");
+    feed(R"({"step_index":7,"type":"GENERIC","status":"DONE","content":"Stopped"})");
+    check(tasks.running.empty(), "agy: a successful kill ends its background task");
+  }
   check(classify_tool("run_command", "ls", nullptr) != ToolKind::Other && classify_tool("edit_file", "", nullptr) == ToolKind::Edit &&
             classify_tool("ask_question", "", nullptr) == ToolKind::Wait,
         "agy: its tools classify");
@@ -379,6 +400,45 @@ void agy_selftest() {
       check(refs.size() == 2 && refs[child].parent == brain + parent + logs && refs[child].cwd == "/w" &&
                 refs[child].subagent == "Code reviewer" && refs[parent].parent.empty(),
             "agy: a subagent's conversation is listed under its parent");
+      const auto path = brain + parent + logs;
+      const std::string started =
+          R"({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-10T12:53:11Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"make"}}]})" "\n"
+          R"({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: x/task-2"})" "\n";
+      put_file(path, started);
+      check(ActivityIndex::read_file(path, "agy").runs.empty(), "agy: Tools waits for the background command's exit");
+      LiveSession live;
+      LiveSession::Launch launch;
+      launch.agent = "agy";
+      launch.session_id = parent;
+      launch.cwd = tmpl;
+      launch.argv = {"/bin/cat"};
+      live.start(launch);
+      live.set_geometry(80, 24);
+      live.pump();
+      Conversation conv;
+      conv.open(path, &g);
+      conv.grow_backwards(100);
+      WorkSet work;
+      Workspace ws;
+      work.refresh(conv, &live, ws, true);
+      check(live.background().size() == 1 && work.items().size() == 1 && work.items().front().status == "working",
+            "agy: a handed-off command stays live as a single terminal in Work");
+      put_file(path, started +
+          R"({"step_index":3,"type":"SYSTEM_MESSAGE","created_at":"2026-12-10T12:53:25Z","content":"[Message] sender=x/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"x/task-2\" finished with result:\nCommand exited with code 2.\nCommand output:\nfailed: x"})" "\n");
+      const auto activity = ActivityIndex::read_file(path, "agy");
+      check(activity.runs.size() == 1 && activity.runs.front().failed && activity.runs.front().dur_ms == 14000,
+            "agy: Tools times the command until its real exit and keeps the failure");
+      for (int i = 0; i < 100 && !live.background().empty(); ++i) {
+        live.pump();
+        usleep(5000);
+      }
+      conv.refresh();
+      conv.grow_forwards();
+      work.refresh(conv, &live, ws, true);
+      check(live.background().empty() && work.items().size() == 1 && work.items().front().status == "failed" &&
+                work.detail(work.items().front(), conv).find("failed: x") != std::string::npos,
+            "agy: Work keeps a single terminal with the real exit status and output");
+      live.pty().terminate();
       if (had) setenv("HOME", saved.c_str(), 1);
       else unsetenv("HOME");
       if (system(("rm -rf '" + std::string(tmpl) + "'").c_str()) != 0) {}
@@ -2522,6 +2582,13 @@ int run_selftest() {
     quoted.write("\xE2\x80\xA2 It asked: Trust this folder?\r\n\r\n\xE2\x80\xBA Ask Codex to do anything");
     check(!codex_adapter().startup_prompt(quoted), "codex: a reply quoting the dialog is not it");
     check(codex_adapter().input_ready(quoted), "codex: its input box takes typing");
+    Vt splash;
+    splash.resize(80, 14);
+    splash.write("  >_ OpenAI Codex (v0.180.0)\r\n\r\n› Ask Codex to do anything\r\n  ? for shortcuts");
+    check(!codex_adapter().input_ready(splash) && !codex_adapter().command_input(splash, {}),
+          "codex: the splash shows a box before it has resolved folder trust");
+    splash.write("\r\n  GPT-6.3 Astra default · /work");
+    check(codex_adapter().input_ready(splash), "codex: the model line marks the end of startup");
     check(!codex_adapter().input_ready(vt), "codex: not while its trust dialog is up");
 
     // Its update dialog, opened over the input box at startup with the cursor
@@ -2542,6 +2609,22 @@ int run_selftest() {
                "\xE2\x80\xBA 2. Skip\r\n  3. Skip until next version\r\n\r\n  enter continue \xC2\xB7 esc skip");
     check(codex_adapter().startup_answer(skip, &confirms) == "\r" && confirms,
           "codex: Enter on Skip, not Skip until next version");
+    Vt other;
+    other.resize(70, 14);
+    other.write("  1. Skip\r\n  Update Codex?\r\n› 1. Update now\r\n  2. Skip until next version\r\n"
+                "  Enter to select · Esc back\r\n");
+    check(codex_adapter().startup_prompt(other) && codex_adapter().startup_answer(other, &confirms).empty(),
+          "codex: show an unfamiliar update prompt without picking an old Skip or making a permanent choice");
+    Vt notice;
+    notice.resize(80, 8);
+    notice.write("› Ask Codex to do anything\r\n  This folder is not trusted\r\n");
+    check(screen_notice(notice) == "This folder is not trusted" && !codex_adapter().startup_prompt(notice),
+          "a footer trust warning is visible without taking over input");
+    Vt partial;
+    partial.resize(80, 8);
+    partial.write("› /modelmodel\r\n");
+    check(!codex_adapter().command_input(partial, {}) && !codex_adapter().command_input(partial, "/model"),
+          "codex: never append to or submit an unexpected command");
 
     // Claude's input box: a ❯ row under a rule. What it shows while loading,
     // and its dialogs, are not it.
@@ -2562,6 +2645,18 @@ int run_selftest() {
     trust.write(line + "\r\n Quick safety check: do you trust this folder?\r\n\r\n"
                 "\xE2\x9D\xAF 1. Yes, I trust this folder\r\n   2. No, exit\r\n\r\n Enter to confirm \xC2\xB7 Esc to cancel");
     check(!claude_adapter().input_ready(trust), "claude: not while its trust dialog is up");
+    Vt wide_trust;
+    wide_trust.resize(80, 16);
+    wide_trust.write(" Trust this repository and your home folder?\r\n /work\r\n"
+                     " ❯ No, exit\r\n   Yes, I trust this repository and my home folder\r\n"
+                     " enter to confirm · esc to cancel\r\n");
+    check(claude_adapter().startup_prompt(wide_trust) && claude_adapter().startup_answer(wide_trust, &confirms).empty(),
+          "claude: a request to trust the home folder must be shown for a decision");
+    Vt typed;
+    typed.resize(80, 12);
+    typed.write(line + "\r\n❯\xc2\xa0/model opus\r\n" + line + "\r\n");
+    check(claude_adapter().command_input(typed, "/model opus") && !claude_adapter().command_input(typed, {}),
+          "claude: distinguish an echoed command from the empty box");
 
     Vt menu;
     menu.resize(100, 12);
@@ -2572,6 +2667,15 @@ int run_selftest() {
     check(pick_key(menu, "GPT-6", &again).empty(), "pick: a name is whole, not a prefix");
     check(pick_key(menu, "Max|More reasoning", &again) == "5" && again, "pick: a submenu first, then again");
     check(pick_key(menu, "Ultra", &again).empty(), "pick: nothing to press when the row is not there");
+    Vt paged;
+    paged.resize(80, 12);
+    paged.write("  1. Old choice\r\n  Select Model and Effort\r\n↑\r\n› 9. Ninth\r\n 10. Tenth\r\n"
+                "  enter select · esc back");
+    int scroll = 0;
+    const int first = codex_adapter().command_menu(paged, "/model", 2);
+    check(first == 2 && codex_adapter().command_menu(paged, "/model", 3) < 0 &&
+              pick_key(paged, "Tenth", &again, first, &scroll) == "\x1b[B" && again,
+          "codex: a two-digit selection moves the cursor instead of committing two choices");
   }
 
   // The reply pi and omp are writing, read off their screens: plain text one
@@ -4864,7 +4968,7 @@ int run_selftest() {
     }
     check(got.size() == 2 && got[0].window == "5 hours" && got[0].used_pct == 23.5 &&
               got[0].resets_at == now + 3600 && got[1].window == "week" && got[1].used_pct == 61 &&
-              got[1].as_of >= now - 5 && printed.empty(),
+              got[1].as_of_ms >= (now - 5) * 1000 && printed.empty(),
           "limits: what claude's status line is handed is kept, and nothing is printed");
 
     // Without limits (no request yet) the last ones stay; the user's own
@@ -5498,6 +5602,31 @@ int run_selftest() {
     idle.resize(60, 8);
     idle.write("\xE2\x97\x8F Done.\r\n" + top + "\r\n\xE2\x9D\xAF \r\n" + top + "\r\n");
     check(!parse_permission_prompt(idle, pp), "an idle prompt is not a permission dialog");
+    Vt plan;
+    plan.resize(100, 25);
+    plan.write("   Ready to code?\r\n   Here is Claude's plan:\r\n  ╌╌╌╌╌╌╌╌╌╌\r\n"
+               "   First step\r\n   Second step\r\n  ╌╌╌╌╌╌╌╌╌╌\r\n  ──────────\r\n"
+               "   Would you like to proceed?\r\n   ❯ 1. Yes, and use auto mode\r\n"
+               "     2. Yes, manually approve edits\r\n     3. Tell Claude what to change\r\n"
+               "        shift+tab to approve with this feedback\r\n\r\n"
+               "   ctrl+g to edit · ~/.claude/plans/fixture.md · esc to cancel\r\n");
+    check(parse_permission_prompt(plan, pp) && pp.plan && pp.plan_text == "First step\nSecond step" &&
+              pp.options.size() == 3 && pp.options.back() == "Tell Claude what to change",
+          "claude: plan text, choices and keyboard hints stay separate");
+    Vt side;
+    side.resize(100, 16);
+    const auto both = [&](std::string left, std::string right) {
+      left.append(50 - text::str_width(left), ' ');
+      side.write(left + "│ " + right + "\r\n");
+    };
+    both(" Ready to code?", "Claude's plan");
+    both(" Would you like to proceed?", "## Prepare");
+    both(" ❯ 1. Yes", "1. Check settings");
+    both("   2. No", "2. Run tests");
+    both(" esc to cancel", "");
+    check(parse_permission_prompt(side, pp) && pp.plan && pp.options == std::vector<std::string>{"Yes", "No"} &&
+              pp.plan_text == "## Prepare\n1. Check settings\n2. Run tests",
+          "claude: a lateral plan is markdown and never leaks into choices");
   }
 
   // The first-run trust dialog is recognised so mico can answer it for a
@@ -6320,7 +6449,7 @@ int run_selftest() {
       UsageEntry e = usage_for_file(path, "codex", "", "p", 0);
       check(e.stat.input == 200 && e.stat.cache_read == 800, "codex splits cached input out");
       check(e.stat.output == 50 && e.stat.total == 1050, "codex step usage read");
-      check(e.has_quota && e.quota_used_pct == 42.5 && e.quota_resets_at == 4102444800,
+      check(e.limits.size() == 1 && e.limits[0].used_pct == 42.5 && e.limits[0].resets_at == 4102444800,
             "codex account quota read");
       check(e.models.size() == 1 && e.models[0].model == "gpt-5.6",
             "codex model comes from the turn context");

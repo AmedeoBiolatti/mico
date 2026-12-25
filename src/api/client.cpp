@@ -187,6 +187,19 @@ void Client::poll(std::vector<std::string>& out) {
     out.push_back(std::move(m));
   }
   if (ws_.store().version() != store_seen_) send_folders(out);
+  std::erase_if(pending_choices_, [&](const auto& entry) {
+    const auto& [key, choice] = entry;
+    LiveSession* s = session(key);
+    if (s && !s->exited() && s->answer_sending()) return false;
+    if (!s || s->exited() || s->command_failed()) {
+      result(choice.rid, false, "Setting unconfirmed. Check the agent terminal.");
+    } else {
+      if (auto it = chats_.find(s->transcript()); it != chats_.end() && !choice.field.empty())
+        it->second.conv->state().set(choice.field, choice.field, choice.value);
+      result(choice.rid, true, {}, key);
+    }
+    return true;
+  });
   send_agents(out);
   for (auto& m : queued_) out.push_back(std::move(m));
   queued_.clear();
@@ -556,6 +569,13 @@ void Client::send_agents(std::vector<std::string>& out) {
       w.key("title").begin_array();
       for (const auto& t : prompt.title) w.str(t);
       w.end_array().field("question", prompt.question);
+      if (prompt.plan) {
+        std::string_view plan;
+        if (const auto it = chats_.find(s->transcript()); it != chats_.end())
+          plan = it->second.conv->pending_plan();
+        if (plan.empty()) plan = prompt.plan_text;
+        if (!plan.empty()) w.field("plan_text", plan);
+      }
       w.key("options").begin_array();
       for (const auto& o : prompt.options) w.str(o);
       w.end_array().key("details").begin_array();
@@ -798,6 +818,8 @@ void Client::send_chip_choices(std::string_view rid, uint64_t key, const std::st
 void Client::set_chip(std::string_view rid, uint64_t key, const std::string& field, const std::string& id) {
   LiveSession* s = session(key);
   if (!s || s->exited()) return result(rid, false, "no running agent " + std::to_string(key));
+  if (pending_choices_.contains(key) || s->startup_prompt())
+    return result(rid, false, "The agent is waiting for input.");
   // Only a choice mico offers now: the client names one, it never writes keys.
   const auto choices = chip_choices(state_of(*s), field, true, s->agent());
   if (std::none_of(choices.begin(), choices.end(),
@@ -809,8 +831,10 @@ void Client::set_chip(std::string_view rid, uint64_t key, const std::string& fie
     case ChipApplied::Busy: return result(rid, false, "the agent is busy; try again in a moment");
     case ChipApplied::Unsupported: return result(rid, false, "that choice is set in the agent's own terminal");
   }
-  // Shown at once: the agent writes the change into its transcript only on
-  // its next turn.
+  if (s->answer_sending()) {
+    pending_choices_[key] = {std::string(rid), k, v};
+    return;
+  }
   if (const auto it = chats_.find(s->transcript()); !k.empty() && !s->transcript().empty() && it != chats_.end())
     it->second.conv->state().set(k, k, v);
   result(rid, true, {}, key);
