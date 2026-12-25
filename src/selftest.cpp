@@ -2594,6 +2594,11 @@ int run_selftest() {
     thinking.resize(30, 10);
     thinking.write(user + "\r\n" + think + "\r\n" + rule + "\r\n\r\n" + rule + "\r\n~/work");
     check(pi_adapter().screen_reply(thinking).empty(), "pi: thinking is not a reply");
+    check(pi_adapter().screen_thinking(thinking).find("Thinking about it") != std::string::npos,
+          "pi: grey italic thinking is read as a preview");
+    check(pi_adapter().screen_thinking(pi).find("Thinking about it") != std::string::npos &&
+              pi_adapter().screen_thinking(pi).find("Hello") == std::string::npos,
+          "pi: thinking above a reply is read without the reply");
     Vt omp;
     omp.resize(30, 14);
     omp.write(user + "\r\n" + reply + "\r\n  \xE2\x8E\x8B Working\xE2\x80\xA6\r\n\x1b[48;2;15;18;22m \xE2\xA0\xB4 4s > model          \x1b[49m\r\n"

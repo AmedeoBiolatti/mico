@@ -50,6 +50,7 @@ class PiFamilyAdapter : public Adapter {
 
   // screen.cpp
   std::string screen_reply(const Vt& vt) const override;
+  std::string screen_thinking(const Vt& vt) const override;
   // A message reaches the transcript whole, with the calls it makes.
   bool writes_whole_messages() const override { return true; }
 
@@ -89,6 +90,9 @@ class PiFamilyAdapter : public Adapter {
   void live_rows(const Vt&, std::vector<int>& out, int) const override { out.clear(); }
 
  protected:
+  // Where the chat ends above the input box/status bar, trailing blanks
+  // trimmed. False when the screen shows none.
+  bool chat_end(const Vt& vt, int& end) const;
   // Rows [start, end) of the screen that read as a reply being written: on
   // the terminal's own background, a column in, right above the input box.
   // False when there are none.

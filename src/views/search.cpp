@@ -166,7 +166,7 @@ class SearchView final : public Pane {
     // Only the chats the sidebar has selected: a folder, one chat, or all.
     searched_version_ = app_->filter_version();
     search_.start(app_->filtered_projects(), app_->store(), query_.size() >= 2 ? query_ : std::string(),
-                  SearchScope{f.show_thinking(), f.show_tools(), f.show_meta()});
+                  SearchScope{f.density != Density::Minimal, f.show_tools(), f.show_meta()});
   }
   void open_selected() {
     const auto& hits = search_.hits();

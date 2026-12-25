@@ -39,6 +39,9 @@ constexpr size_t kMaxRowsPerEvent = 200;
 // shown whole, however long: it is the conversation.
 constexpr size_t kWholeMessage = size_t(-1);
 constexpr size_t kCollapsedResultRows = 3;
+// Rows of the thinking an open turn is still writing, before it folds into
+// its answer: a preview while waiting, never the whole wall of text.
+constexpr size_t kThinkingPreviewRows = 6;
 // Tasks a list shows under its call before the call is opened, and under
 // the chat while it is worked on.
 constexpr size_t kCollapsedTodoTasks = 10;
@@ -339,7 +342,14 @@ bool ChatRenderer::visible(size_t i, const Filters& f) const {
     case EventKind::QueueAdd:
     case EventKind::QueueTake: return false;
     case EventKind::Meta: return f.show_meta();
-    case EventKind::Thinking: return f.show_thinking();
+    case EventKind::Thinking:
+      // Full shows all of it. Normal previews an open turn's thinking while
+      // the agent works and, once the answer lands, folds it with the rest of
+      // the turn; opening the fold shows it whole.
+      if (f.show_thinking()) return true;
+      if (f.density != Density::Normal) return false;
+      if (roles_[i] & kFolded) return fold_of_[i] && expanded(fold_of_[i]);
+      return true;
     case EventKind::ToolCall: return f.show_tools() && (!activity_tool_ || e.tool_id != activity_tool_);
     case EventKind::TaskStatus: return f.show_tools() || !e.ok;
     case EventKind::Question: return true;
@@ -628,9 +638,11 @@ void ChatRenderer::layout_event(size_t index, int w, const Filters& f) {
                   0, true, false);
       break;
 
-    case EventKind::Thinking:
-      emit_text(e.text, RowStyle::Thinking, 2, w, kWholeMessage, 0, true, false);
+    case EventKind::Thinking: {
+      const bool whole = f.show_thinking() || (fold_of_[index] && expanded(fold_of_[index]));
+      emit_text(e.text, RowStyle::Thinking, 2, w, whole ? kWholeMessage : kThinkingPreviewRows, 0, true, false);
       break;
+    }
 
     case EventKind::Image:
       if (e.tool_id && notebook_tools_.count(e.tool_id)) break;
@@ -825,6 +837,24 @@ bool ChatRenderer::draft_shown() {
     if (reads_as(m, d) || (m.size() >= 16 && reads_as(d, m))) draft_committed_ = true;
   }
   return !draft_committed_;
+}
+
+bool ChatRenderer::thinking_shown() {
+  if (thinking_draft_.empty()) return false;
+  if (thinking_checked_ && thinking_events_ == conv_.events().size()) return !thinking_committed_;
+  thinking_checked_ = true;
+  thinking_events_ = conv_.events().size();
+  // Held once the transcript has the thinking the screen is showing.
+  const std::string d = reading(thinking_draft_, 8000);
+  thinking_committed_ = d.empty();
+  for (size_t i = conv_.events().size(); i-- > 0 && !thinking_committed_;) {
+    const Event& e = conv_.events()[i];
+    if (e.kind == EventKind::User) break;
+    if (e.kind != EventKind::Thinking) continue;
+    const std::string m = reading(conv_.arena().view(e.text), 12000);
+    if (reads_as(m, d) || (m.size() >= 16 && reads_as(d, m))) thinking_committed_ = true;
+  }
+  return !thinking_committed_;
 }
 
 void ChatRenderer::layout_unlinked(int w) {
@@ -1037,18 +1067,30 @@ void ChatRenderer::layout_live(int w) {
   if (to < n) more(n - to, " more");
 }
 
-void ChatRenderer::layout_draft(int w) {
+void ChatRenderer::layout_draft(int w, const Filters& f) {
   draft_rows_ = 0;
   // Only under the newest message: a window re-anchored further back does not
   // end where the draft goes.
   if (conv_.parsed_to() != conv_.file().line_count()) return;
+  const bool thinking = f.density != Density::Minimal && thinking_shown();
   const bool draft = draft_shown();
   const bool live = !progress_tasks_.empty() || !live_todo_.empty();
-  if (!draft && !live && aside_q_.empty()) return;
+  if (!thinking && !draft && !live && aside_q_.empty()) return;
   const size_t before = rows_.size();
   draft_segs_ = segs_.size();
   draft_scratch_ = scratch_.bytes();
   cur_line_ = uint32_t(conv_.parsed_to() ? conv_.parsed_to() - 1 : 0);
+  if (thinking) {
+    rows_.push_back(Row{0, 0, cur_line_, 0, 0, RowStyle::Gap, Gutter::None});
+    const Str s = scratch_.add(thinking_draft_);
+    mdlines_.clear();
+    md::Out out{kThinkingPreviewRows + 1, &scratch_, &segs_, &mdlines_, &spans_, &inline_, &md_work_};
+    md::render(thinking_draft_, s.off, true, std::max(4, w - 2), out);
+    const bool more = mdlines_.size() > kThinkingPreviewRows;
+    if (more) mdlines_.resize(kThinkingPreviewRows);
+    flush_lines(RowStyle::Thinking, 2, 0, Gutter::None);
+    if (more) emit_scratch(scratch_.add("\xE2\x80\xA6 more thinking"), RowStyle::Dim, 2, 0, 0, 0xFF, false);
+  }
   if (draft) {
     rows_.push_back(Row{0, 0, cur_line_, 0, 0, RowStyle::Gap, Gutter::None});
     // The text goes into scratch, where the rows find it; the renderer reads
@@ -1710,7 +1752,7 @@ void ChatRenderer::strip_folded(size_t count, size_t mark) {
 // "▸ 14 steps · 5 edits · 1 failed · 3 comments": what a folded turn did.
 void ChatRenderer::layout_fold(size_t index, int w) {
   const uint64_t id = fold_of_[index];
-  size_t steps = 0, edits = 0, failed = 0, comments = 0;
+  size_t steps = 0, edits = 0, failed = 0, comments = 0, thoughts = 0;
   for (size_t i = index; i < conv_.events().size(); i++) {
     if (roles_[i] & kAnswer) break;
     if (fold_of_[i] != id) continue;
@@ -1722,10 +1764,13 @@ void ChatRenderer::layout_fold(size_t index, int w) {
       failed++;
     } else if (e.kind == EventKind::Assistant) {
       comments++;
+    } else if (e.kind == EventKind::Thinking && rows_density_ == Density::Normal &&
+               (e.bare || conv_.arena().view(e.text).find_first_not_of(" \t\r\n") != std::string_view::npos)) {
+      thoughts++;
     }
   }
   // Only thinking: nothing to show at this density, and nothing to fold.
-  if (!steps && !failed && !comments) return;
+  if (!steps && !failed && !comments && !thoughts) return;
   std::string s = expanded(id) ? "\xE2\x96\xBE " : "\xE2\x96\xB8 ";  // ▾ ▸
   const auto part = [&](size_t v, const char* one, const char* many) {
     if (!v) return;
@@ -1736,6 +1781,10 @@ void ChatRenderer::layout_fold(size_t index, int w) {
   part(edits, "edit", "edits");
   part(failed, "failed", "failed");
   part(comments, "comment", "comments");
+  if (thoughts) {
+    if (s.size() > 4) s += " \xC2\xB7 ";
+    s += "Thinking";
+  }
   rows_.push_back(Row{0, 0, cur_line_, 0, 0, RowStyle::Gap, Gutter::None});
   uint32_t off = scratch_.open();
   put_oneline(scratch_, s, std::max(4, w - 2));
@@ -1900,7 +1949,8 @@ void ChatRenderer::compute_matches(const Filters& f) {
   find_tools_.clear();
   Arena tmp;
   std::vector<Event> evs;
-  const SearchScope scope{f.show_thinking(), f.show_tools(), f.show_meta()};
+  // Thinking is visible at Normal (preview, or inside an opened fold) and Full.
+  const SearchScope scope{f.density != Density::Minimal, f.show_tools(), f.show_meta()};
   const size_t n = conv_.file().line_count();
   constexpr size_t kSlab = 4096;
   for (size_t i = 0; i < n; i++) {
@@ -2108,6 +2158,12 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
     chart_env_.zoom_rows = zr;
     if (!zoom_.empty()) relayout_ = true;
   }
+  // Full density shows every step; a window first loaded folded may have
+  // dropped their text, so read it again rather than leave bare rows.
+  if (f.density == Density::Full && rows_density_ != Density::Full && !reload_) {
+    for (const Event& e : conv_.events())
+      if (e.bare) { reload_ = true; break; }
+  }
   // A relayout under someone reading back through the chat, or a fold opened
   // or closed, keeps the line at the top of the view where it was; one at
   // the bottom, a turn folding as it ends, stays at the bottom.
@@ -2139,7 +2195,7 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
   resolve_moves(w, p.height(), f);
   reveal_zoomed(p.height());
   }
-  layout_draft(w);
+  layout_draft(w, f);
   // Read back through the chat, the view stays put while the draft grows.
   if (scroll_ > 0) scroll_ = std::max(0, scroll_ + int(draft_rows_) - int(draft_before));
 

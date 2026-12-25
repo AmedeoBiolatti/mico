@@ -178,7 +178,9 @@ class SessionPane final : public Pane {
     {
       const auto now = std::chrono::steady_clock::now();
       if (s_->busy()) draft_until_ = now + std::chrono::seconds(3);
-      chat_.set_draft(!showing_raw() && s_->adapter() && now < draft_until_ ? screen_draft() : std::string_view());
+      const bool live_preview = !showing_raw() && s_->adapter() && now < draft_until_;
+      chat_.set_draft(live_preview ? screen_draft() : std::string_view());
+      chat_.set_thinking_draft(live_preview ? screen_thinking() : std::string_view());
     }
     if (s_->transcript().empty()) chat_.set_unlinked(s_->sent_unlinked());
     // A question's answer stops once its result lands; a permission answer
@@ -2014,9 +2016,9 @@ class SessionPane final : public Pane {
   // written, the live rows, compaction.
   mutable uint64_t live_gen_ = UINT64_MAX, compact_gen_ = UINT64_MAX;
   mutable bool compacting_ = false;
-  uint64_t perm_gen_ = UINT64_MAX, btw_gen_ = UINT64_MAX, draft_gen_ = UINT64_MAX;
+  uint64_t perm_gen_ = UINT64_MAX, btw_gen_ = UINT64_MAX, draft_gen_ = UINT64_MAX, thinking_gen_ = UINT64_MAX;
   bool perm_seen_ = false, btw_seen_ = false;
-  std::string draft_screen_;
+  std::string draft_screen_, thinking_screen_;
   bool screen_permission() {
     if (s_->vt().generation() != perm_gen_) {
       perm_gen_ = s_->vt().generation();
@@ -2037,6 +2039,13 @@ class SessionPane final : public Pane {
       draft_screen_ = s_->driver().screen_reply(s_->vt());
     }
     return draft_screen_;
+  }
+  std::string_view screen_thinking() {
+    if (s_->vt().generation() != thinking_gen_) {
+      thinking_gen_ = s_->vt().generation();
+      thinking_screen_ = s_->driver().screen_thinking(s_->vt());
+    }
+    return thinking_screen_;
   }
   int chip_row_ = -1;
   int body_top_ = 0;

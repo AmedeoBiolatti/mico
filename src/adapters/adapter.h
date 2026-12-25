@@ -334,6 +334,11 @@ class Adapter {
   // The reply the agent is writing, read off its screen as markdown, before
   // its transcript has it. Empty when there is none or it cannot be read.
   virtual std::string screen_reply(const Vt& vt) const { return {}; }
+  // The thinking the agent is writing, read off its screen as markdown,
+  // before its transcript has it. Empty when there is none or it cannot be
+  // read (pi and omp draw it in grey italic above the reply; Claude draws a
+  // thinking block as a reply line, which screen_reply() already reads).
+  virtual std::string screen_thinking(const Vt& vt) const { return {}; }
   // True for an agent that writes a message into its transcript only once
   // the whole of it is there, its calls included. While one of those calls
   // waits on its result such an agent is writing nothing: what its screen
