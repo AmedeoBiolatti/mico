@@ -6591,6 +6591,31 @@ int run_selftest() {
     const std::string png = math::png(ii, 0xFFFFFF);
     check(png.size() > 8 && png.compare(1, 3, "PNG") == 0, "math: --math writes a PNG");
 
+    // For the web page: as large as its ink, with its baseline, at any scale.
+    math::Typeset one, two;
+    check(math::typeset(R"(\frac{1}{2})", false, 19, 1, one) && math::typeset(R"(\frac{1}{2})", false, 19, 2, two) &&
+              one.alpha.size() == size_t(one.w) * size_t(one.h) && one.depth > 1 && one.depth < one.h &&
+              std::abs(two.w - 2 * one.w) <= 4 && std::abs(two.h - 2 * one.h) <= 4,
+          "math: an equation for the page has the size of its ink");
+    bool cut = false, inked = false;
+    for (int x = 0; x < two.w; x++)
+      cut |= two.alpha[size_t(x)] > 40 || two.alpha[size_t(two.h - 1) * size_t(two.w) + size_t(x)] > 40;
+    for (int y = 0; y < two.h; y++)
+      cut |= two.alpha[size_t(y) * size_t(two.w)] > 40 || two.alpha[size_t(y + 1) * size_t(two.w) - 1] > 40;
+    for (uint8_t a : two.alpha) inked |= a > 200;
+    check(inked && !cut, "math: and none of it is cut off");
+    const std::string mask = math::mask_png(two);
+    std::vector<uint8_t> back;
+    int mw = 0, mh = 0, off = 256;
+    if (math::decode_image(mask, back, &mw, &mh) && mw == two.w && mh == two.h) {
+      off = 0;
+      for (size_t i = 0; i < two.alpha.size(); i++) off = std::max(off, std::abs(int(back[i * 4 + 3]) - int(two.alpha[i])));
+    }
+    check(off <= 9, "math: its mask is a PNG as opaque as the ink");
+    math::Typeset none;
+    check(!math::typeset("", true, 19, 2, none) && !math::typeset(std::string(5000, 'x'), true, 19, 2, none),
+          "math: nothing, or far too much, is not drawn");
+
     // Cells: placeholders with row and column diacritics, or blanks for a
     // terminal without the protocol.
     Surface s;

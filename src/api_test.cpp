@@ -250,6 +250,37 @@ int run_api_test() {
     check(widths == std::vector<int>{160} && has(poll_all(c), R"("id":"d3","error":"not drawn")"),
           "one no width draws is not drawn, tried no wider than the widest");
   }
+  // --- equations, drawn the same way -------------------------------------------
+  c.receive(R"({"type":"math","id":"m1","em":16,"scale":2,"items":[{"tex":"x"}]})");
+  check(has(poll_all(c), R"({"type":"math","id":"m1","items":[{"error":"not drawn"}]})"),
+        "with no drawer, an equation is answered as not drawn");
+  {
+    std::vector<std::string> asked;
+    float em = 0, scale = 0;
+    std::shared_ptr<api::MathSheet> sheet;
+    c.set_math_drawer([&](std::vector<api::MathSource> items, float e, float s) {
+      asked.clear();
+      for (const auto& i : items) asked.push_back((i.display ? "D:" : "I:") + i.tex);
+      em = e, scale = s;
+      sheet = std::make_shared<api::MathSheet>();
+      sheet->items.resize(items.size());
+      return sheet;
+    });
+    c.receive(R"({"type":"math","id":"m2","em":18.5,"scale":3,"items":[{"tex":"\\frac{a}{b}","display":true},{"tex":"bad"},{"tex":"y","display":false}]})");
+    check(asked == std::vector<std::string>{"D:\\frac{a}{b}", "I:bad", "I:y"} && em == 18.5f && scale == 3.f,
+          "a page's equations are drawn together, at its size");
+    check(!has(poll_all(c), R"("type":"math")"), "nothing is answered while they are drawn");
+    sheet->items[0] = {30, 20, 5, "QUJD"};
+    sheet->items[2] = {8, 9, 0, "REVG"};
+    sheet->done = true;
+    check(has(poll_all(c), R"({"type":"math","id":"m2","items":[{"w":30,"h":20,"depth":5,"data":"QUJD"},{"error":"not drawn"},{"w":8,)"),
+          "then all are, in the order asked, one that cannot be drawn among them");
+    check(!has(poll_all(c), R"("type":"math")"), "and once");
+    std::string many = R"({"type":"math","id":"m3","em":1e9,"scale":-4,"items":[)";
+    for (int i = 0; i < 100; i++) many += std::string(i ? "," : "") + R"({"tex":"x"})";
+    c.receive(many + "]}");
+    check(asked.size() == api::kMaxMath && em == 200.f && scale == 0.5f, "no more of them, and no larger, than allowed");
+  }
   c.receive(R"({"type":"close","path":")" + path + "\"}");
   append(path, R"({"type":"user","cwd":")" + dir + R"(","message":{"role":"user","content":"after close"}})");
   check(!has(poll_all(c), "after close"), "a closed chat is no longer followed");

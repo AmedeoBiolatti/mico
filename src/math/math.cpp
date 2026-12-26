@@ -53,6 +53,72 @@ constexpr size_t kEncodeAbove = 256u << 10;
 
 size_t cost(const Image& im) { return im.encoded ? 0 : im.alpha.size() + im.rgba.size(); }
 
+// A layout's coverage on a w by h canvas, its origin at (ox, baseline).
+std::vector<uint8_t> ink(const Box& b, int w, int h, float em, float ox, float baseline) {
+  Canvas c(w, h);
+  for (const Item& it : b.items) {
+    switch (it.kind) {
+      case Item::Glyph: draw_glyph(c, it, em, ox, baseline); break;
+      case Item::Rect: draw_rect(c, it, em, ox, baseline); break;
+      case Item::Line: draw_line(c, it, em, ox, baseline); break;
+    }
+  }
+  // Light ink on a dark panel loses its thin strokes to sRGB blending; a
+  // gentle lift of the midtones gives them back. A table, not a pow() per
+  // pixel: that was a third of drawing an equation.
+  static const auto lift = [] {
+    std::array<uint8_t, 1025> t{};
+    for (size_t i = 0; i < t.size(); i++)
+      t[i] = uint8_t(std::lround(std::pow(float(i) / 1024.f, 0.8f) * 255.f));
+    return t;
+  }();
+  std::vector<uint8_t> alpha(c.a.size());
+  for (size_t i = 0; i < c.a.size(); i++) alpha[i] = lift[size_t(std::clamp(c.a[i], 0.f, 1.f) * 1024.f + 0.5f)];
+  return alpha;
+}
+
+// A PNG: `raw` holds the rows, each after its filter byte. With `opacity`, the
+// samples pick one of its entries, all black.
+std::string png_file(int w, int h, int bits, int colour_type, const std::string& raw, const std::string& opacity = {}) {
+  static const auto crc_table = [] {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t n = 0; n < 256; n++) {
+      uint32_t c = n;
+      for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+      t[n] = c;
+    }
+    return t;
+  }();
+  const auto be32 = [](std::string& o, uint32_t v) {
+    o.push_back(char(v >> 24));
+    o.push_back(char(v >> 16));
+    o.push_back(char(v >> 8));
+    o.push_back(char(v));
+  };
+  std::string out("\x89PNG\r\n\x1a\n", 8);
+  const auto chunk = [&](const char* type, const std::string& data) {
+    be32(out, uint32_t(data.size()));
+    std::string body(type, 4);
+    body += data;
+    uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char ch : body) c = crc_table[(c ^ ch) & 0xFF] ^ (c >> 8);
+    out += body;
+    be32(out, c ^ 0xFFFFFFFFu);
+  };
+  std::string ihdr;
+  be32(ihdr, uint32_t(w));
+  be32(ihdr, uint32_t(h));
+  ihdr += {char(bits), char(colour_type), char(0), char(0), char(0)};
+  chunk("IHDR", ihdr);
+  if (!opacity.empty()) {
+    chunk("PLTE", std::string(opacity.size() * 3, '\0'));
+    chunk("tRNS", opacity);
+  }
+  chunk("IDAT", zlib_compress(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
+  chunk("IEND", {});
+  return out;
+}
+
 }  // namespace
 
 void configure(const Config& c) {
@@ -105,27 +171,7 @@ Image draw(std::string_view src, bool display, int cell_w, int cell_h, float sca
   im.w = im.cols * cell_w;
   im.h = im.rows * cell_h;
 
-  Canvas c(im.w, im.h);
-  const float ox = display ? pad : pad;
-  for (const Item& it : b.items) {
-    switch (it.kind) {
-      case Item::Glyph: draw_glyph(c, it, em, ox, baseline); break;
-      case Item::Rect: draw_rect(c, it, em, ox, baseline); break;
-      case Item::Line: draw_line(c, it, em, ox, baseline); break;
-    }
-  }
-  im.alpha.resize(c.a.size());
-  // Light ink on a dark panel loses its thin strokes to sRGB blending; a
-  // gentle lift of the midtones gives them back. A table, not a pow() per
-  // pixel: that was a third of drawing an equation.
-  static const auto lift = [] {
-    std::array<uint8_t, 1025> t{};
-    for (size_t i = 0; i < t.size(); i++)
-      t[i] = uint8_t(std::lround(std::pow(float(i) / 1024.f, 0.8f) * 255.f));
-    return t;
-  }();
-  for (size_t i = 0; i < c.a.size(); i++)
-    im.alpha[i] = lift[size_t(std::clamp(c.a[i], 0.f, 1.f) * 1024.f + 0.5f)];
+  im.alpha = ink(b, im.w, im.h, em, pad, baseline);
   return im;
 }
 
@@ -248,38 +294,6 @@ void take_evicted(std::vector<uint32_t>& out) {
 }
 
 std::string png(const Image& im, Color fg) {
-  static uint32_t crc_table[256];
-  static bool crc_ready = false;
-  if (!crc_ready) {
-    for (uint32_t n = 0; n < 256; n++) {
-      uint32_t c = n;
-      for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-      crc_table[n] = c;
-    }
-    crc_ready = true;
-  }
-  const auto be32 = [](std::string& o, uint32_t v) {
-    o.push_back(char(v >> 24));
-    o.push_back(char(v >> 16));
-    o.push_back(char(v >> 8));
-    o.push_back(char(v));
-  };
-  std::string out("\x89PNG\r\n\x1a\n", 8);
-  const auto chunk = [&](const char* type, const std::string& data) {
-    be32(out, uint32_t(data.size()));
-    std::string body(type, 4);
-    body += data;
-    uint32_t c = 0xFFFFFFFFu;
-    for (unsigned char ch : body) c = crc_table[(c ^ ch) & 0xFF] ^ (c >> 8);
-    out += body;
-    be32(out, c ^ 0xFFFFFFFFu);
-  };
-  std::string ihdr;
-  be32(ihdr, uint32_t(im.w));
-  be32(ihdr, uint32_t(im.h));
-  ihdr += std::string("\x08\x06\x00\x00\x00", 5);
-  chunk("IHDR", ihdr);
-
   std::string raw;
   raw.reserve(size_t(im.h) * (size_t(im.w) * 4 + 1));
   for (int y = 0; y < im.h; y++) {
@@ -296,10 +310,41 @@ std::string png(const Image& im, Color fg) {
       raw.push_back(char(im.alpha[i]));
     }
   }
-  const std::string z = zlib_compress(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-  chunk("IDAT", z);
-  chunk("IEND", {});
-  return out;
+  return png_file(im.w, im.h, 8, 6, raw);  // RGBA
+}
+
+bool typeset(std::string_view src, bool display, float em, float scale, Typeset& out) {
+  if (src.size() > kMaxSource || !(em > 0) || !(scale > 0)) return false;
+  LayoutOptions opt;
+  opt.display = display;
+  opt.min_scale = std::min(1.f, 11.f / em);
+  const Box b = layout(parse(src), opt);
+  if (b.items.empty()) return false;
+  const float px = em * scale;
+  // Room for what leans out of its box, and for the soft edge of the ink.
+  const int pad = int(std::ceil(std::max(1.f, px * 0.05f)));
+  const float w = std::ceil(b.w * px) + 2 * float(pad);
+  const float up = std::ceil(std::max(0.f, b.h * px)) + float(pad), down = std::ceil(std::max(0.f, b.d * px)) + float(pad);
+  constexpr float kMaxW = 16384, kMaxH = 8192, kMaxArea = 4e6;
+  if (!(w <= kMaxW) || !(up + down <= kMaxH) || w * (up + down) > kMaxArea) return false;
+  out.w = int(w);
+  out.h = int(up + down);
+  out.depth = int(down);
+  out.alpha = ink(b, out.w, out.h, px, float(pad), up);
+  return true;
+}
+
+std::string mask_png(const Typeset& t) {
+  const auto step = [](uint8_t a) { return uint8_t((a + 8) / 17); };
+  std::string raw, opacity;
+  raw.reserve(size_t(t.h) * (size_t(t.w) / 2 + 2));
+  for (int y = 0; y < t.h; y++) {
+    raw.push_back(0);
+    const uint8_t* row = t.alpha.data() + size_t(y) * size_t(t.w);
+    for (int x = 0; x < t.w; x += 2) raw.push_back(char(step(row[x]) << 4 | (x + 1 < t.w ? step(row[x + 1]) : 0)));
+  }
+  for (int i = 0; i < 16; i++) opacity.push_back(char(i * 17));
+  return png_file(t.w, t.h, 4, 3, raw, opacity);
 }
 
 }  // namespace mico::math

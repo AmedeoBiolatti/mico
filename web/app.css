@@ -723,4 +723,14 @@ figure.pic.loading { min-height: 200px; }
 .chart-svg { width: 100%; max-width: 640px; height: auto; display: block; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dim); margin-top: 4px; }
 .chart-legend .key::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 5px; }
-.math { font-family: var(--mono); font-size: 13.5px; background: var(--code); border-radius: 8px; padding: 8px 12px; margin: 10px 0; white-space: pre-wrap; overflow-x: auto; }
+/* Equations: their LaTeX until they are set, then a mask over the text's colour */
+.math { position: relative; }
+.math .tex { font-family: var(--mono); font-size: .88em; color: var(--dim); }
+.math .ink {
+  display: inline-block; max-width: 100%; background: currentColor;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-size: 100% 100%; mask-size: 100% 100%;
+}
+.math.display { display: block; margin: .8em 0; overflow-x: auto; overflow-y: hidden; text-align: center; white-space: normal; }
+.math.display:not(.set) { text-align: left; white-space: pre-wrap; }
+/* Out of sight, not gone: selected with the text around it, it copies as LaTeX. */
+.math.set .tex { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: pre; }

@@ -96,7 +96,8 @@ void Client::receive(std::string_view message) {
   std::string tool, note, file, item, action, title, field;
   bool panel_open = false, on = false;
   uint64_t at = 0, off = 0, len = 0;
-  std::string_view chosen;
+  std::string_view chosen, items;
+  double em = 0, scale = 1;
   std::vector<std::string_view> images;
   bool fork = false;
   bool object = false;
@@ -121,6 +122,9 @@ void Client::receive(std::string_view message) {
     else if (k == "cols" && v.type == js::Type::Number) cols = std::atoi(std::string(v.raw).c_str());
     else if ((k == "max_w" || k == "max_h") && v.type == js::Type::Number)
       (k == "max_w" ? max_w : max_h) = std::clamp(std::atoi(std::string(v.raw).c_str()), 0, kMaxPreview);
+    else if ((k == "em" || k == "scale") && v.type == js::Type::Number)
+      (k == "em" ? em : scale) = std::atof(std::string(v.raw).c_str());
+    else if (k == "items" && v.is_array()) items = v.raw;
     else if (k == "file") file = text_of(v);
     else if (k == "at" || k == "off" || k == "len")
       (k == "at" ? at : k == "off" ? off : len) = std::strtoull(std::string(v.raw).c_str(), nullptr, 10);
@@ -149,6 +153,7 @@ void Client::receive(std::string_view message) {
   if (type == "image") return image(Picture{path, {}, at, off, len, max_w, max_h});
   if (type == "file_image") return file_image(Picture{path, file, 0, 0, 0, max_w, max_h});
   if (type == "diagram") return diagram(id, text, cols);
+  if (type == "math") return math(id, items, float(std::clamp(em, 4.0, 200.0)), float(std::clamp(scale, 0.5, 4.0)));
   if (type == "start") return start(rid, agent, cwd);
   if (type == "resume") return resume(rid, agent, id, fork);
   if (type == "stop") return stop(rid, key);
@@ -203,6 +208,11 @@ void Client::poll(std::vector<std::string>& out) {
         it->second.conv->state().set(choice.field, choice.field, choice.value);
       result(choice.rid, true, {}, key);
     }
+    return true;
+  });
+  std::erase_if(pending_maths_, [&](const PendingMath& p) {
+    if (!p.sheet->done.load(std::memory_order_acquire)) return false;
+    send_math(p.id, *p.sheet);
     return true;
   });
   // Pictures made smaller since. Where none could be, the original goes.
@@ -409,6 +419,41 @@ void Client::diagram(const std::string& id, std::string_view src, int cols) {
     }
     w.end_array().end_object();
   }
+  queued_.push_back(std::move(m));
+}
+
+// Equations, set as the terminal sets them: answered once they are all drawn.
+void Client::math(const std::string& id, std::string_view items, float em, float scale) {
+  std::vector<MathSource> ask;
+  js::scan_array(items, [&](const js::Value& item) {
+    MathSource& src = ask.emplace_back();
+    js::scan_object(item.raw, [&](std::string_view k, const js::Value& v) {
+      if (k == "tex") src.tex = text_of(v);
+      else if (k == "display") src.display = v.is_true();
+      return true;
+    });
+    return ask.size() < kMaxMath;
+  });
+  if (draw_math_) {
+    pending_maths_.push_back({id, draw_math_(std::move(ask), em, scale)});
+  } else {
+    MathSheet none;
+    none.items.resize(ask.size());
+    send_math(id, none);
+  }
+}
+
+void Client::send_math(const std::string& id, const MathSheet& sheet) {
+  std::string m;
+  jw::Writer w(m);
+  w.begin_object().field("type", "math").field("id", id).key("items").begin_array();
+  for (const MathPicture& p : sheet.items) {
+    w.begin_object();
+    if (p.data.empty()) w.field("error", "not drawn");
+    else w.field("w", p.w).field("h", p.h).field("depth", p.depth).field("data", p.data);
+    w.end_object();
+  }
+  w.end_array().end_object();
   queued_.push_back(std::move(m));
 }
 

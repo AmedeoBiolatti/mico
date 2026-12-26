@@ -31,6 +31,35 @@ if not chrome:
     sys.exit(0)
 
 SESSION = '4d3c2b1a-9f8e-4d7c-8b6a-1a2b3c4d5e6f'
+# Every way an equation is written, among what markdown would make of it, and what is none.
+MATH = r'''The loss $L_{i} = x_{i}^2 * y_{i} * 2$ falls, with \(a_1 + b_1\) and **bold \(\frac{a}{b}\)**.
+
+\[
+\sum_{i=1}^n x_i * y_i * z_i
+\]
+
+\begin{align}
+a_1 &= b_1 \\
+c_1 &= d_1
+\end{align}
+
+- item $\alpha_{1} + \beta_{1}$
+
+> quoted
+> $$
+> \int_0^1 f
+> $$
+
+| size | value |
+|---|---|
+| $|x|$ | $x_1$ |
+
+It costs $5 and $10; run `echo $x $y`.
+
+```sh
+echo $a $b
+```
+'''
 MARKDOWN = """## What changed
 
 I rewrote the **notification path** with *care*, in `notify_seq`, and ~~dropped~~ the old one.
@@ -264,6 +293,7 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
     pics = [
         {'type': 'ai-title', 'aiTitle': 'Pictures fixture', 'sessionId': SESSION2},
         rec2('user', {'role': 'user', 'content': 'show me'}),
+        rec2('assistant', {'role': 'assistant', 'content': [{'type': 'text', 'text': MATH}]}),
         rec2('assistant', {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'let me think'}]}),
         rec2('assistant', {'role': 'assistant', 'content': [
             {'type': 'tool_use', 'id': 'u1', 'name': 'Bash', 'input': {'command': 'ls'}}]}),
@@ -728,7 +758,25 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         page.call('Emulation.setTouchEmulationEnabled', enabled=False)
         check(page.eval("document.querySelectorAll('#events svg.chart-svg polyline').length") == 2, 'a chart is drawn, a line per series')
         check(page.eval("!!document.querySelector('#events .chart-legend')"), 'with its legend')
-        check(page.eval("document.querySelector('#events .math')?.textContent") == 'x^2 + y^2', 'an equation keeps its LaTeX')
+        # Equations: mico sets them, and the page shows them in the colour of its text.
+        page.eval("document.getElementById('chat').scrollTop = 0")
+        check(page.wait("(() => { const all = [...document.querySelectorAll('#events .math')]; "
+                        "return all.length === 10 && all.every(n => n.classList.contains('set')); })()"),
+              'every equation is typeset: ' + str(page.eval("[...document.querySelectorAll('#events .math')].map(n => n.className + ' ' + n.textContent)")))
+        tex = page.eval("[...document.querySelectorAll('#events .math .tex')].map(n => n.textContent)")
+        check(tex == ['$L_{i} = x_{i}^2 * y_{i} * 2$', '$a_1 + b_1$', r'$\frac{a}{b}$', r'$$\sum_{i=1}^n x_i * y_i * z_i$$',
+                      '$$\\begin{align}\na_1 &= b_1 \\\\\nc_1 &= d_1\n\\end{align}$$', r'$\alpha_{1} + \beta_{1}$',
+                      r'$$\int_0^1 f$$', '$|x|$', '$x_1$', '$$x^2 + y^2$$'], f'its LaTeX whole, markdown kept out of it: {tex}')
+        check(page.eval("[...document.querySelectorAll('#events .math .ink')].every(n => { const s = getComputedStyle(n), r = n.getBoundingClientRect(); "
+                        "return (s.maskImage || s.webkitMaskImage).startsWith('url(\"data:image/png;base64,') && "
+                        "s.backgroundColor === s.color && r.width > 4 && r.height > 8; })"), 'drawn as a mask over its own colour')
+        check(page.eval("(() => { const li = document.querySelector('#events li .ink').getBoundingClientRect(); return li.height < 30; })()"),
+              'one in a line is as tall as the line')
+        check(page.eval("document.querySelectorAll('#events td').length") == 2, 'a bar in an equation does not split its cell')
+        plain = page.eval("[...document.querySelectorAll('#events .md p')].find(p => p.textContent.startsWith('It costs'))?.textContent")
+        check(plain == 'It costs $5 and $10; run echo $x $y.', f'prices and code are no equations: {plain}')
+        check(page.eval("[...document.querySelectorAll('#events pre.block')].some(p => p.textContent.trim() === 'echo $a $b')"),
+              'nor is a script')
         # Mermaid: mico draws it as the terminal does, a pie is a bar chart, and
         # a kind it does not draw stays its source.
         drawn = "document.querySelector('#events pre.diagram')?.textContent || ''"

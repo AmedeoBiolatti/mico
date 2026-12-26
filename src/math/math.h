@@ -77,4 +77,18 @@ Image draw(std::string_view src, bool display, int cell_w, int cell_h, float sca
 // The PNG of an image in `fg`, for --math.
 std::string png(const Image& im, Color fg);
 
+// An equation on its own, for a page that sets text in pixels rather than in
+// cells: as large as what is drawn, with where the text's baseline runs.
+struct Typeset {
+  int w = 0, h = 0;            // pixels
+  int depth = 0;               // of those, below the baseline
+  std::vector<uint8_t> alpha;  // coverage, w * h
+};
+// Draws one, `em` CSS pixels to the em at `scale` pixels to each. False when
+// there is nothing to draw, or it is too long or comes out too large.
+bool typeset(std::string_view src, bool display, float em, float scale, Typeset& out);
+// Its coverage as a PNG: black, as opaque as the ink (in sixteen steps, which
+// no eye tells from more), to mask a colour with.
+std::string mask_png(const Typeset& t);
+
 }  // namespace mico::math

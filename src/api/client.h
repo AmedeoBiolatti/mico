@@ -65,6 +65,9 @@
 //               when it is known
 //   diagram    {id, rows | error}  answers `diagram`: rows of [text, ink] runs,
 //               ink "t" text, "l" line, "b" box, "h" title
+//   math       {id, items: [{w, h, depth, data} | {error}]}  answers `math`, an item
+//               each: data is a base64 PNG as opaque as the ink, w by h
+//               pixels, the last `depth` rows below the text's baseline
 //   work_state {path, items: [{id, kind, title, status, at, info, path, key}],
 //               supports_btw, selected, output?}              work panel snapshot
 //   event: {k, at, text?, name?, summary?, detail?, tool?, ok?}
@@ -98,6 +101,10 @@
 //                                      terminal draws it, at most `cols` wide, or
 //                                      wider when it cannot fit: answered by
 //                                      diagram {id, rows} or {id, error}
+//   math {id, em, scale,               equations as LaTeX, without the $ around
+//         items: [{tex, display}]}     them, drawn `em` CSS pixels to the em at
+//                                      `scale` pixels to each, at most kMaxMath of
+//                                      them: answered by math {id, items}
 //   start  {rid, agent, cwd}           an agent mico has an adapter for, in a
 //                                      tracked folder
 //   resume {rid, agent, id, fork}      a stored chat
@@ -129,6 +136,9 @@ inline constexpr int kProtocol = 1;
 // Pictures one `send` may carry.
 inline constexpr size_t kMaxImages = 8;
 
+// Equations one `math` may carry.
+inline constexpr size_t kMaxMath = 64;
+
 // A drawn ```mermaid block, as rows of runs of one ink: 't' text, 'l' line,
 // 'b' box, 'h' title.
 struct DiagramRun {
@@ -139,6 +149,27 @@ using DiagramRows = std::vector<std::vector<DiagramRun>>;
 // Draws `src` at most `cols` wide; false when it is not a kind drawn, does
 // not parse, or does not fit. The drawing lives in a layer above this one.
 using DrawDiagram = std::function<bool(std::string_view src, int cols, DiagramRows& rows)>;
+
+struct MathSource {
+  std::string tex;
+  bool display = false;
+};
+// An equation drawn for a page: `data` a base64 PNG, w by h pixels, `depth` of
+// them below the baseline; empty when it cannot be drawn.
+struct MathPicture {
+  int w = 0, h = 0, depth = 0;
+  std::string data;
+};
+// Those of one ask, in its order. As with Preview below, `done` turns true once
+// they are all there.
+struct MathSheet {
+  std::vector<MathPicture> items;
+  std::atomic<bool> done{false};
+};
+// Starts on `items`, at `em` CSS pixels to the em and `scale` pixels to each. In a
+// layer beside this one, and off the loop: dozens take a while.
+using DrawMath =
+    std::function<std::shared_ptr<const MathSheet>(std::vector<MathSource> items, float em, float scale)>;
 
 // A picture made smaller for where a client shows it, off the loop. `done`
 // turns true once the rest is filled in; nothing is written after that.
@@ -168,6 +199,8 @@ class Client {
   void poll(std::vector<std::string>& out);
   // How `diagram` asks are drawn; without it they are answered as not drawn.
   void set_diagram_drawer(DrawDiagram draw) { draw_diagram_ = std::move(draw); }
+  // How `math` is drawn; without it every equation is answered as not drawn.
+  void set_math_drawer(DrawMath draw) { draw_math_ = std::move(draw); }
   // How pictures are made smaller; without it the originals go.
   void set_preview_maker(MakePreview make) { make_preview_ = std::move(make); }
 
@@ -198,6 +231,8 @@ class Client {
   bool preview_first(const Picture& p, std::string_view data, bool base64, std::shared_ptr<const Preview>& made);
   void send_picture(const Picture& p, std::string_view media, std::string_view data, const Preview* made);
   void diagram(const std::string& id, std::string_view src, int cols);
+  void math(const std::string& id, std::string_view items, float em, float scale);
+  void send_math(const std::string& id, const MathSheet& sheet);
   void start(std::string_view rid, const std::string& agent, const std::string& cwd);
   void resume(std::string_view rid, const std::string& agent, const std::string& id, bool fork);
   void stop(std::string_view rid, uint64_t key);
@@ -246,7 +281,10 @@ class Client {
   std::string agents_sent_;
   std::map<std::string, Chat> chats_;
   DrawDiagram draw_diagram_;
+  DrawMath draw_math_;
   MakePreview make_preview_;
+  struct PendingMath { std::string id; std::shared_ptr<const MathSheet> sheet; };
+  std::vector<PendingMath> pending_maths_;  // being drawn
   struct PendingPicture { Picture ask; std::shared_ptr<const Preview> made; };
   std::vector<PendingPicture> pending_pictures_;
 };
