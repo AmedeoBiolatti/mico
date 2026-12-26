@@ -694,6 +694,9 @@ void WebServer::admit(Conn& c, const std::string& token) {
   c.token = token;
   c.api = std::make_unique<api::Client>(ws_);
   c.api->set_diagram_drawer(draw_diagram);
+  c.api->set_math_drawer([this](std::vector<api::MathSource> items, float em, float scale) {
+    return previews_.ask_math(std::move(items), em, scale);
+  });
   c.api->set_preview_maker([this](std::string_view data, bool base64, int max_w, int max_h) {
     return previews_.ask(data, base64, max_w, max_h);
   });

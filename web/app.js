@@ -66,6 +66,9 @@ const st = {
   diagrams: new Map(),  // "cols\nsource" -> {rows} or {error}: a diagram drawn
   diagramWait: new Map(), // "cols\nsource" -> {msg, boxes}: asked, not yet drawn
   diagramIds: new Map(),  // the id an ask went with -> its "cols\nsource"
+  math: new Map(),      // an equation (mathKey) -> its picture, or {error}
+  mathWait: new Map(),  // an equation -> the nodes that wait for it
+  mathAsks: new Map(),  // the id an ask went with -> {msg, keys}
   work: { open: false, tab: "agent", selected: "", items: [], output: "", supports_btw: false },
 };
 
@@ -182,6 +185,7 @@ function opened() {
   else if (startChat && !st.chat) openChat(startChat, "");
   // Diagrams asked for while the connection was down, or lost with it.
   for (const w of st.diagramWait.values()) send(w.msg);
+  for (const a of st.mathAsks.values()) send(a.msg);
 }
 
 // SHA-256 and HMAC (RFC 2104) over the bytes of strings, as hex. Here rather
@@ -300,6 +304,7 @@ function receive(m) {
     }
     case "image": case "file_image": gotPicture(m); break;
     case "diagram": gotDiagram(m); break;
+    case "math": gotMath(m); break;
     case "error": {
       toast(m.message, true);
       const opening = document.querySelector("#events > .opening");
@@ -1656,8 +1661,8 @@ $("interrupt").onclick = interruptAgent;
 
 // Inline: `code`, **bold**, *italic*, ~~strike~~, [text](url) and bare URLs.
 // Groups: 1 escaped char, 2-3 code, 4 bold italic, 5 bold, 6 italic, 7 strike,
-// 8-9 link, 10 URL.
-const INLINE = /\\([\\`*_{}[\]()#+\-.!|~>])|(`+)([\s\S]*?[^`])\2(?!`)|\*\*\*([^*\n]+?)\*\*\*|\*\*(?=\S)([\s\S]+?\S)\*\*|\*(?=[^\s*])([^*\n]+?)\*(?!\*)|~~([^~\n]+)~~|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>]+)/g;
+// 8-9 link, 10 URL, 11 an equation taken out by takeMath().
+const INLINE = /\\([\\`*_{}[\]()#+\-.!|~>$])|(`+)([\s\S]*?[^`])\2(?!`)|\*\*\*([^*\n]+?)\*\*\*|\*\*(?=\S)([\s\S]+?\S)\*\*|\*(?=[^\s*])([^*\n]+?)\*(?!\*)|~~([^~\n]+)~~|\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>]+)|\uFDD0(\d+)\uFDD1/g;
 
 function safeUrl(u) {
   try {
@@ -1681,16 +1686,24 @@ function inline(parent, text) {
   const rx = new RegExp(INLINE.source, "g");
   let last = 0, m;
   while ((m = rx.exec(text))) {
-    if (m.index > last) parent.append(text.slice(last, m.index));
+    const eq = m[11] !== undefined && maths ? maths[m[11]] : null;
+    let before = text.slice(last, m.index);
     last = rx.lastIndex;
-    if (m[1] !== undefined) parent.append(m[1]);
-    else if (m[2] !== undefined) parent.append(el("code", "", m[3]));
+    if (eq && eq.display) {  // on lines of its own: the breaks around it are its
+      before = before.replace(/\n$/, "");
+      if (text[last] === "\n") rx.lastIndex = ++last;
+    }
+    if (before) parent.append(before);
+    if (eq) parent.append(mathNode(eq));
+    else if (m[11] !== undefined) parent.append(m[0]);
+    else if (m[1] !== undefined) parent.append(m[1]);
+    else if (m[2] !== undefined) parent.append(el("code", "", mathSource(m[3])));
     else if (m[4] !== undefined) { const e = el("strong"); const i = el("em"); inline(i, m[4]); e.append(i); parent.append(e); }
     else if (m[5] !== undefined) { const e = el("strong"); inline(e, m[5]); parent.append(e); }
     else if (m[6] !== undefined) { const e = el("em"); inline(e, m[6]); parent.append(e); }
     else if (m[7] !== undefined) { const e = el("del"); inline(e, m[7]); parent.append(e); }
     else if (m[8] !== undefined) {
-      const a = link("", m[9]);
+      const a = link("", mathSource(m[9]));
       if (a.nodeType === 1) inline(a, m[8]); else a.textContent = m[8];
       parent.append(a);
     } else {
@@ -1704,6 +1717,7 @@ function inline(parent, text) {
       }
       rx.lastIndex = m.index + url.length;
       last = rx.lastIndex;
+      url = mathSource(url);
       parent.append(link(url, url));
     }
   }
@@ -1720,6 +1734,9 @@ const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const indentOf = (l) => l.replace(/\t/g, "    ").match(/^ */)[0].length;
 
 function splitRow(line) {
+  // A bar in a cell is written \|, in an equation too.
+  for (const [, n] of maths ? line.matchAll(/\uFDD0(\d+)\uFDD1/g) : [])
+    if (maths[n]) maths[n].tex = maths[n].tex.replace(/\\\|/g, "|");
   let s = line.trim().replace(/\\\|/g, "\u0000");
   if (s.startsWith("|")) s = s.slice(1);
   if (s.endsWith("|")) s = s.slice(0, -1);
@@ -1733,7 +1750,7 @@ function isTableStart(lines, i) {
 
 function startsBlock(lines, i) {
   const l = lines[i];
-  return FENCE.test(l) || HEAD.test(l) || HR.test(l) || LIST.test(l) || QUOTE.test(l) || isTableStart(lines, i);
+  return MATH_LINE.test(l) || FENCE.test(l) || HEAD.test(l) || HR.test(l) || LIST.test(l) || QUOTE.test(l) || isTableStart(lines, i);
 }
 
 async function copyText(text) {
@@ -1852,7 +1869,15 @@ function list(lines, i) {
   return [ul, i];
 }
 
+// A message, or a part of one: a quote and a list item are read as messages of
+// their own, their equations taken out already.
 function markdown(text) {
+  if (maths) return markdownBlocks(text);
+  maths = [];
+  try { return markdownBlocks(takeMath(text)); } finally { maths = null; }
+}
+
+function markdownBlocks(text) {
   const root = el("div", "md");
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
@@ -1871,21 +1896,13 @@ function markdown(text) {
         body.push(lines[i]);
         i++;
       }
-      root.append(codeBlock(m[2], body.join("\n")));
+      root.append(codeBlock(m[2], mathSource(body.join("\n"))));
     } else if ((m = /^\s*!\[([^\]]*)\]\(\s*([^)\s]+)[^)]*\)\s*$/.exec(line))) {
-      root.append(markdownImage(m[1], m[2]));
+      root.append(markdownImage(mathSource(m[1]), mathSource(m[2])));
       i++;
-    } else if ((m = /^\s*\$\$(.*)$/.exec(line))) {
-      // A display equation: its LaTeX, set apart; there is no typesetter here.
-      let tex = m[1];
+    } else if ((m = MATH_LINE.exec(line)) && maths[m[1]]) {
+      root.append(mathNode(maths[m[1]]));
       i++;
-      if (!/\$\$\s*$/.test(tex)) {
-        const body = [tex];
-        while (i < lines.length && !/\$\$\s*$/.test(lines[i])) { body.push(lines[i]); i++; }
-        if (i < lines.length) body.push(lines[i++]);
-        tex = body.join("\n");
-      }
-      root.append(el("div", "math", tex.replace(/\$\$\s*$/, "").trim()));
     } else if ((m = HEAD.exec(line))) {
       const h = el("h" + m[1].length);
       inline(h, m[2]);
@@ -1919,6 +1936,194 @@ function markdown(text) {
   return root;
 }
 
+// ----------------------------------------------------------------- equations
+
+// A message's equations are taken out before its markdown is read, and stand in
+// it as a mark: to markdown their _ and * are emphasis, their \\ and \( escapes,
+// and their | ends a table's cell. The forms are those the terminal knows: $…$ and
+// \(…\) in a line; $$…$$, \[…\] and a bare \begin{align}…\end{align} on their own.
+let maths = null;  // those of the message being read: {tex, display, source}
+const MATH_LINE = /^\s*\uFDD0(\d+)\uFDD1\s*$/;
+const ENVS = "equation|align|aligned|alignat|flalign|gather|gathered|multline|eqnarray|displaymath|split|cases|array|[pbvBV]?matrix";
+const LEAD = String.raw`[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*`;  // a quote's bars, a list's markers
+// What may open an equation, and what is not to be looked into. Only openers: what
+// closes them is searched for apart, so that no text makes this go back and forth.
+const MATH_OPEN = new RegExp([
+  `^(?<lead>${LEAD})(?:(?<fence>\\x60{3,}|~{3,})|(?<block>\\$\\$(?!\\$)|\\\\\\[|\\\\begin\\{(?<env>(?:${ENVS})\\*?)\\}))`,
+  String.raw`(?<ticks>\x60+)`,
+  String.raw`\\[\\$\x60]`,
+  String.raw`https?:\/\/[^\s<>]+`,
+  String.raw`\]\([^)\s]*\)`,
+  String.raw`(?<open>\$+|\\\[|\\\()`,
+].join("|"), "gm");
+const DOLLAR = /((?:\\[^\n]|[^$\\\n`]){1,1000})\$/y;  // up to the dollar that closes one
+
+// $…$ is also two prices, or two shell variables: "$5 and $10", "$HOME/$USER".
+// As pandoc has it, no space inside the dollars and no digit after them; and
+// nothing that runs on into a name.
+function isMath(tex, before, after) {
+  return !/^\s/.test(tex) && !/[\s\/:,;=]$/.test(tex) && !/[\w$\\]/.test(before) && !/[\dA-Z_{$]/.test(after) &&
+         !(/[a-z]/.test(after) && /[-+.]$/.test(tex));
+}
+
+function takeMath(text) {
+  text = text.replace(/[\uFDD0\uFDD1]/g, "\uFFFD");
+  if (!/[$\\]/.test(text)) return text;
+  // Where `what` is next, from `from` on: asked with ever later places, so an
+  // answer still ahead holds, and nothing is searched for twice.
+  const ahead = new Map();
+  const next = (what, from) => {
+    let at = ahead.get(what);
+    if (at === undefined || at < from) {
+      at = what === "\n\n" ? text.slice(from).search(/\n[ \t]*\n/) : text.indexOf(what, from);
+      if (at < 0) at = Infinity;
+      else if (what === "\n\n") at += from;
+      ahead.set(what, at);
+    }
+    return at;
+  };
+  const rx = new RegExp(MATH_OPEN.source, "gm");
+  let out = "", last = 0, m;
+  const take = (from, lead, tex, end, display) => {
+    if (lead.includes(">")) tex = tex.replace(/\n[ \t]*>[ \t]?/g, "\n");
+    out += text.slice(last, from) + `\uFDD0${maths.length}\uFDD1`;
+    maths.push({ tex: tex.trim(), display, source: text.slice(from, end) });
+    last = rx.lastIndex = end;
+  };
+  while ((m = rx.exec(text))) {
+    const g = m.groups, at = rx.lastIndex;
+    if (g.fence) {
+      const close = new RegExp(`^${LEAD}${g.fence}[\`~]*[ \\t]*$`, "gm");
+      close.lastIndex = at;
+      if (text.indexOf("\n", at) < 0 || !close.exec(text)) break;  // code to the end
+      rx.lastIndex = close.lastIndex;
+    } else if (g.ticks) {
+      const run = /`+/g, stop = next("\n\n", at);
+      run.lastIndex = at;
+      for (let r; (r = run.exec(text)) && r.index < stop;)
+        if (r[0].length === g.ticks.length) { rx.lastIndex = run.lastIndex; break; }
+    } else if (g.block) {
+      const lead = g.lead, from = m.index + lead.length;
+      const closer = g.env ? `\\end{${g.env}}` : g.block === "$$" ? "$$" : "\\]";
+      const close = next(closer, at), end = close + closer.length;
+      const tex = close - at <= 8000 ? text.slice(at, close) : "";
+      // \[x\] with more on its line is an escaped [x], unless it says something.
+      const escaped = g.block === "\\[" && !/[\\^_=\n]/.test(tex) && /\S/.test(text.slice(end, next("\n", end)));
+      if (tex.trim() && !escaped) take(from, lead, g.env ? text.slice(from, end) : tex, end, true);
+    } else if (g.open === "$") {
+      DOLLAR.lastIndex = at;
+      const d = DOLLAR.exec(text);
+      if (d && isMath(d[1], text[m.index - 1] || "", text[at + d[0].length] || "")) take(m.index, "", d[1], at + d[0].length, false);
+    } else if (g.open === "$$" || g.open === "\\[") {
+      const closer = g.open === "$$" ? "$$" : "\\]", close = next(closer, at);
+      const tex = close < next("\n", at) ? text.slice(at, close) : "";
+      if (tex.trim() && (closer === "$$" ? text[close + 2] !== "$" : /[\\^_=]/.test(tex))) take(m.index, "", tex, close + 2, true);
+    } else if (g.open === "\\(") {
+      const close = next("\\)", at);
+      const tex = close - at <= 2000 && close < next("\n\n", at) ? text.slice(at, close) : "";
+      if (tex.trim()) take(m.index, "", tex, close + 2, false);
+    }
+  }
+  return out + text.slice(last);
+}
+
+// `s` with its equations as they were written, for what is shown as it is.
+function mathSource(s) {
+  return maths ? s.replace(/\uFDD0(\d+)\uFDD1/g, (all, n) => maths[n] ? maths[n].source : all) : s;
+}
+
+const mathKey = (eq) => (eq.display ? "D" : "I") + eq.tex;
+
+// An equation: its LaTeX until mico has set it, as the terminal shows it, and
+// under the picture from then on, for whoever selects it or has it read out.
+function mathNode(eq) {
+  const n = el("span", "math" + (eq.display ? " display" : ""));
+  n.title = eq.tex;
+  n.append(el("span", "tex", eq.display ? `$$${eq.tex}$$` : `$${eq.tex}$`));
+  const done = st.math.get(mathKey(eq));
+  if (done) showMath(n, done);
+  else {
+    n._math = eq;
+    queueMicrotask(() => askMath(n));  // once it is on the page
+  }
+  return n;
+}
+
+// As with pictures: once it is within a screen of being seen.
+let nearMath = null;
+function askMath(n) {
+  if (!box().contains(n)) return wantMath(n);
+  if (!nearMath)
+    nearMath = new IntersectionObserver((seen) => {
+      for (const e of seen) {
+        if (!e.isIntersecting) continue;
+        nearMath.unobserve(e.target);
+        wantMath(e.target);
+      }
+    }, { root: box(), rootMargin: "100% 0px" });
+  nearMath.observe(n);
+}
+
+let mathQueue = [];
+function wantMath(n) {
+  const eq = n._math;
+  if (!eq) return;
+  delete n._math;
+  const key = mathKey(eq), done = st.math.get(key), wait = st.mathWait.get(key);
+  if (done) return showMath(n, done);
+  if (wait) return void wait.push(n);
+  st.mathWait.set(key, [n]);
+  if (!mathQueue.length) queueMicrotask(sendMath);  // with the others found now
+  mathQueue.push(eq);
+}
+
+function sendMath() {
+  const all = mathQueue;
+  mathQueue = [];
+  // The font of what they stand in, and a size at which their x is as tall as its x.
+  const font = parseFloat(getComputedStyle($("events")).fontSize) || 16;
+  const scale = Math.min(Math.max(window.devicePixelRatio || 1, 1), 3);
+  for (let i = 0; i < all.length; i += 32) {
+    const some = all.slice(i, i + 32);
+    const msg = { type: "math", id: String(++st.rid), em: font * 1.18, scale,
+                  items: some.map((eq) => ({ tex: eq.tex, display: eq.display })) };
+    st.mathAsks.set(msg.id, { msg, keys: some.map(mathKey), px: font * scale });
+    send(msg);  // or once connected: opened() asks again
+  }
+}
+
+function gotMath(m) {
+  const ask = st.mathAsks.get(m.id);
+  if (!ask) return;
+  st.mathAsks.delete(m.id);
+  if (st.math.size >= 3000) st.math.clear();
+  ask.keys.forEach((key, i) => {
+    const r = (m.items || [])[i] || {};
+    const done = r.data ? { ...r, px: ask.px } : { error: r.error || "not drawn" };
+    st.math.set(key, done);
+    for (const n of st.mathWait.get(key) || []) keepPlace(n, () => showMath(n, done));
+    st.mathWait.delete(key);
+  });
+  if (st.atBottom) scrollToBottom();
+}
+
+// Drawn as a mask over the text's own colour, so it follows the theme, and
+// measured in em, so it follows the text's size.
+function showMath(n, done) {
+  if (!done.data || n.classList.contains("set")) return;
+  const ink = el("span", "ink"), em = (px) => px / done.px + "em";
+  const url = `url("data:image/png;base64,${done.data}")`;
+  ink.style.width = em(done.w);
+  ink.style.aspectRatio = `${done.w} / ${done.h}`;
+  if (n.classList.contains("display")) ink.style.minWidth = em(done.w * 0.7);  // narrower, it scrolls
+  else ink.style.verticalAlign = em(-done.depth);
+  ink.style.webkitMaskImage = url;
+  ink.style.maskImage = url;
+  ink.setAttribute("aria-hidden", "true");
+  n.classList.add("set");
+  n.prepend(ink);
+}
+
 // ------------------------------------------------------------------ pictures
 
 const MEDIA = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -1939,8 +2144,9 @@ function noPicture(fig, alt) {
 // where it is. Safari has no scroll anchoring to do that.
 const ANCHORS = !!window.CSS && CSS.supports("overflow-anchor", "auto");
 function keepPlace(node, change) {
+  if (ANCHORS || st.atBottom) return void change();
   const c = box(), top = c.scrollTop, tall = c.scrollHeight;
-  const above = !ANCHORS && !st.atBottom && node.getBoundingClientRect().bottom < c.getBoundingClientRect().top;
+  const above = node.getBoundingClientRect().bottom < c.getBoundingClientRect().top;
   change();
   if (above) c.scrollTop = top + c.scrollHeight - tall;
 }

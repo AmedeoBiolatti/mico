@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "base/base64.h"
+#include "math/math.h"
 #include "math/picture.h"
 
 namespace mico {
@@ -21,14 +22,12 @@ constexpr size_t kSmall = 64u << 10;
 // What is kept of the pictures made, and how many.
 constexpr size_t kKeepBytes = 16u << 20;
 constexpr size_t kKeepCount = 512;
-// Pictures waiting for a thread, in bytes: past that, the originals go.
+// What waits for a thread, in bytes: past that, original pictures go.
 constexpr size_t kMaxWaiting = 64u << 20;
 
 struct Job {
-  std::string data;
-  bool base64 = false;
-  int max_w = 0, max_h = 0;
-  std::shared_ptr<api::Preview> out;
+  size_t bytes = 0;
+  std::function<void()> work;
 };
 
 // Fills in `out`. Left without data, the original is to go: it is small, an
@@ -49,13 +48,21 @@ void make(std::string_view data, bool base64, int max_w, int max_h, api::Preview
   base64_append(reinterpret_cast<const uint8_t*>(webp.data()), webp.size(), out.data);
 }
 
+void draw(const api::MathSource& src, float em, float scale, api::MathPicture& out) {
+  math::Typeset t;
+  if (!math::typeset(src.tex, src.display, em, scale, t)) return;
+  out.w = t.w, out.h = t.h, out.depth = t.depth;
+  const std::string png = math::mask_png(t);
+  base64_append(reinterpret_cast<const uint8_t*>(png.data()), png.size(), out.data);
+}
+
 }  // namespace
 
 struct Previews::Shared {
   std::mutex mu;
   std::condition_variable cv;
   std::deque<Job> todo;
-  size_t waiting = 0;  // bytes in `todo`
+  size_t waiting = 0;  // bytes held by `todo`
   bool stop = false;
   int fd = -1;
 
@@ -73,10 +80,9 @@ struct Previews::Shared {
         // Last asked, first made: while scrolling, what is on screen now.
         j = std::move(todo.back());
         todo.pop_back();
-        waiting -= j.data.size();
+        waiting -= j.bytes;
       }
-      make(j.data, j.base64, j.max_w, j.max_h, *j.out);
-      j.out->done.store(true, std::memory_order_release);
+      j.work();
       const uint64_t one = 1;
       if (fd >= 0 && write(fd, &one, sizeof one) < 0) {}  // full: readable already
     }
@@ -110,6 +116,37 @@ void Previews::trim() {
   }
 }
 
+bool Previews::start(size_t bytes, std::function<void()> work) {
+  if (!shared_) {
+    shared_ = std::make_shared<Shared>();
+    shared_->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    // Never joined: one may be waiting on a picture's decoder.
+    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 3u);
+    for (unsigned i = 0; i < n; i++) std::thread([s = shared_] { s->run(); }).detach();
+  }
+  {
+    std::lock_guard<std::mutex> lock(shared_->mu);
+    if (shared_->waiting + bytes > kMaxWaiting) return false;
+    shared_->waiting += bytes;
+    shared_->todo.push_back(Job{bytes, std::move(work)});
+  }
+  shared_->cv.notify_one();
+  return true;
+}
+
+std::shared_ptr<const api::MathSheet> Previews::ask_math(std::vector<api::MathSource> items, float em, float scale) {
+  auto out = std::make_shared<api::MathSheet>();
+  out->items.resize(items.size());
+  size_t bytes = 1024;
+  for (const auto& src : items) bytes += sizeof src + src.tex.size();
+  const bool started = start(bytes, [out, em, scale, items = std::move(items)] {
+    for (size_t i = 0; i < items.size(); i++) draw(items[i], em, scale, out->items[i]);
+    out->done.store(true, std::memory_order_release);
+  });
+  if (!started) out->done.store(true, std::memory_order_release);
+  return out;
+}
+
 std::shared_ptr<const api::Preview> Previews::ask(std::string_view data, bool base64, int max_w, int max_h) {
   // Named by what it holds, so a file written again is another picture.
   const size_t hash = std::hash<std::string_view>{}(data);
@@ -127,23 +164,14 @@ std::shared_ptr<const api::Preview> Previews::ask(std::string_view data, bool ba
     out->done.store(true, std::memory_order_release);
     return out;
   }
-  if (!shared_) {
-    shared_ = std::make_shared<Shared>();
-    shared_->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    // Never joined: one may be waiting on a picture's decoder.
-    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 3u);
-    for (unsigned i = 0; i < n; i++) std::thread([s = shared_] { s->run(); }).detach();
+  const bool started = start(data.size(), [out, data = std::string(data), base64, max_w, max_h] {
+    make(data, base64, max_w, max_h, *out);
+    out->done.store(true, std::memory_order_release);
+  });
+  if (!started) {
+    out->done.store(true, std::memory_order_release);
+    return out;
   }
-  {
-    std::lock_guard<std::mutex> lock(shared_->mu);
-    if (shared_->waiting + data.size() > kMaxWaiting) {
-      out->done.store(true, std::memory_order_release);
-      return out;
-    }
-    shared_->waiting += data.size();
-    shared_->todo.push_back(Job{std::string(data), base64, max_w, max_h, out});
-  }
-  shared_->cv.notify_one();
   kept_.push_back(Kept{hash, data.size(), max_w, max_h, out});
   trim();
   return out;

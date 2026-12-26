@@ -330,9 +330,13 @@ was.
   state and sequence diagrams, laid out for the chat's width (a phone's
   included) and scrolled sideways when one cannot fit; a pie is a bar chart.
   **Source** shows the block's code instead, and **Copy** copies it. A kind
-  mico does not draw (gantt, class, ER…) shows as code. A chart read from a
-  data file and typeset equations are terminal-only for now; an equation
-  shows its LaTeX.
+  mico does not draw (gantt, class, ER…) shows as code. **Equations** (`$…$`
+  and `\(…\)` in a line; `$$…$$`, `\[…\]` and a bare
+  `\begin{align}…\end{align}` on their own) are typeset by mico as in the
+  terminal, in the text's colour and size; one too wide for the screen scrolls
+  sideways. They copy as LaTeX, and one mico cannot draw shows it. Two prices
+  in a line (`$5 and $10`) are not an equation. A chart read from a data file
+  is terminal-only for now.
 - **A phone gets one screen at a time**, the list, a folder, then the chat, as
   the terminal does below 80 columns, each with a ‹ that is the browser's own
   back (so the phone's back gesture works), tap targets that fit a thumb, and a
