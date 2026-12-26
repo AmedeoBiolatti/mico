@@ -315,8 +315,12 @@ was.
   remembered in the browser.
 - **Pictures** a chat holds (screenshots, an image the agent read) and local
   files a message shows with `![alt](/path/to/file.png)` are drawn as images,
-  fetched when they scroll into the chat. A click or tap opens one on its own,
-  over the page, to be zoomed there: pinch, scroll the wheel, press + and −,
+  fetched when they come within a screen of being seen. What is fetched is a
+  copy that fits the message, a WebP of a seventh of the size or so for a large
+  screenshot, made by worker threads and kept a while; a picture under 64 KB, a
+  GIF, and every picture where the system has no libwebp come as they are. A
+  click or tap opens one on its own, over the page, where the original takes
+  the copy's place as soon as it is there, to be zoomed: pinch, scroll the wheel, press + and −,
   or double-tap where to look; drag to move around a zoomed picture. Esc,
   ×, the browser's back, or a tap beside an unzoomed picture closes it. The
   page itself does not pinch-zoom, which only made its bars bigger. **Charts**

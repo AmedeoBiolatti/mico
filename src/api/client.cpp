@@ -26,6 +26,8 @@ constexpr size_t kTailEvents = 200;
 // The rest of the window follows in a message of its own, so the end of the
 // chat shows while the rest is on its way.
 constexpr size_t kFirstEvents = 40;
+// The largest side of a picture made smaller for a client, in pixels.
+constexpr int kMaxPreview = 4096;
 
 // The window read afresh at the end of the file, back to about a screen.
 void fill_tail(Conversation& conv) {
@@ -90,7 +92,7 @@ Client::~Client() = default;
 void Client::receive(std::string_view message) {
   std::string type, path, rid, agent, cwd, id, text;
   uint64_t key = 0;
-  int index = -1, cols = 0;
+  int index = -1, cols = 0, max_w = 0, max_h = 0;
   std::string tool, note, file, item, action, title, field;
   bool panel_open = false, on = false;
   uint64_t at = 0, off = 0, len = 0;
@@ -117,6 +119,8 @@ void Client::receive(std::string_view message) {
     else if (k == "fork") fork = v.is_true();
     else if (k == "index" && v.type == js::Type::Number) index = std::atoi(std::string(v.raw).c_str());
     else if (k == "cols" && v.type == js::Type::Number) cols = std::atoi(std::string(v.raw).c_str());
+    else if ((k == "max_w" || k == "max_h") && v.type == js::Type::Number)
+      (k == "max_w" ? max_w : max_h) = std::clamp(std::atoi(std::string(v.raw).c_str()), 0, kMaxPreview);
     else if (k == "file") file = text_of(v);
     else if (k == "at" || k == "off" || k == "len")
       (k == "at" ? at : k == "off" ? off : len) = std::strtoull(std::string(v.raw).c_str(), nullptr, 10);
@@ -139,10 +143,11 @@ void Client::receive(std::string_view message) {
   if (type == "older") return older(path);
   if (type == "close") {
     chats_.erase(path);
+    std::erase_if(pending_pictures_, [&](const PendingPicture& p) { return p.ask.path == path; });
     return;
   }
-  if (type == "image") return image(path, at, off, len);
-  if (type == "file_image") return file_image(path, file);
+  if (type == "image") return image(Picture{path, {}, at, off, len, max_w, max_h});
+  if (type == "file_image") return file_image(Picture{path, file, 0, 0, 0, max_w, max_h});
   if (type == "diagram") return diagram(id, text, cols);
   if (type == "start") return start(rid, agent, cwd);
   if (type == "resume") return resume(rid, agent, id, fork);
@@ -200,6 +205,18 @@ void Client::poll(std::vector<std::string>& out) {
     }
     return true;
   });
+  // Pictures made smaller since. Where none could be, the original goes.
+  std::vector<PendingPicture> made;
+  for (size_t i = 0; i < pending_pictures_.size();) {
+    if (!pending_pictures_[i].made->done.load(std::memory_order_acquire)) { i++; continue; }
+    made.push_back(std::move(pending_pictures_[i]));
+    pending_pictures_.erase(pending_pictures_.begin() + long(i));
+  }
+  for (const PendingPicture& p : made) {
+    if (!p.made->data.empty()) send_picture(p.ask, p.made->media, p.made->data, p.made.get());
+    else if (p.ask.file.empty()) image(p.ask, p.made.get());
+    else file_image(p.ask, p.made.get());
+  }
   send_agents(out);
   for (auto& m : queued_) out.push_back(std::move(m));
   queued_.clear();
@@ -310,33 +327,58 @@ void Client::btw(std::string_view rid, uint64_t key, const std::string& text, co
   result(rid, true, {}, key);
 }
 
+bool Client::preview_first(const Picture& p, std::string_view data, bool base64,
+                           std::shared_ptr<const Preview>& made) {
+  if (!make_preview_ || p.max_w <= 0 || p.max_h <= 0) return false;
+  made = make_preview_(data, base64, p.max_w, p.max_h);
+  if (!made || made->done.load(std::memory_order_acquire)) return false;
+  pending_pictures_.push_back(PendingPicture{p, std::move(made)});
+  return true;
+}
+
+void Client::send_picture(const Picture& p, std::string_view media, std::string_view data, const Preview* made) {
+  const bool preview = made && !made->data.empty();
+  std::string m;
+  jw::Writer w(m);
+  w.begin_object().field("type", p.file.empty() ? "image" : "file_image").field("path", p.path);
+  if (p.file.empty()) w.field("at", p.at).field("off", p.off);
+  else w.field("file", p.file);
+  if (made && made->w > 0) w.field("w", made->w).field("h", made->h);
+  if (preview) w.field("preview", true);
+  w.field("media", preview ? std::string_view(made->media) : media);
+  w.field("data", preview ? std::string_view(made->data) : data).end_object();
+  queued_.push_back(std::move(m));
+}
+
 // A picture a chat holds, sent when the page asks: found in the line at byte
 // `at`, as the images of that line list it, never by a client's own offsets.
-void Client::image(const std::string& path, uint64_t at, uint64_t off, uint64_t len) {
-  auto it = chats_.find(path);
-  if (it == chats_.end()) return error("not open: " + path);
+void Client::image(const Picture& p, const Preview* made) {
+  auto it = chats_.find(p.path);
+  if (it == chats_.end()) return error("not open: " + p.path);
   const Conversation& conv = *it->second.conv;
   const size_t n = conv.file().line_count();
-  size_t i = n ? conv.file().line_at_byte(size_t(at)) : 0;
-  if (i < n && conv.file().line_offset(i) != at && i > 0 && conv.file().line_offset(i - 1) == at) i--;
-  if (i >= n || conv.file().line_offset(i) != at) return;
+  size_t i = n ? conv.file().line_at_byte(size_t(p.at)) : 0;
+  if (i < n && conv.file().line_offset(i) != p.at && i > 0 && conv.file().line_offset(i - 1) == p.at) i--;
+  if (i >= n || conv.file().line_offset(i) != p.at) return;
   const std::string_view line = conv.file().line(i);
   for (const LineImage& im : line_images(line)) {
-    if (im.at != off || im.len != len || im.at + im.len > line.size()) continue;
-    std::string m;
-    jw::Writer w(m);
-    w.begin_object().field("type", "image").field("path", path).field("at", at).field("off", off);
+    if (im.at != p.off || im.len != p.len || im.at + im.len > line.size()) continue;
+    std::string_view data = line.substr(im.at, im.len);
     // A picture kept in a file of its own goes as its base64, like any other.
     std::string kept;
-    if (std::string_view ref = line.substr(im.at, im.len); ref.starts_with("blob:")) {
+    if (data.starts_with("blob:")) {
       std::string bytes;
-      if (!conv.adapter() || !conv.adapter()->image_blob(ref, bytes)) return;
+      if (!conv.adapter() || !conv.adapter()->image_blob(data, bytes)) return;
       kept.reserve(bytes.size() * 4 / 3 + 4);
       base64_append(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), kept);
+      if (!kept.empty()) data = kept;
     }
-    w.field("media", im.media).field("data", kept.empty() ? line.substr(im.at, im.len) : std::string_view(kept)).end_object();
-    queued_.push_back(std::move(m));
-    return;
+    std::shared_ptr<const Preview> ready;
+    if (!made) {
+      if (preview_first(p, data, true, ready)) return;
+      made = ready.get();
+    }
+    return send_picture(p, im.media, data, made);
   }
 }
 
@@ -372,15 +414,16 @@ void Client::diagram(const std::string& id, std::string_view src, int cols) {
 
 // A picture file an assistant's markdown points at: only a real image of a
 // sensible size, by its bytes and not its name.
-void Client::file_image(const std::string& path, const std::string& file) {
-  std::string m;
-  jw::Writer w(m);
-  w.begin_object().field("type", "file_image").field("path", path).field("file", file);
+void Client::file_image(const Picture& p, const Preview* made) {
+  const std::string& file = p.file;
   const auto fail = [&](const char* why) {
+    std::string m;
+    jw::Writer w(m);
+    w.begin_object().field("type", "file_image").field("path", p.path).field("file", file);
     w.field("error", why).end_object();
     queued_.push_back(std::move(m));
   };
-  if (!chats_.count(path)) return error("not open: " + path);
+  if (!chats_.count(p.path)) return error("not open: " + p.path);
   if (file.empty() || file[0] != '/' || file.find("/../") != std::string::npos || file.ends_with("/..")) return fail("not a path");
   constexpr size_t kMax = 12u << 20;
   FILE* f = fopen(file.c_str(), "rb");
@@ -396,10 +439,16 @@ void Client::file_image(const std::string& path, const std::string& file) {
                       : b.starts_with("GIF8") ? "image/gif"
                       : b.size() > 12 && b.substr(0, 4) == "RIFF" && b.substr(8, 4) == "WEBP" ? "image/webp" : nullptr;
   if (!media) return fail("not an image");
+  std::shared_ptr<const Preview> ready;
+  if (!made) {
+    if (preview_first(p, bytes, false, ready)) return;
+    made = ready.get();
+  }
+  // Made already: its original is not wanted.
+  if (made && !made->data.empty()) return send_picture(p, media, {}, made);
   std::string data;
   base64_append(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), data);
-  w.field("media", media).field("data", data).end_object();
-  queued_.push_back(std::move(m));
+  send_picture(p, media, data, made);
 }
 
 void Client::older(const std::string& path) {

@@ -1929,16 +1929,52 @@ function picture(alt) {
   return fig;
 }
 
-function showPicture(fig, alt, media, data) {
+// Only what it is called, where it cannot be shown.
+function noPicture(fig, alt) {
+  fig.classList.remove("loading");
+  fig.replaceChildren(el("span", "cap", alt || "image"));
+}
+
+// Changes `node`, which may change its height, and keeps what is read below it
+// where it is. Safari has no scroll anchoring to do that.
+const ANCHORS = !!window.CSS && CSS.supports("overflow-anchor", "auto");
+function keepPlace(node, change) {
+  const c = box(), top = c.scrollTop, tall = c.scrollHeight;
+  const above = !ANCHORS && !st.atBottom && node.getBoundingClientRect().bottom < c.getBoundingClientRect().top;
+  change();
+  if (above) c.scrollTop = top + c.scrollHeight - tall;
+}
+
+// The most a picture takes in a message, in CSS px (figure.pic img).
+const PIC_W = 560, PIC_H = 420;
+
+// The pixels a picture is shown in here: mico sends a copy that fits them, not
+// the megabyte a screenshot weighs. Two to a CSS px at most, sharp enough at
+// this size (the viewer has the original); the width in steps, so that a
+// window a little wider asks for the copy mico has already made.
+function picBox() {
+  const d = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+  const w = Math.min(PIC_W, box().clientWidth || PIC_W) * d;
+  return { max_w: Math.ceil(w / 160) * 160, max_h: Math.ceil(PIC_H * d) };
+}
+
+// `m`: the answer that brought it. `msg`: what asks for it.
+function showPicture(fig, alt, m, msg) {
   fig.classList.remove("loading");
   fig.replaceChildren();
-  if (!MEDIA.has(media)) { fig.append(el("span", "cap", alt || "image")); return; }
+  if (!MEDIA.has(m.media)) return noPicture(fig, alt);
   const img = el("img");
   img.alt = alt || "image";
-  // It has its height only once decoded: a chat read at its end stays there.
+  if (m.w > 0 && m.h > 0) {
+    // As large as the original would be, and at once, before it is decoded.
+    img.style.width = Math.min(m.w, PIC_W, PIC_H * m.w / m.h) + "px";
+    img.style.aspectRatio = `${m.w} / ${m.h}`;
+  }
+  // Without its size it has a height only once decoded: a chat read at its end stays there.
   img.onload = () => { if (st.atBottom) scrollToBottom(); };
-  img.src = `data:${media};base64,${data}`;
-  img.onclick = () => openViewer(img.src, img.alt);
+  img.src = `data:${m.media};base64,${m.data}`;
+  const pic = m.preview ? { msg, w: m.w, h: m.h, full: "" } : null;
+  img.onclick = () => openViewer(pic && pic.full || img.src, img.alt, pic);
   img.title = "Open to zoom";
   fig.append(img);
   if (alt) fig.append(el("figcaption", "", alt));
@@ -1951,7 +1987,8 @@ const viewer = { node: null, img: null, s: 1, x: 0, y: 0, pts: new Map(), pinch:
 
 function viewerFit() {
   const v = viewer, r = v.node.getBoundingClientRect();
-  const w = v.img.naturalWidth || 1, h = v.img.naturalHeight || 1;
+  // The original's size, also while a smaller copy stands in for it.
+  const w = v.pic && v.pic.w || v.img.naturalWidth || 1, h = v.pic && v.pic.h || v.img.naturalHeight || 1;
   // At 1 the picture fits the screen, never larger than its own pixels.
   const k = Math.min(r.width / w, r.height / h, 1);
   v.base = { w: w * k, h: h * k, cw: r.width, ch: r.height };
@@ -1986,7 +2023,9 @@ function viewerZoom(f, px, py) {
   viewerDraw();
 }
 
-function openViewer(src, alt) {
+// `pic`: what `src` is a smaller copy of, when it is one. The original is asked
+// for then, and takes its place where it is, zoomed or not.
+function openViewer(src, alt, pic) {
   if (!viewer.node) {
     const n = el("div");
     n.id = "viewer";
@@ -2078,8 +2117,10 @@ function openViewer(src, alt) {
   }
   const v = viewer;
   v.s = 1; v.x = v.y = 0; v.pts.clear(); v.pinch = v.drag = null; v.tap = 0;
+  v.pic = pic || null;
   v.img.alt = alt || "image";
   v.img.src = src;
+  if (pic && !pic.full) askOriginal(pic);
   v.node.hidden = false;
   v.opener = document.activeElement;
   const show = () => { viewerFit(); viewerDraw(); };
@@ -2100,28 +2141,60 @@ function closeViewer() {
 function hideViewer() {
   if (!viewer.node || viewer.node.hidden) return;
   viewer.node.hidden = true;
+  viewer.pic = null;
   viewer.img.removeAttribute("src");
   if (viewer.opener && viewer.opener.focus) viewer.opener.focus();
 }
 
-function ask(key, fig, alt, msg) {
-  if (!st.chat || !st.chat.path) { fig.firstChild.textContent = alt || "image"; return; }
+// A picture is asked for once it is within a screen of being seen: a chat's
+// history holds megabytes of them, and what is said meanwhile comes over the
+// same socket, behind them.
+let nearScreen = null;
+function ask(fig, alt, msg) {
+  if (!st.chat || !st.chat.path) return noPicture(fig, alt);
+  if (!nearScreen)
+    nearScreen = new IntersectionObserver((seen) => {
+      for (const e of seen) {
+        // Of a chat left meanwhile: seen again when that chat is gone back to.
+        const a = e.target._ask;
+        if (!e.isIntersecting || !a || !st.chat || st.chat.path !== a.msg.path) continue;
+        nearScreen.unobserve(e.target);
+        askNow(e.target);
+      }
+    }, { root: box(), rootMargin: "100% 0px" });
+  fig._ask = { alt, msg: { ...msg, path: st.chat.path } };
+  nearScreen.observe(fig);
+}
+
+const picKey = (m) => m.type === "image" ? `t:${m.at}:${m.off}` : `f:${m.file}`;
+
+function askNow(fig) {
+  const { alt, msg } = fig._ask, key = picKey(msg);
+  delete fig._ask;
   const wait = st.pics.get(key);
   if (wait) return void wait.figs.push({ fig, alt });
-  msg = { ...msg, path: st.chat.path };
-  st.pics.set(key, { msg, figs: [{ fig, alt }] });
+  const sized = { ...msg, ...picBox() };
+  st.pics.set(key, { msg: sized, figs: [{ fig, alt }] });
+  send(sized);
+}
+
+// The original of a picture shown as a smaller copy, for the viewer.
+function askOriginal(pic) {
+  const key = "full:" + picKey(pic.msg);
+  if (st.pics.has(key)) return;
+  const { max_w, max_h, ...msg } = pic.msg;
+  st.pics.set(key, { msg, pic });
   send(msg);
 }
 
-// An image the transcript holds: asked for when it is drawn, kept off the
-// wire until then.
+// An image the transcript holds.
 function pictureNode(ev) {
   const n = el("div", "ev assistant");
   const [, off, len] = (ev.summary || "").split(" ");
   const fig = picture("");
   n.append(fig);
-  if (off === undefined || len === undefined) { fig.firstChild.textContent = "image"; return n; }
-  ask(`t:${ev.at}:${off}`, fig, "", { type: "image", at: ev.at, off: Number(off), len: Number(len) });
+  if (off === undefined || len === undefined) { noPicture(fig, ""); return n; }
+  ask(fig, "", { type: "image", at: ev.at, off: Number(off), len: Number(len) });
   return n;
 }
 
@@ -2136,18 +2209,27 @@ function markdownImage(alt, target) {
     return p;
   }
   const fig = picture(alt);
-  ask(`f:${file}`, fig, alt, { type: "file_image", file });
+  ask(fig, alt, { type: "file_image", file });
   return fig;
 }
 
 function gotPicture(m) {
   if (!st.chat || m.path !== st.chat.path) return;
-  const key = m.type === "image" ? `t:${m.at}:${m.off}` : `f:${m.file}`;
+  const key = picKey(m), full = !m.preview && st.pics.get("full:" + key);
+  if (full) {
+    st.pics.delete("full:" + key);
+    if (!m.error && MEDIA.has(m.media)) {
+      full.pic.full = `data:${m.media};base64,${m.data}`;
+      if (viewer.pic === full.pic) viewer.img.src = full.pic.full;
+    }
+  }
   const wait = st.pics.get(key);
   st.pics.delete(key);
   for (const { fig, alt } of wait ? wait.figs : []) {
-    if (m.error) { fig.classList.remove("loading"); fig.replaceChildren(el("span", "cap", `${alt || "image"} (${m.error})`)); }
-    else showPicture(fig, alt, m.media, m.data);
+    keepPlace(fig, () => {
+      if (m.error) noPicture(fig, `${alt || "image"} (${m.error})`);
+      else showPicture(fig, alt, m, wait.msg);
+    });
   }
   if (st.atBottom) scrollToBottom();
 }

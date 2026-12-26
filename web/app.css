@@ -714,6 +714,9 @@ html, body { touch-action: pan-x pan-y; }
 }
 figure.pic figcaption, figure.pic .cap { color: var(--dim); font-size: 12.5px; margin-top: 4px; }
 figure.pic.loading .cap { font-style: italic; }
+/* About the room it will take: those further up are not all near the screen,
+   and asked for, only because none has its height yet. */
+figure.pic.loading { min-height: 200px; }
 .chart { margin: 10px 0; gap: 12px; }
 .chart-one { min-width: 0; color: var(--ink); }
 .chart-title { font-weight: 600; font-size: 13.5px; margin-bottom: 2px; }

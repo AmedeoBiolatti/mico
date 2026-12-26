@@ -7735,6 +7735,45 @@ int run_selftest() {
         std::printf("  (no libwebp here: WebP pixels not checked)\n");
     }
     {
+      // Made smaller for the web view: fitted, and upright whatever a JPEG's
+      // EXIF orientation. Quarters red, green, blue and white, 32 by 16, the
+      // orientation's byte at 49. What each turns into is as Pillow's
+      // exif_transpose has it: the quarters, in reading order.
+      const std::string quarters =
+          "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAA0JCgsKCA0LCgsODg0P"
+          "EyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09P"
+          "T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAQACADAREAAhEBAxEB/8QAFwABAQEBAAAA"
+          "AAAAAAAAAAAAAAYHCP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAZAQEAAgMAAAAAAAAAAAAAAAAABQcEBgj/xAAUEQEAAAAAAAAA"
+          "AAAAAAAAAAAA/9oADAMBAAIRAxEAPwCfQyyQFciHPIDNF8txAdFq2ZgD/9k=";
+      std::string jpeg, webp;
+      check(math::base64_decode(quarters, jpeg), "previews: the fixture decodes");
+      const std::string_view upright = "rgbw grwb wbgr bwrg rbgw brwg wgbr gwrb";
+      for (int o = 1; o <= 8; o++) {
+        jpeg[49] = char(o);
+        int ww = 0, wh = 0;
+        const bool side = o >= 5;
+        check(math::shown_size(jpeg, &ww, &wh) && ww == (side ? 16 : 32) && wh == (side ? 32 : 16),
+              "previews: a JPEG on its side has its sides swapped");
+        if (!math::can_shrink()) continue;
+        std::vector<uint8_t> px;
+        const bool made = math::shrink_image(jpeg, side ? 8 : 100, side ? 100 : 8, webp) &&
+                          math::decode_image(webp, px, &ww, &wh);
+        check(made && ww == (side ? 8 : 16) && wh == (side ? 16 : 8), "previews: fitted in the box, its shape kept");
+        std::string seen;
+        for (int q = 0; made && q < 4; q++) {
+          const uint8_t* p = &px[size_t((q / 2 ? 3 : 1) * wh / 4 * ww + (q % 2 ? 3 : 1) * ww / 4) * 4];
+          seen += p[0] > 128 ? (p[1] > 128 ? 'w' : 'r') : p[1] > 128 ? 'g' : 'b';
+        }
+        check(seen == upright.substr(size_t(o - 1) * 5, 4), "previews: turned as its EXIF orientation says");
+      }
+      int ww = 0, wh = 0;
+      if (math::can_shrink())
+        check(math::shrink_image(bytes, 100, 100, webp) && math::image_size(webp, &ww, &wh) && ww == 2 && wh == 1,
+              "previews: a small picture is not enlarged");
+      check(!math::shrink_image(broken, 100, 100, webp) && webp.empty() && !math::shrink_image("", 100, 100, webp),
+            "previews: what does not decode makes none");
+    }
+    {
       // omp keeps an image in a file named by its digest, and the transcript
       // holds that name where the base64 would be.
       char tmpl[] = "/tmp/mico_blobs_XXXXXX";

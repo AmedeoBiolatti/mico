@@ -188,6 +188,80 @@ WebPDecodeRGBAInto webp_decoder() {
   return fn;
 }
 
+// Its encoder: WebPEncodeRGBA(rgba, width, height, stride, quality, output)
+// gives the size of what it allocated at *output, 0 when it failed; WebPFree
+// lets that go.
+struct WebPEncoder {
+  size_t (*encode)(const uint8_t*, int, int, int, float, uint8_t**) = nullptr;
+  void (*release)(void*) = nullptr;
+};
+
+const WebPEncoder& webp_encoder() {
+  static const WebPEncoder e = [] {
+    WebPEncoder found;
+    for (const char* name : {"libwebp.so.7", "libwebp.so.6", "libwebp.so"}) {
+      void* lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+      if (!lib) continue;
+      found.encode = reinterpret_cast<decltype(found.encode)>(dlsym(lib, "WebPEncodeRGBA"));
+      found.release = reinterpret_cast<decltype(found.release)>(dlsym(lib, "WebPFree"));
+      if (found.encode && found.release) return found;
+    }
+    return WebPEncoder{};
+  }();
+  return e;
+}
+
+// A JPEG's EXIF orientation, 1 to 8: how its pixels are to be turned to be
+// seen upright. 1, as they are, when it says nothing.
+int orientation(std::string_view b) {
+  const auto* p = reinterpret_cast<const uint8_t*>(b.data());
+  if (b.size() < 4 || p[0] != 0xFF || p[1] != 0xD8) return 1;
+  for (size_t at = 2; at + 4 <= b.size() && p[at] == 0xFF;) {
+    const uint8_t marker = p[at + 1];
+    const size_t len = size_t(p[at + 2]) << 8 | p[at + 3];
+    if (marker == 0xDA || len < 2 || at + 2 + len > b.size()) break;  // the pixels, or cut short
+    const std::string_view seg = b.substr(at + 4, len - 2);
+    at += 2 + len;
+    if (marker != 0xE1 || !seg.starts_with(std::string_view("Exif\0\0", 6))) continue;
+    // A TIFF file: its byte order, then a directory of 12-byte entries.
+    const std::string_view t = seg.substr(6);
+    if (t.size() < 8) return 1;
+    const bool little = t[0] == 'I';
+    const auto num = [&](size_t i, int n) {
+      uint32_t v = 0;
+      for (int k = 0; k < n; k++) v |= uint32_t(uint8_t(t[i + size_t(k)])) << (8 * (little ? k : n - 1 - k));
+      return v;
+    };
+    const size_t dir = num(4, 4);
+    if (dir > t.size() - 2) return 1;
+    const size_t entries = num(dir, 2);
+    for (size_t i = 0, e = dir + 2; i < entries && e + 12 <= t.size(); i++, e += 12)
+      if (num(e, 2) == 0x0112) {
+        const uint32_t v = num(e + 8, 2);
+        return v >= 1 && v <= 8 ? int(v) : 1;
+      }
+    return 1;
+  }
+  return 1;
+}
+
+// `px` (w by h) turned as orientation `o` says; w and h become the turned
+// picture's.
+std::vector<uint8_t> turned(std::vector<uint8_t> px, int& w, int& h, int o) {
+  if (o <= 1) return px;
+  const int sw = w, sh = h;
+  if (o >= 5) std::swap(w, h);
+  std::vector<uint8_t> out(px.size());
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      int sx = o >= 5 ? y : x, sy = o >= 5 ? x : y;
+      if (o == 2 || o == 3 || o == 7 || o == 8) sx = sw - 1 - sx;
+      if (o == 3 || o == 4 || o == 6 || o == 7) sy = sh - 1 - sy;
+      memcpy(&out[(size_t(y) * size_t(w) + size_t(x)) * 4], &px[(size_t(sy) * size_t(sw) + size_t(sx)) * 4], 4);
+    }
+  return out;
+}
+
 }  // namespace
 
 bool image_size(std::string_view bytes, int* w, int* h) {
@@ -303,6 +377,33 @@ bool decode_image(std::string_view bytes, std::vector<uint8_t>& rgba, int* w, in
   *w = d.w;
   *h = d.h;
   return true;
+}
+
+bool shown_size(std::string_view bytes, int* w, int* h) {
+  if (!image_size(bytes, w, h)) return false;
+  if (orientation(bytes) >= 5) std::swap(*w, *h);
+  return true;
+}
+
+bool can_shrink() { return webp_decoder() && webp_encoder().encode; }
+
+bool shrink_image(std::string_view bytes, int max_w, int max_h, std::string& webp) {
+  webp.clear();
+  constexpr float kQuality = 80;  // a screenshot's text still reads
+  if (max_w < 1 || max_h < 1 || !can_shrink()) return false;
+  Decoded d;
+  if (!decode_shared(bytes, d)) return false;
+  const int o = orientation(bytes);
+  if (o >= 5) std::swap(max_w, max_h);  // fitted lying down, then turned
+  const double k = std::min({1.0, double(max_w) / d.w, double(max_h) / d.h});
+  int w = std::max(1, int(std::lround(d.w * k))), h = std::max(1, int(std::lround(d.h * k)));
+  const std::vector<uint8_t> px = turned(resize(d.px, d.w, d.h, w, h), w, h, o);
+  const WebPEncoder& enc = webp_encoder();
+  uint8_t* out = nullptr;
+  const size_t n = enc.encode(px.data(), w, h, w * 4, kQuality, &out);
+  if (n) webp.assign(reinterpret_cast<const char*>(out), n);
+  if (out) enc.release(out);
+  return n > 0;
 }
 
 const Image* picture(const std::string& key, const std::function<bool(std::string&)>& load,

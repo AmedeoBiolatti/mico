@@ -22,6 +22,20 @@ bool decode_image(std::string_view bytes, std::vector<uint8_t>& rgba, int* w, in
 // here, not in a child: it is a few bytes, checked). False as decode_image.
 bool image_size(std::string_view bytes, int* w, int* h);
 
+// The size a picture is shown at: image_size, its sides swapped when a JPEG's
+// EXIF orientation lays it on its side (a phone's photo, mostly).
+bool shown_size(std::string_view bytes, int* w, int* h);
+
+// A picture made smaller for a place it is shown in: fitted within `max_w` by
+// `max_h` pixels, never enlarged, turned as its EXIF orientation says (which a
+// WebP made here does not carry), and encoded as a lossy WebP by the system's
+// libwebp. Decoded in a child, as decode_image does; takes a while, so it is for
+// a worker thread. False when it cannot be read or there is no libwebp.
+bool shrink_image(std::string_view bytes, int max_w, int max_h, std::string& webp);
+// Whether there is a libwebp to encode with. Loads it: called once before the
+// threads that shrink start, so that none forks while another is loading it.
+bool can_shrink();
+
 // Standard base64 (whitespace ignored). False on anything else.
 bool base64_decode(std::string_view in, std::string& out);
 // Appends `n` bytes as standard base64.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The web view against a real, isolated daemon: the page, the checks in front
 of the WebSocket, and the state protocol over it. Starts no agent."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from web_socket import WebSocket, free_port, http, proof
+from web_socket import WebSocket, big_png, free_port, has_libwebp, http, proof
 
 binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'build/mico').resolve())
 
@@ -116,6 +117,53 @@ with tempfile.TemporaryDirectory(prefix='mico-web-') as directory:
         check(any(m['type'] == 'chat' and m['where'] == 'newer' and
                   any(e.get('text') == 'and live updates' for e in m['events']) for m in got),
               'a line written to the transcript reaches the browser')
+        # Pictures: a copy that fits where it is shown, or the original.
+        shot = big_png(1400, 700)
+        data = base64.b64encode(shot).decode()
+        at = chat.stat().st_size
+        said = json.dumps({'type': 'user', 'cwd': str(project), 'message': {'role': 'user', 'content': [
+            {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': data}}]}},
+            separators=(',', ':'))
+        with chat.open('a') as f:
+            f.write(said + '\n')
+        got = ws.messages(2.5)
+        check(any(e['k'] == 'image' and e['at'] == at for m in got if m['type'] == 'chat' for e in m['events']) and
+              not any(m['type'] == 'image' for m in got), 'a picture is an event, its bytes kept off the wire')
+        want = {'type': 'image', 'path': str(chat), 'at': at, 'off': said.index(data), 'len': len(data)}
+
+        def picture(ask):
+            ws.send(ask)
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                for m in ws.messages(10, until=1):
+                    if m['type'] == ask['type']:
+                        return m
+            return {}
+
+        full = picture(want)
+        check(full.get('data') == data and 'preview' not in full, 'asked for without a size, it is the original')
+        (project / 'plot.png').write_bytes(shot)
+        plot = {'type': 'file_image', 'path': str(chat), 'file': str(project / 'plot.png')}
+        for ask in (want, plot):
+            small = picture({**ask, 'max_w': 480, 'max_h': 420})
+            if not has_libwebp():
+                check(small.get('data') == data, f'{ask["type"]}: without libwebp, the original goes')
+                continue
+            webp = base64.b64decode(small.get('data', ''))
+            check(small.get('preview') is True and small.get('media') == 'image/webp' and webp[8:12] == b'WEBP' and
+                  (small.get('w'), small.get('h')) == (1400, 700),
+                  f'{ask["type"]}: with one, a smaller copy, and the size of the original')
+            # A lossy WebP's key frame has its size at byte 26.
+            check(struct.unpack_from('<HH', webp, 26) == (480, 240) and len(webp) * 4 < len(shot),
+                  f'{ask["type"]}: which fits, and weighs a fraction ({len(webp)} of {len(shot)} bytes)')
+        if not has_libwebp():
+            print('web view: no libwebp here, smaller pictures not checked')
+        # A bad picture is the browser's to refuse, and the daemon goes on.
+        (project / 'bad.png').write_bytes(shot[:len(shot) // 2])
+        bad = picture({**plot, 'file': str(project / 'bad.png'), 'max_w': 480, 'max_h': 420})
+        check(base64.b64decode(bad.get('data', '')) == shot[:len(shot) // 2] and daemon.poll() is None,
+              'a picture cut short goes as it is')
+
         # Behind `tailscale serve`: one more host, over https, and no other.
         tail = 'box.tail1234.ts.net'
         check(http(port, '/', {'Host': tail})[1] == 421, 'a tailnet name is refused until it is configured')

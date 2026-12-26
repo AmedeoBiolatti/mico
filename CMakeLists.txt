@@ -204,6 +204,7 @@ add_library(mico_net STATIC
   src/net/server.cpp
   src/net/client.cpp
   src/net/web.cpp
+  src/net/previews.cpp
 )
 # The web view's page, script and styles are linked in by .incbin in web.cpp.
 set(MICO_WEB_DIR ${CMAKE_SOURCE_DIR}/web)

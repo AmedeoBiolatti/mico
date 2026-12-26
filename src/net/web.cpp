@@ -346,14 +346,21 @@ void WebServer::sync() {
 void WebServer::add_fds(std::vector<pollfd>& fds) {
   fds_from_ = fds.size();
   polled_ = 0;
+  polled_previews_ = false;
   if (lfd_ < 0) return;
   fds.push_back(pollfd{lfd_, POLLIN, 0});
   for (auto& c : conns_) fds.push_back(pollfd{c->fd, short(POLLIN | (c->out.empty() ? 0 : POLLOUT)), 0});
   polled_ = conns_.size();
+  // A picture done wakes the loop, and pump() sends it.
+  if (previews_.fd() >= 0) {
+    fds.push_back(pollfd{previews_.fd(), POLLIN, 0});
+    polled_previews_ = true;
+  }
 }
 
 void WebServer::handle(const std::vector<pollfd>& fds) {
   if (lfd_ < 0 || fds_from_ >= fds.size()) return;
+  if (polled_previews_ && (fds[fds_from_ + 1 + polled_].revents & POLLIN)) previews_.drain();
   if (fds[fds_from_].revents & POLLIN) accept_all();
   for (size_t i = 0; i < polled_ && i < conns_.size(); i++) {
     Conn& c = *conns_[i];
@@ -520,9 +527,7 @@ void WebServer::read_http(Conn& c) {
     c.out += "\r\n";
     c.ws = true;
     if (token) {
-      c.token = *token;
-      c.api = std::make_unique<api::Client>(ws_);
-      c.api->set_diagram_drawer(draw_diagram);
+      admit(c, *token);
       MLOG("web: a browser connected");
     } else {
       send_text(c, "{\"type\":\"challenge\",\"nonce\":\"" + c.nonce + "\"}");
@@ -681,10 +686,17 @@ void WebServer::authenticate(Conn& c, std::string_view message) {
     return;
   }
   c.nonce.clear();
+  admit(c, token);
+  MLOG("web: a browser connected%s", lan_host(c.host) ? " from the local network" : "");
+}
+
+void WebServer::admit(Conn& c, const std::string& token) {
   c.token = token;
   c.api = std::make_unique<api::Client>(ws_);
   c.api->set_diagram_drawer(draw_diagram);
-  MLOG("web: a browser connected%s", lan_host(c.host) ? " from the local network" : "");
+  c.api->set_preview_maker([this](std::string_view data, bool base64, int max_w, int max_h) {
+    return previews_.ask(data, base64, max_w, max_h);
+  });
 }
 
 void WebServer::send_text(Conn& c, std::string_view text) {
