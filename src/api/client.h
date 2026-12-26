@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -56,8 +57,12 @@
 //               the values a client can set the field to; empty when
 //               only the agent's own screen can change it
 //   error      {message}
-//   image      {path, at, off, media, data}                   answers `image`
-//   file_image {path, file, media, data | error}              answers `file_image`
+//   image      {path, at, off, media, data, w?, h?, preview?}  answers `image`
+//   file_image {path, file, media, data, w?, h?, preview? | error}
+//                                                            answers `file_image`
+//               preview: true when `data` is a smaller copy made for
+//               max_w by max_h; w, h: the original's size in pixels,
+//               when it is known
 //   diagram    {id, rows | error}  answers `diagram`: rows of [text, ink] runs,
 //               ink "t" text, "l" line, "b" box, "h" title
 //   work_state {path, items: [{id, kind, title, status, at, info, path, key}],
@@ -76,12 +81,17 @@
 //                                      what is appended as it grows
 //   older  {path}                      the next slab of history before the window
 //   close  {path}                      stop following it
-//   image  {path, at, off, len}        the picture of an "image" event, named by
-//                                      its summary "media off len" and its `at`:
+//   image  {path, at, off, len,        the picture of an "image" event, named by
+//           max_w?, max_h?}            its summary "media off len" and its `at`:
 //                                      answered by image {path, at, off, media, data}
-//                                      (data is base64)
-//   file_image {path, file}            a picture file the chat's text points
-//                                      at: file_image {path, file, media, data}
+//                                      (data is base64). With max_w and max_h, the
+//                                      pixels it is shown in, a smaller copy that
+//                                      fits them comes when one can be made and
+//                                      is worth it: later than other answers,
+//                                      being made off the loop. Without them, the
+//                                      original
+//   file_image {path, file,            a picture file the chat's text points
+//               max_w?, max_h?}        at: file_image {path, file, media, data}
 //                                      or {path, file, error}
 //   diagram {id, text, cols}           a ```mermaid block's source (a flowchart,
 //                                      state or sequence diagram), drawn as the
@@ -130,6 +140,19 @@ using DiagramRows = std::vector<std::vector<DiagramRun>>;
 // not parse, or does not fit. The drawing lives in a layer above this one.
 using DrawDiagram = std::function<bool(std::string_view src, int cols, DiagramRows& rows)>;
 
+// A picture made smaller for where a client shows it, off the loop. `done`
+// turns true once the rest is filled in; nothing is written after that.
+struct Preview {
+  std::string media, data;  // `data` is base64; empty when the original is to go
+  int w = 0, h = 0;         // the original's size in pixels, 0 when not known
+  std::atomic<bool> done{false};
+};
+// Starts on the picture whose encoded bytes, or their base64, are `data`, to be
+// shown within max_w by max_h pixels. The caller looks at `done` on its polls;
+// whoever makes it sees that one comes. Made in a layer beside this one.
+using MakePreview =
+    std::function<std::shared_ptr<const Preview>(std::string_view data, bool base64, int max_w, int max_h)>;
+
 class Client {
  public:
   explicit Client(Workspace& ws);
@@ -145,6 +168,8 @@ class Client {
   void poll(std::vector<std::string>& out);
   // How `diagram` asks are drawn; without it they are answered as not drawn.
   void set_diagram_drawer(DrawDiagram draw) { draw_diagram_ = std::move(draw); }
+  // How pictures are made smaller; without it the originals go.
+  void set_preview_maker(MakePreview make) { make_preview_ = std::move(make); }
 
  private:
   struct Chat {
@@ -156,10 +181,22 @@ class Client {
     int64_t work_polled_ms = 0;
   };
 
+  // A picture a client asked for: in the transcript, or in a file of its own.
+  struct Picture {
+    std::string path, file;  // `file` empty: in the transcript, at the below
+    uint64_t at = 0, off = 0, len = 0;
+    int max_w = 0, max_h = 0;  // 0: the original
+  };
+
   void open_chat(const std::string& path);
   void older(const std::string& path);
-  void image(const std::string& path, uint64_t at, uint64_t off, uint64_t len);
-  void file_image(const std::string& path, const std::string& file);
+  // `made`: the smaller copy, once there is one (or it is known there is not).
+  void image(const Picture& p, const Preview* made = nullptr);
+  void file_image(const Picture& p, const Preview* made = nullptr);
+  // Has a smaller copy made of `data`, when `p` asks for one. True when it is
+  // to be waited for; else `made` is the copy when there is one already.
+  bool preview_first(const Picture& p, std::string_view data, bool base64, std::shared_ptr<const Preview>& made);
+  void send_picture(const Picture& p, std::string_view media, std::string_view data, const Preview* made);
   void diagram(const std::string& id, std::string_view src, int cols);
   void start(std::string_view rid, const std::string& agent, const std::string& cwd);
   void resume(std::string_view rid, const std::string& agent, const std::string& id, bool fork);
@@ -209,6 +246,9 @@ class Client {
   std::string agents_sent_;
   std::map<std::string, Chat> chats_;
   DrawDiagram draw_diagram_;
+  MakePreview make_preview_;
+  struct PendingPicture { Picture ask; std::shared_ptr<const Preview> made; };
+  std::vector<PendingPicture> pending_pictures_;
 };
 
 }  // namespace mico::api

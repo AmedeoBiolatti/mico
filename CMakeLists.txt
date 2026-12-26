@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mico VERSION 0.1.37 LANGUAGES CXX)
+project(mico VERSION 0.1.38 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -204,6 +204,7 @@ add_library(mico_net STATIC
   src/net/server.cpp
   src/net/client.cpp
   src/net/web.cpp
+  src/net/previews.cpp
 )
 # The web view's page, script and styles are linked in by .incbin in web.cpp.
 set(MICO_WEB_DIR ${CMAKE_SOURCE_DIR}/web)

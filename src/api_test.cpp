@@ -254,6 +254,77 @@ int run_api_test() {
   append(path, R"({"type":"user","cwd":")" + dir + R"(","message":{"role":"user","content":"after close"}})");
   check(!has(poll_all(c), "after close"), "a closed chat is no longer followed");
 
+  // --- pictures, made smaller for where they are shown ------------------------
+  {
+    const std::string png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    const std::string shots = projects + "/api-test/0c0c0c0c-1111-4222-8333-444444444444.jsonl";
+    unlink(shots.c_str());
+    const std::string line = R"({"type":"user","cwd":")" + dir +
+                             R"(","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+                             png + R"("}}]}})";
+    append(shots, R"({"type":"user","cwd":")" + dir + R"(","message":{"role":"user","content":"look"}})");
+    const size_t at = std::filesystem::file_size(shots);
+    append(shots, line);
+    ws.store().scan();
+    api::Client v(ws);
+    poll_all(v);
+    v.receive(R"({"type":"open","path":")" + shots + "\"}");
+    check(has(poll_all(v), R"("k":"image")"), "the chat with a picture is open");
+    const std::string named = R"("path":")" + shots + R"(","at":)" + std::to_string(at) + R"(,"off":)" +
+                              std::to_string(line.find(png));
+    const std::string ask = R"({"type":"image",)" + named + R"(,"len":)" + std::to_string(png.size());
+    const std::string original = R"("media":"image/png","data":")" + png + "\"";
+
+    v.receive(ask + R"(,"max_w":560,"max_h":420})");
+    check(has(poll_all(v), original), "with nothing to make smaller ones, the original goes");
+
+    std::shared_ptr<api::Preview> made;
+    std::string asked;
+    int box_w = 0, box_h = 0;
+    v.set_preview_maker([&](std::string_view data, bool base64, int w, int h) {
+      asked = std::string(data) + (base64 ? " base64" : " bytes");
+      box_w = w, box_h = h;
+      return made = std::make_shared<api::Preview>();
+    });
+    v.receive(ask + "}");
+    check(has(poll_all(v), original) && !made, "asked for without a size, the original goes at once");
+    v.receive(ask + R"(,"max_w":560,"max_h":420})");
+    check(!has(poll_all(v), R"("type":"image")") && asked == png + " base64" && box_w == 560 && box_h == 420,
+          "a smaller copy is waited for, nothing else held up");
+    made->media = "image/webp", made->data = "c21hbGw=", made->w = 1920, made->h = 1080;
+    made->done = true;
+    got = poll_all(v);
+    check(has(got, named + R"(,"w":1920,"h":1080,"preview":true,"media":"image/webp","data":"c21hbGw=")"),
+          "and sent once made, with the original's size");
+    check(!has(poll_all(v), R"("type":"image")"), "once");
+    v.receive(ask + R"(,"max_w":560,"max_h":420})");
+    made->w = 1, made->h = 1;
+    made->done = true;
+    got = poll_all(v);
+    check(has(got, R"("w":1,"h":1,)" + original) && !has(got, "preview"), "where none is worth it, the original goes");
+
+    const std::string file = dir + "/plot.png";
+    if (FILE* f = fopen(file.c_str(), "w")) {
+      fputs("\x89PNG and so on", f);
+      fclose(f);
+    }
+    v.receive(R"({"type":"file_image","path":")" + shots + R"(","file":")" + file + R"(","max_w":560,"max_h":420})");
+    check(!has(poll_all(v), "file_image") && asked == "\x89PNG and so on bytes", "a picture file is made smaller too");
+    made->media = "image/webp", made->data = "c21hbGw=";
+    made->done = true;
+    check(has(poll_all(v), R"("file":")" + file + R"(","preview":true,"media":"image/webp","data":"c21hbGw=")"),
+          "and answered by its name");
+    v.receive(ask + R"(,"max_w":560,"max_h":420})");
+    v.receive(R"({"type":"close","path":")" + shots + "\"}");
+    made->data = "c21hbGw=";
+    made->done = true;
+    got = poll_all(v);
+    check(!has(got, R"("type":"image")") && !has(got, "error"), "a chat closed meanwhile is sent none");
+    unlink(file.c_str());
+    unlink(shots.c_str());
+  }
+
   // --- a session no front end sizes still starts ------------------------------
   {
     LiveSession* s = ws.start_command({"/bin/cat"}, dir);

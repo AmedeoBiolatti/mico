@@ -9,6 +9,29 @@ import struct
 import time
 
 
+def big_png(w, h, seed=0):
+    """A PNG of many bytes: a slope with noise over it, which deflate cannot shrink much."""
+    import random
+    import zlib
+    rnd = random.Random(seed)
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    rows = b''.join(b'\0' + bytes((x * 200 // w & 0xF0) + (n & 15) for x, n in enumerate(rnd.randbytes(w))) for _ in range(h))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(rows, 1)) + chunk(b'IEND', b''))
+
+
+def has_libwebp():
+    """Whether the daemon can load a libwebp (src/math/picture.cpp), without which originals go."""
+    import ctypes
+    for name in ('libwebp.so.7', 'libwebp.so.6', 'libwebp.so'):
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            pass
+    return False
+
+
 def free_port():
     s = socket.socket()
     s.bind(('127.0.0.1', 0))
@@ -110,6 +133,8 @@ class WebSocket:
                 if self.buf[0] & 0x0F == 1:
                     out.append(json.loads(self.buf[at:at + n].decode()))
                 del self.buf[:at + n]
+            if until is not None and len(out) >= until:
+                break  # what was waited for is here: no reason to wait for more
             self.sock.settimeout(max(0.01, end - time.monotonic()))
             try:
                 data = self.sock.recv(1 << 20)

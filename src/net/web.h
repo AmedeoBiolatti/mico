@@ -9,6 +9,7 @@
 
 #include "api/client.h"
 #include "core/workspace.h"
+#include "net/previews.h"
 
 // The web view: a page, and a WebSocket carrying the state protocol
 // (api/client.h), served by the daemon to a browser on this machine.
@@ -62,8 +63,11 @@ class WebServer {
   bool allowed_host(std::string_view host) const;
   bool lan_host(std::string_view host) const;
   void authenticate(Conn& c, std::string_view message);
+  // Gives a connection its protocol client: it showed it knows `token`.
+  void admit(Conn& c, const std::string& token);
 
   Workspace& ws_;
+  Previews previews_;
   int lfd_ = -1;
   int port_ = 0;
   bool lan_ = false;     // listening on every address, not only 127.0.0.1
@@ -71,6 +75,7 @@ class WebServer {
   std::vector<std::unique_ptr<Conn>> conns_;
   size_t fds_from_ = 0;  // where this server's entries start in the poll set
   size_t polled_ = 0;    // connections that had an entry
+  bool polled_previews_ = false;  // and whether previews_ had one, after them
 };
 
 // Sec-WebSocket-Accept for a client's Sec-WebSocket-Key (RFC 6455).

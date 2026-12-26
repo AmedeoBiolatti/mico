@@ -21,6 +21,8 @@ import sys
 import tempfile
 import time
 
+from web_socket import big_png, has_libwebp
+
 binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'build/mico').resolve())
 chrome = next((p for p in (shutil.which(n) for n in ('google-chrome', 'google-chrome-stable', 'chromium',
                                                       'chromium-browser', 'chrome')) if p), None)
@@ -276,6 +278,17 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
     ]
     chat2.write_text(''.join(json.dumps(r, separators=(',', ':')) + '\n' for r in pics))
 
+    # A chat of many large pictures, with something said between them.
+    SESSION3 = '6f5e4d3c-1b0a-4f9e-8d8c-3c4d5e6f7081'
+    chat3 = chat2.with_name(f'{SESSION3}.jsonl')
+    shots = [{'type': 'ai-title', 'aiTitle': 'Many shots', 'sessionId': SESSION3},
+             rec2('user', {'role': 'user', 'content': 'go through the shots'})]
+    for i in range(12):
+        shots.append(rec2('user', {'role': 'user', 'content': [{'type': 'image', 'source': {
+            'type': 'base64', 'media_type': 'image/png', 'data': base64.b64encode(big_png(1200, 600, i)).decode()}}]}))
+        shots.append(rec2('assistant', {'role': 'assistant', 'content': [{'type': 'text', 'text': f'Picture {i}.\n\n' + 'So it goes. ' * 60}]}))
+    chat3.write_text(''.join(json.dumps(dict(r, sessionId=SESSION3), separators=(',', ':')) + '\n' for r in shots))
+
     codex = root / '.codex/sessions/2026/10/03/rollout-warning.jsonl'
     codex.parent.mkdir(parents=True)
     codex.write_text('\n'.join(json.dumps(r) for r in [
@@ -440,14 +453,14 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         page.open(base, 390, 800, True)
         check(page.wait("document.querySelectorAll('#folders .row').length > 0"), 'the phone list is up')
         check(page.eval("document.getElementById('app').dataset.screen") == 'list' and
-              page.eval("document.querySelectorAll('#recent .row').length") == 3 and
+              page.eval("document.querySelectorAll('#recent .row').length") == 4 and
               page.eval("[...document.querySelectorAll('#folders .row')].map(r => r.classList.contains('project') && "
                         "r.querySelector('.t').textContent)") == ['project'],
               'a phone opened on nothing shows the list: the recent chats, and a line for the folder')
         page.eval("document.querySelector('#folders .row.project').click()")
         check(page.wait("!!document.querySelector('.project-head')") and
               page.eval("document.getElementById('running-sec').hidden && document.getElementById('recent-sec').hidden && "
-                        "document.querySelectorAll('#folders .row').length === 3 && "
+                        "document.querySelectorAll('#folders .row').length === 4 && "
                         "document.querySelector('#folders .subfolder').textContent.includes('Pictures fixture') && "
                         "!!document.querySelector('.project-head + .newrow button')"),
               'the folder has a screen of its own: its chats, its sub-project and a new chat')
@@ -752,6 +765,78 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         check(page.eval("getComputedStyle(document.body).backgroundColor") == 'rgb(250, 249, 247)', 'Light overrides a dark system')
         page.eval("(() => { const s = document.getElementById('theme'); s.value = 'auto'; s.dispatchEvent(new Event('change')); })()")
         check(page.eval("document.documentElement.dataset.theme") is None, 'Auto goes back to the system')
+        page.call('Page.close')
+
+        # Pictures are asked for as they come near the screen, as copies that fit it.
+        # In a browser without scroll anchoring, as Safari is.
+        page = Page(debug_port, '')
+        page.call('Page.addScriptToEvaluateOnNewDocument', source="""
+          window.asked = []; window.came = [];
+          (() => {  // its names are not the page's
+          const supports = CSS.supports.bind(CSS);
+          CSS.supports = (...a) => a[0] !== 'overflow-anchor' && supports(...a);
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function (m) {
+            const o = JSON.parse(m);
+            if (o.type === 'image') asked.push(o);
+            return send.call(this, m);
+          };
+          window.WebSocket = class extends WebSocket {
+            constructor(...args) {
+              super(...args);
+              this.addEventListener('message', e => {
+                const m = JSON.parse(e.data);
+                if (m.type === 'image') came.push({at: m.at, preview: !!m.preview, bytes: m.data.length});
+              });
+            }
+          };
+          })();
+        """)
+        page.open(f'{base}&chat={chat3}', 390, 800, True)
+        page.wait("!!document.getElementById('chat')")
+        page.eval("document.getElementById('chat').style.overflowAnchor = 'none'")
+        shown = "document.querySelectorAll('#events figure.pic img').length"
+        check(page.wait(f"{shown} > 0 && {shown} === asked.length && !st.chat.rest"), 'the pictures near the end are drawn')
+        page.eval("new Promise(r => setTimeout(r, 500))")
+        first = page.eval("[asked.length, document.querySelectorAll('#events figure.pic').length, st.atBottom]")
+        check(0 < first[0] < 8 and first[1] == 12 and first[2], f'and those further up are not asked for: {first}')
+        check(page.eval("asked.every(m => m.max_w >= 390 && m.max_w <= 1120 && m.max_h >= 420)"), 'each with the size it is shown in')
+        if has_libwebp():
+            check(page.eval("came.every(m => m.preview)") and
+                  page.eval("[...document.querySelectorAll('#events figure.pic img')].every(i => i.src.startsWith('data:image/webp') && "
+                            "Math.abs(i.clientWidth / i.clientHeight - 2) < 0.05)"), 'and comes as a smaller copy, in its own shape')
+            page.eval("document.querySelector('#events figure.pic img').click()")
+            check(page.wait("document.querySelector('#viewer img').src.startsWith('data:image/png') && "
+                            "document.querySelector('#viewer img').naturalWidth === 1200"), 'opened, it is the original')
+            check(page.eval("asked.filter(m => !m.max_w).length") == 1, 'asked for then')
+            page.eval("history.back()")
+            check(page.wait("document.getElementById('viewer').hidden"), 'the viewer closes')
+            page.eval("document.querySelector('#events figure.pic img').click()")
+            check(page.eval("document.querySelector('#viewer img').src.startsWith('data:image/png') && asked.filter(m => !m.max_w).length === 1"),
+                  'and opened again, it is there already')
+            page.eval("history.back()")
+            check(page.wait("document.getElementById('viewer').hidden"), 'and closes again')
+        page.eval("document.getElementById('chat').scrollTop = 0")
+        check(page.wait("!!document.querySelector('#events figure.pic img') && "
+                        "!!document.querySelector('#events figure.pic').querySelector('img')"), 'one scrolled to is drawn')
+        for step in range(40):
+            if page.eval("(() => { const c = document.getElementById('chat'); c.scrollTop += 600; "
+                         "return new Promise(r => setTimeout(() => r(c.scrollHeight - c.scrollTop - c.clientHeight < 5), 60)); })()"):
+                break
+        check(page.wait(f"{shown} === 12"), 'and all of them, read through')
+        check(page.eval("new Set(asked.filter(m => m.max_w).map(m => m.at)).size === 12 && asked.filter(m => m.max_w).length === 12"),
+              'each asked for once')
+        # A picture that grows above what is read does not move it.
+        moved = page.eval("""(() => {
+          const c = document.getElementById('chat'), fig = document.querySelector('#events figure.pic');
+          c.scrollTop = c.scrollHeight / 2;
+          st.atBottom = false;
+          const below = [...document.querySelectorAll('#events > .ev')].find(n => n.getBoundingClientRect().top > 200);
+          const was = below.getBoundingClientRect().top, tall = c.scrollHeight;
+          keepPlace(fig, () => { fig.style.height = (fig.offsetHeight + 150) + 'px'; });
+          return [c.scrollHeight - tall, Math.round(below.getBoundingClientRect().top - was)];
+        })()""")
+        check(moved == [150, 0], f'a picture growing further up leaves what is read where it is: {moved}')
         page.call('Page.close')
 
         # Going back to a chat shows it at once, where it was read to; the same
