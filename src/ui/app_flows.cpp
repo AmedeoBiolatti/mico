@@ -103,6 +103,13 @@ void App::open_flow(std::string flow, std::string title, std::string footer, std
                         : flow == "agent" ? "an agent, or any command"
                         : flow == "agent_dir" ? "a tracked folder, or ~/ or / to browse"
                                                : "a path";
+  if (flow.starts_with("memory")) {
+    o.tab_completes = false;
+    o.detail_rows = 1;
+    o.empty_text = "No running processes";
+    o.filter = o.show_query = flow == "memory";
+    o.query_placeholder = "filter agents or processes";
+  }
   Menu m;
   m.flow = std::move(flow);
   m.carry = std::move(carry);
@@ -214,6 +221,19 @@ void App::pick_folder() {
             "enter add \xC2\xB7 tab open folder \xC2\xB7 esc close", {}, "~/");
 }
 
+void App::open_memory() {
+  ws_.refresh_memory();
+  const auto& m = ws_.memory_status();
+  memory_rows_ = m.agents;  // Freeze the selection while the user is deciding.
+  std::string title = "RAM " + std::string(memory::name(m.pressure.stage)) + " · " +
+                      proc::bytes(m.ram.available) + " available";
+  if (m.video.total) title += " · GPU " + proc::bytes(m.video.free) + " free";
+  std::string footer = "enter actions · " + proc::bytes(m.ram.swap_free) + " swap free";
+  if (m.defer()) footer += " · launches held";
+  if (m.text_only()) footer += " · text only";
+  open_flow("memory", std::move(title), std::move(footer));
+}
+
 // -------------------------------------------------------------------- items
 
 std::vector<PickItem> App::flow_items(const std::string& flow, const std::string& query) {
@@ -222,6 +242,40 @@ std::vector<PickItem> App::flow_items(const std::string& flow, const std::string
   if (menu_ && menu_->flow == flow)
     menu_->picker.options().ranked =
         !(flow == "folder" || flow == "subdir" || (flow == "agent_dir" && path_like(query)));
+  if (flow.starts_with("memory")) {
+    std::vector<PickItem> rows;
+    auto add = [&](std::string id, std::string label, std::string detail) -> PickItem& {
+      auto& row = rows.emplace_back();
+      row.id = std::move(id);
+      row.label = std::move(label);
+      row.detail = std::move(detail);
+      return row;
+    };
+    for (const auto& a : memory_rows_) {
+      const auto& u = a.usage;
+      const std::string proc = u.top_name + " (pid " + std::to_string(u.top_pid) + ")";
+      if (flow == "memory") {
+        std::string detail = proc + " · " + proc::bytes(u.top_rss);
+        if (a.growth >= memory::MiB) detail += " · +" + proc::bytes(a.growth) + "/s";
+        if (a.limited) detail += " · throttled";
+        if (a.foreground) detail += " · foreground";
+        add(a.key(), a.title, detail).hint = proc::bytes(u.rss) + " RSS";
+      } else if (menu_ && menu_->carry == a.key()) {
+        if (flow == "memory_confirm") {
+          add("cancel", "Cancel", "Keep the process running");
+          add("stop", "Stop " + proc, "Send SIGTERM · unsaved work may be lost");
+        } else {
+          add(a.manual ? "release" : "throttle", a.manual ? "Release throttle" : "Throttle agent",
+              a.controllable ? "Soft limit for this agent and its jobs" : "Needs a writable agent scope")
+              .enabled = a.controllable;
+          add("ignore", "Ignore growth alerts", "Mute this agent for 10 minutes");
+          add("confirm", "Stop " + proc, u.top_pid == a.root ? "This is the agent itself" : "Confirm before stopping")
+              .enabled = u.top_start != 0;
+        }
+      }
+    }
+    return rows;
+  }
   if (flow == "switch") return switcher_items();
   if (flow == "agent_dir") return folder_items(query, true);
   if (flow == "folder") return folder_items(query, false);
@@ -484,6 +538,18 @@ void App::flow_chosen(const PickItem& it) {
   const std::string flow = menu_->flow;
   const std::string carry = menu_->carry;
 
+  if (flow == "memory") {
+    open_flow("memory_action", it.label, "esc close", it.id);
+    return;
+  }
+  if (flow == "memory_action" || flow == "memory_confirm") {
+    if (it.id == "confirm") open_flow("memory_confirm", it.label + "?", "esc cancel", carry);
+    else {
+      close_menu();
+      if (it.id != "cancel") set_status(ws_.memory_action(carry, it.id));
+    }
+    return;
+  }
   if (flow == "switch") {
     close_menu();
     if (it.id.starts_with("live:")) {

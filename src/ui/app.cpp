@@ -172,6 +172,52 @@ void App::save_view_if_changed() {
   saved_view_ = std::move(now);
 }
 
+// An emergency copy for manual recovery. Never replay a queued command or
+// overwrite a previous daemon's rescue file when restarting after a crash.
+void App::rescue_drafts(int64_t now) {
+  const bool needed = ws_.memory_status().stage() >= memory::Stage::Critical;
+  if (!needed && !rescue_written_) return;
+  if (needed && now < rescue_at_) return;
+  rescue_at_ = needed ? now + 2000 : 0;
+  const std::string file = state_dir() + "/recovery-" + std::to_string(getpid()) + ".txt";
+  std::string data;
+  constexpr size_t cap = PromptEditor::kRecoveryBytes;
+  if (needed) {
+    save_view_if_changed();
+    for (const auto& s : ws_.live()) {
+      Pane* pane = nullptr;
+      if (auto i = session_panes_.find(s.get()); i != session_panes_.end()) pane = i->second.get();
+      if (root_) root_->for_each_pane([&](Pane& p) { if (p.session() == s.get()) pane = &p; });
+      if ((!pane || !pane->has_draft()) && s->queued().empty()) continue;
+      data += "\n## " + text::oneline(ws_.title_of(*s), 128) + "  " + s->session_id() + "\n";
+      if (pane) pane->append_drafts(data);
+      for (const auto& msg : s->queued()) {
+        data += "\nQueued message\n";
+        for (const auto& part : msg) {
+          if (part.image) data += "[image] ";
+          if (data.size() >= cap) break;
+          data.append(part.text, 0, cap - data.size());
+        }
+        data += '\n';
+        if (data.size() >= cap) break;
+      }
+      if (data.size() >= cap) { data += "\n[Recovery copy truncated]\n"; break; }
+    }
+  }
+  if (data.empty()) {
+    if (rescue_written_) unlink(file.c_str());
+    rescue_written_ = false;
+    return;
+  }
+  const size_t hash = std::hash<std::string>{}(data);
+  if (rescue_written_ && hash == rescue_hash_) return;
+  fs::make_dirs(state_dir());
+  if (write_file_atomic(file, data)) {
+    rescue_written_ = true;
+    rescue_hash_ = hash;
+  } else MLOG("memory: failed to save drafts in %s", file.c_str());
+}
+
 LayoutMode layout_mode() {
   const std::string v = read_setting("layout-mode");
   return v.starts_with("wide") ? LayoutMode::Wide : v.starts_with("compact") ? LayoutMode::Compact : LayoutMode::Auto;
@@ -494,7 +540,18 @@ bool App::service() {
   const bool rebuilt = layout_dirty_;
   reap_sessions();
   bool changed = ws_.live().size() != before || rebuilt;
+  if (tab_ == 0 && selected_live_) selected_live_->mark_viewed();
+  for (auto& [s, pane] : session_panes_)
+    if (pane && pane->pending_dialog()) s->mark_viewed();
   const unsigned moved = ws_.service(tab_ == 1);
+  const bool conserve = ws_.memory_status().stage() >= memory::Stage::Watch || ws_.memory_status().text_only();
+  if (conserve && !conserving_) {
+    math::release_cache();
+    math::cancel_picture_queue();
+    math::clear_sixel_cache();
+    changed = true;
+  }
+  conserving_ = conserve;
   // The activity index is shown only by Tools and Diff.
   if (moved & ~unsigned(Workspace::kActivity)) changed = true;
   if ((moved & Workspace::kActivity) && (tab_ == 3 || tab_ == 4 || tab_ == 5)) changed = true;
@@ -526,6 +583,7 @@ bool App::service() {
   }
 
   watch_agents(now_ms);
+  rescue_drafts(now_ms);
   if (visit_ && visit_->editor->exited()) {
     end_editor_visit();
     changed = true;
@@ -1525,6 +1583,7 @@ constexpr Command kCommands[] = {
     {"resume", "resume the selected chat"},
     {"density", "minimal | normal | full"},
     {"theme", "the colours: theme <name>, or theme to list them"},
+    {"memory", "show RAM, GPU memory and agent processes, throttle or stop a workload"},
     {"settings", "open the Settings tab: rendering, theme, agents"},
     {"select", "selection mode, so the terminal can copy"},
     {"usage", "show the usage tab"},
@@ -1797,6 +1856,7 @@ void App::run_command(std::string line) {
     spawn_continuation(sess->agent, sess->id, sess->cwd, cmd == "fork");
     return;
   }
+  if (cmd == "memory") { open_memory(); return; }
   if (cmd == "settings") {
     show_tab(7);
     return;
@@ -2517,7 +2577,8 @@ int App::run() {
 
     // Equations become images when this terminal can show them.
     math::Config mc = math::config();
-    mc.enabled = term_.caps().any();
+    mc.enabled = term_.caps().any() && !ws_.memory_status().text_only();
+    mc.conserve = conserving_;
     mc.kitty = mc.enabled && term_.caps().kitty;
     if (term_.caps().cell_w > 0) {
       mc.cell_w = term_.caps().cell_w;

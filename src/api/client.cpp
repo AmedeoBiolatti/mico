@@ -260,6 +260,8 @@ void Client::poll(std::vector<std::string>& out) {
     else if (p.ask.file.empty()) image(p.ask, p.made.get());
     else file_image(p.ask, p.made.get());
   }
+  for (const auto& s : ws_.live())
+    if (!s->transcript().empty() && chats_.contains(s->transcript())) s->mark_viewed();
   send_agents(out);
   for (auto& m : queued_) out.push_back(std::move(m));
   queued_.clear();
@@ -297,6 +299,11 @@ const Adapter* Client::chat_adapter(const std::string& path) const {
 void Client::open_chat(const std::string& path) {
   const Adapter* adapter = chat_adapter(path);
   if (!adapter) return error("no chat at " + path);
+  for (const auto& s : ws_.live()) {
+    if (s->transcript() != path || !s->sleeping()) continue;
+    ws_.continue_session(s->agent(), s->session_id(), s->cwd(), false);
+    break;
+  }
   Chat& chat = chats_[path];
   chat.conv = std::make_unique<Conversation>();
   chat.facts.clear();
@@ -660,6 +667,8 @@ void Client::send_agents(std::vector<std::string>& out) {
         .field("session_id", s->session_id())
         .field("transcript", s->transcript())
         .field("status", status_name(s->status()))
+        .field("waiting_for_ram", s->launch_held())
+        .field("sleeping", s->sleeping())
         .field("used_at", s->used_at())
         .field("archived", ws_.store().archived(s->agent(), s->session_id()));
     w.key("background").begin_array();
@@ -887,6 +896,7 @@ void Client::send(std::string_view rid, uint64_t key, const std::string& text,
                   const std::vector<std::string_view>& images) {
   LiveSession* s = session(key);
   if (!s || s->exited()) return result(rid, false, "no running agent " + std::to_string(key));
+  if (s->launch_held()) return result(rid, false, "Waiting for RAM before launching this agent");
   if (text.empty() && images.empty()) return result(rid, false, "nothing to send");
   if (images.size() > kMaxImages) return result(rid, false, "at most " + std::to_string(kMaxImages) + " images a message");
   if (s->message_sending()) return result(rid, false, "the agent is not ready");

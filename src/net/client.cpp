@@ -54,7 +54,8 @@ bool spawn_daemon(bool scoped) {
   self[n] = '\0';
   // Made before the fork: the child only execs.
   std::vector<std::string> argv = {self, "--daemon"};
-  if (scoped) argv = scope::wrap(argv, scope::unit_name("daemon-" + std::to_string(getpid())), "mico daemon");
+  if (scoped)
+    argv = scope::wrap(argv, scope::unit_name("daemon-" + std::to_string(getpid())), "mico daemon", scope::Role::Daemon);
   std::vector<char*> args;
   for (auto& a : argv) args.push_back(a.data());
   args.push_back(nullptr);

@@ -27,7 +27,7 @@ void command(std::string_view apc, bool tmux, std::string& out) {
 // The most a terminal is left holding: kitty keeps every image decoded, and
 // past its own quota (320 MB by default) drops the ones it showed longest
 // ago without saying so, leaving their cells blank.
-constexpr uint64_t kHeldBudget = 192u << 20;
+constexpr uint64_t kHeldBudget = 64u << 20;
 
 // An image as kitty receives it, made once per image however many terminals
 // need it: a PNG as it is, or RGBA (an equation tinted in `fg`), compressed,
@@ -100,7 +100,6 @@ void forget(uint32_t id, KittyHeld& held, bool tmux, std::string& out) {
 void send_images(const Surface& s, KittyHeld& held, std::string& out, bool tmux) {
   const uint64_t frame = ++held.frame;
   uint32_t last = 0;
-  bool sent = false;
   for (int y = 0; y < s.height(); y++) {
     for (int x = 0; x < s.width(); x++) {
       const Cell& c = s.at(x, y);
@@ -120,11 +119,12 @@ void send_images(const Surface& s, KittyHeld& held, std::string& out, bool tmux)
       const uint64_t bytes = held_bytes(*im);
       held.images[id] = KittyHeld::Entry{bytes, frame};
       held.bytes += bytes;
-      sent = true;
     }
   }
   // Over budget: the images drawn longest ago go, never one on screen now.
-  while (sent && held.bytes > kHeldBudget) {
+  // A single visible image can exceed the budget. Release it once it
+  // scrolls away, even if the new frame contains only text.
+  while (held.bytes > (config().conserve ? kHeldBudget / 4 : kHeldBudget)) {
     auto oldest = held.images.end();
     for (auto it = held.images.begin(); it != held.images.end(); ++it)
       if (it->second.frame != frame && (oldest == held.images.end() || it->second.frame < oldest->second.frame))

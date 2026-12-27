@@ -243,6 +243,7 @@ LiveSession::~LiveSession() {
 
 
 bool LiveSession::start(const Launch& l) {
+  raw_input_ = hibernating_ = launch_held_ = false;
   agent_ = l.agent;
   cwd_ = l.cwd;
   spawn_cwd_ = l.cwd;
@@ -348,6 +349,8 @@ void LiveSession::handoff(Handoff& h) {
   h.fields(bg_.version, bg_file_, continued_to_, continued_, bg_read_, bg_line_, bg_skip_,
            bg_poll_ms_, bg_progress_ms_, bg_tasks_dir_);
   if (h.reading()) {
+    // An older daemon cannot tell us whether the raw input box holds a draft.
+    raw_input_ = true;
     fresh_chat_ = false;
     first_input_ = false;
     answer_when_ready_ = answer_sending() && answer_steps_.front().starts_with('/');
@@ -356,7 +359,32 @@ void LiveSession::handoff(Handoff& h) {
   }
 }
 
+void LiveSession::mark_viewed() { viewed_ms_ = now_ms(); }
+bool LiveSession::recently_viewed() const { return viewed_ms_ && now_ms() - viewed_ms_ < 5000; }
+
+bool LiveSession::can_hibernate() const {
+  // These adapters can positively identify an empty input box.
+  if ((agent_ != "claude" && agent_ != "codex") || !adapter_ || !spawned_ || exited() || hibernating_ || recently_viewed() ||
+      raw_input_ || session_id_.empty() || transcript_.empty() || starting() ||
+      turn_open_ || settle_at_ms_ || busy() || needs_input() || !background().empty() ||
+      !queue_.empty() || (queue_waiting_ && work_generation_ == queue_gen_) || !after_answer_.empty() || answer_sending() ||
+      answer_failed_ || message_sending() || pty_.has_pending_input() ||
+      !driver().input_ready(vt_) || !driver().command_input(vt_, {}) || access(transcript_.c_str(), R_OK) != 0) return false;
+  Launch resume;
+  resume.agent = agent_;
+  resume.cwd = cwd_;
+  resume.origin = session_id_;
+  std::string note;
+  return adapter_->continue_session(resume, session_id_, false, &note) && !resume.forked;
+}
+
+void LiveSession::hibernate() {
+  hibernating_ = true;
+  pty_.terminate();  // Request a graceful exit once. Never escalate.
+}
+
 bool LiveSession::set_geometry(int w, int h) {
+  if (launch_held()) return false;
   w = w > 0 ? w : 80;
   h = h > 0 ? h : 24;
   if (spawned_) {
@@ -379,7 +407,20 @@ bool LiveSession::set_geometry(int w, int h) {
   // Its own scope: what it runs is killed for memory without the daemon.
   // Named afresh each spawn: a restart must not meet the scope of the run
   // before, which a process it left behind can keep alive.
-  static unsigned spawns = 0;
+  // :reset keeps the pid and the old scopes but resets static counters.
+  static int64_t spawns = now_ms();
+  if (adapter_ && setting_on("build-jobs", true)) {
+    const auto set = [&](const char* name) {
+      return getenv(name) || std::any_of(env_.begin(), env_.end(), [&](const std::string& entry) {
+        return std::string_view(entry).substr(0, entry.find('=')) == name;
+      });
+    };
+    if (!set("CARGO_BUILD_JOBS")) env_.emplace_back("CARGO_BUILD_JOBS=2");
+    if (!set("MAKEFLAGS") && !set("MFLAGS") && !set("GNUMAKEFLAGS")) {
+      if (!set("CMAKE_BUILD_PARALLEL_LEVEL")) env_.emplace_back("CMAKE_BUILD_PARALLEL_LEVEL=2");
+      env_.emplace_back("MAKEFLAGS=-j2");
+    }
+  }
   pty_.spawn(argv_, spawn_cwd_, w, h,
              scope::unit_name(agent_.substr(agent_.rfind('/') + 1) + "-" + std::to_string(getpid()) + "-" +
                               std::to_string(++spawns)),
@@ -1054,6 +1095,7 @@ bool LiveSession::pump() {
   const bool changed = answer_changed || !buf_.empty() || working != was_working_ ||
                        pty_.exited() != was_exited_ || finished || background_moved;
   was_working_ = working;
+  if (hibernating_ && !was_exited_ && pty_.exited()) vt_.trim_history(0);
   was_exited_ = pty_.exited();
 
   // Notes follow the answer as a message of their own. While the agent works

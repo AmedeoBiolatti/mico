@@ -67,6 +67,7 @@
 #include "core/side.h"
 #include "core/work.h"
 #include "core/procmem.h"
+#include "base/pipe.h"
 #include <sys/wait.h>
 #include "net/proto.h"
 #include "net/web.h"
@@ -3113,9 +3114,8 @@ int run_selftest() {
     if (diff) printf("        %d differing cells\n", diff);
   }
 
-  // scroll_up recycles row storage (evicted screen row -> scrollback, aged-out
-  // scrollback buffer -> new blank bottom row). Every line has to survive that
-  // shuffle intact: nothing duplicated, nothing dropped, order preserved.
+  // scroll_up recycles row storage. Retained lines must survive that shuffle
+  // intact: nothing duplicated, nothing dropped, order preserved.
   {
     Vt vt;
     vt.resize(20, 5);
@@ -3143,6 +3143,33 @@ int run_selftest() {
     check(contiguous, "scrolled lines stay in order with no gaps");
     check(last == 399, "the most recent line is retained after scrolling");
     check(vt.total_rows() > 5, "scrolled-off lines land in scrollback");
+  }
+  {
+    Vt vt;
+    vt.resize(160, 2);
+    vt.write("A界\033[44m  \033[0m\r\n\r\n\r\n");
+    const auto& r = vt.row(0);
+    check(r.size() == 5 && r[1].width == 2 && r[2].width == 0 && r[4].st.bg != kDefaultColor &&
+              vt.row(1).empty() && vt.row(2).size() == 160,
+          "history omits only default trailing spaces, leaving wide tails, styled blanks and live rows intact");
+    const std::string wide(155, 'x');
+    for (int i = 0; i < 5000; ++i) vt.write(wide + std::to_string(i) + "\r\n");
+    const int history = vt.total_rows() - vt.height();
+    check(history > 1000 && history < 2100 && row_text(vt.row(history - 1)) == wide + "4998" &&
+              row_text(vt.row(0)) == wide + std::to_string(4999 - history),
+          "wide rows age out under the byte limit with the newest lines in order");
+    vt.write("\033[3J");
+    for (int i = 0; i < 11000; ++i) vt.write("ok\r\n");
+    check(vt.total_rows() == 10002 && row_text(vt.row(0)) == "ok",
+          "clearing history resets its byte count and short rows still reach the line limit");
+    Handoff saved;
+    vt.handoff(saved);
+    Vt other;
+    Handoff restored(saved.data());
+    other.handoff(restored);
+    check(restored.finished() && other.total_rows() == vt.total_rows() && other.row(0) == vt.row(0) &&
+              other.row(10000) == vt.row(10000) && saved.data().size() < (2u << 20),
+          "a reload carries compact history and restores full-width live rows");
   }
 
   // Dragging the scrollbar seeks by byte offset into a file the index has only
@@ -6098,6 +6125,99 @@ int run_selftest() {
           "what runs in the background, in words");
   }
 
+  {
+    int fds[2];
+    if (pipe(fds) == 0) {
+      close(fds[0]);
+      check(proc::write_pipe(fds[1], "x", 1) == -1 && errno == EPIPE,
+            "a helper that exited early does not kill its caller with SIGPIPE");
+      close(fds[1]);
+    }
+  }
+
+  // No real memory stress, throttling or clocks in these pressure sequences.
+  {
+    using namespace memory;
+    const int64_t total = 16384 * MiB;
+    Pressure p;
+    const auto sample = [&](int mb, int ms, int psi = 0, int swap_mb = 1024) {
+      p.sample(proc::Memory{total, mb * MiB, 2048 * MiB, swap_mb * MiB, psi}, ms);
+      return p.stage;
+    };
+    check(sample(5000, 0) == Stage::Normal && sample(3500, 1000) == Stage::Watch &&
+          sample(1800, 2000) == Stage::Low && sample(800, 3000) == Stage::Critical &&
+          sample(400, 4000) == Stage::Emergency, "RAM guard escalates immediately");
+    check(sample(6000, 5000) == Stage::Emergency && sample(400, 13000) == Stage::Emergency &&
+          sample(6000, 14000) == Stage::Emergency && sample(6000, 23999) == Stage::Emergency &&
+          sample(6000, 24000) == Stage::Normal, "a ten second recovery window restarts on a relapse");
+    check(sample(2700, 25000, 0, 10) == Stage::Low &&
+          sample(1700, 26000, 8) == Stage::Critical, "low swap and actual memory stalls advance the guard");
+    check(budget(Stage::Low, total, true, true, false) == 0 &&
+          budget(Stage::Low, total, false, false, false) < budget(Stage::Low, total, false, true, false) &&
+          budget(Stage::Normal, total, false, true, false) == 0 &&
+          budget(Stage::Normal, total, true, true, true) > 0, "automatic memory budgets favor the foreground");
+    check(Video::parse("8192, 3040\n24576, 80\n").tight() &&
+          !Video::parse("0, 0\n[N/A], [N/A]\n").tight() &&
+          !Video::parse("8192, 900\n").tight(), "low GPU memory and unsupported devices");
+    Record r;
+    check(r.growth(512 * MiB, 1000) == 0 && r.growth(1024 * MiB, 3000) == 256 * MiB &&
+          r.growth(2048 * MiB, 3100) == 0, "process growth is based on elapsed time and ignores quick refreshes");
+    bool early = false;
+    for (int t = 1000; t <= 1800000; t += 5000) early |= r.idle_for_half_hour(t, 1, t);
+    check(!early && r.idle_for_half_hour(1801000, 1, 1801000) &&
+          !r.idle_for_half_hour(1806000, 2, 1806000) &&
+          !r.idle_for_half_hour(1811000, 2, 6806000) && r.idle_since == 1811000,
+          "hibernation requires uninterrupted idle time, new work or active helpers reset it");
+    PromptEditor draft;
+    draft.assign("before ");
+    draft.insert_attachment(PromptEditor::Attachment{false, "pasted", "paste"});
+    draft.insert_attachment(PromptEditor::Attachment{true, "/tmp/test.png", "photo"});
+    std::string copy;
+    draft.append_recovery(copy);
+    check(copy == "before pasted[image] /tmp/test.png", "draft rescue expands pastes and records image paths");
+  }
+  {
+    char dir[] = "/tmp/mico-guard-XXXXXX";
+    if (mkdtemp(dir)) {
+      const auto env = [](const char* key) { return std::string(getenv(key) ? getenv(key) : ""); };
+      const auto home = env("HOME"), state = env("XDG_STATE_HOME"), cfg = env("XDG_CONFIG_HOME");
+      for (const char* key : {"HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"}) setenv(key, dir, 1);
+      {
+        Workspace ws([] { return proc::Memory{16LL << 30, 200LL << 20, 0, 0}; });
+        App app(ws);
+        const bool ok = app.spawn_with_draft("codex", dir, "unsent draft");
+        check(ok && ws.memory_status().text_only(), "an emergency switches rendering to text");
+        if (ok) {
+          auto* s = ws.live().front().get();
+          s->enqueue({MessagePart{false, "waiting in queue"}});
+          app.service();
+          check(s->launch_held() && !s->set_geometry(80, 24) && !s->spawned() && !s->can_hibernate(),
+                "geometry cannot bypass a deferred launch or lose queued work");
+          const std::string file = state_dir() + "/recovery-" + std::to_string(getpid()) + ".txt";
+          std::string buf;
+          const auto saved = fs::read_prefix(file, 1024, buf);
+          struct stat st{};
+          check(saved.find("unsent draft") != saved.npos && saved.find("waiting in queue") != saved.npos &&
+                !stat(file.c_str(), &st) && (st.st_mode & 0777) == 0600, "private draft and queue rescue");
+          ws.close(s);
+          set_setting_on("ram-guard", false);
+          ws.refresh_memory();
+          app.service();
+          check(!ws.memory_status().defer() && !ws.memory_status().text_only() && !fs::exists(file),
+                "disabling the guard releases holds and cleans up the rescue copy");
+        }
+      }
+      const auto restore = [](const char* key, const std::string& value) {
+        if (value.empty()) unsetenv(key);
+        else setenv(key, value.c_str(), 1);
+      };
+      restore("HOME", home);
+      restore("XDG_CONFIG_HOME", cfg);
+      restore("XDG_STATE_HOME", state);
+      if (system(("rm -rf '" + std::string(dir) + "'").c_str()) != 0) {}
+    }
+  }
+
   // Memory by process tree, from /proc: what names the agent behind a kill.
   {
     pid_t ppid = 0;
@@ -6106,7 +6226,8 @@ int run_selftest() {
     const std::string stat =
         "4242 (my (odd) prog) S 17 4242 4242 0 -1 4194560 100 0 0 0 5 1 0 0 20 0 1 0 12345 104857600 2560 "
         "18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
-    check(proc::Table::parse_stat(stat, &ppid, &name, &pages) && ppid == 17 && name == "my (odd) prog" &&
+    int64_t start_ticks = 0;
+    check(proc::Table::parse_stat(stat, &ppid, &name, &pages, &start_ticks) && start_ticks == 12345 && ppid == 17 && name == "my (odd) prog" &&
               pages == 2560,
           "/proc stat: parent, a name with parentheses, resident pages");
     check(!proc::Table::parse_stat("4242 (cut", &ppid, &name, &pages), "a cut stat line is none");
@@ -6132,6 +6253,11 @@ int run_selftest() {
       check(u.procs >= 2 && u.rss >= (int64_t(64) << 20) && u.top_pid == child,
             "a process tree adds up its children, the largest named");
       check(t.tree(999999999).procs == 0, "a process that is gone holds nothing");
+      memory::Agent stale;
+      stale.root = getpid();
+      stale.usage = u;
+      ++stale.usage.top_start;
+      check(!memory::stop_largest(stale), "a reused pid cannot receive a stop request");
       kill(child, SIGKILL);
       waitpid(child, nullptr, 0);
       close(ready[0]);
@@ -6139,6 +6265,10 @@ int run_selftest() {
     }
     const proc::Memory m = proc::system_memory();
     check(m.total > 0 && m.available > 0 && m.available <= m.total, "/proc/meminfo: total and available");
+    check(proc::Memory{100, 14, 100, 80}.low() && proc::Memory{100, 22, 100, 9}.low() &&
+              proc::Memory{100, 22, 0, 0}.low() && !proc::Memory{100, 22, 100, 80}.low() &&
+              !proc::Memory{100, 50, 100, 0}.low() && !proc::Memory{}.low(),
+          "warn earlier when swap is almost gone or absent, only while RAM is tight");
     check(proc::bytes(int64_t(3) << 29) == "1.5 GB" && proc::bytes(int64_t(412) << 20) == "412 MB", "sizes read as sizes");
   }
 
@@ -7773,6 +7903,18 @@ int run_selftest() {
           "images: a picture is laid out from its size alone, fitted to whole cells, not enlarged");
     check(pic && math::pixels(*pic) && pic->rgba.size() == 10 * 20 * 4 && pic->rgba[0] == 255,
           "images: its pixels are decoded when a terminal needs them");
+    if (pic) {
+      const auto id = pic->id;
+      auto cfg = math::config();
+      cfg.conserve = true;
+      math::release_cache();
+      math::configure(cfg);
+      check(math::find(id) == pic && pic->rgba.empty() && math::pixels(*pic),
+            "memory pressure releases decoded pixels and preserves open image menu targets");
+      cfg.conserve = false;
+      math::configure(cfg);
+      check(math::find(id) == pic, "memory recovery keeps image ids stable");
+    }
     {
       std::string round;
       math::base64_encode(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), round);
@@ -7894,6 +8036,12 @@ int run_selftest() {
             "images: and placed in its cells like any other");
       check(!held.has(0xABCDE) && out.find("a=d,d=I,i=703710") != std::string::npos,
             "images: past a terminal's budget, what it showed longest ago is freed from it");
+      held.images.at(fresh->id).bytes = held.bytes = 80u << 20;
+      math::send_images(one, held, out);
+      check(held.has(fresh->id), "images: a visible picture can exceed the terminal budget");
+      one.clear();
+      math::send_images(one, held, out);
+      check(held.empty() && held.bytes == 0, "images: release oversized pictures when returning to text");
 
       // Any other format is decoded off the UI thread: the frame goes out
       // without it, and a later one sends it.
@@ -7947,7 +8095,7 @@ int run_selftest() {
         held += im->rgba.size();
         ids &= math::find(im->id) == im;
       }
-      check(decoded && ids && math::generation() == gen0 && held <= (64u << 20) && !shots.back()->rgba.empty() &&
+      check(decoded && ids && math::generation() == gen0 && held <= (32u << 20) && !shots.back()->rgba.empty() &&
                 shots.front()->rgba.empty(),
             "images: past the budget the pictures used longest ago give back their pixels, keeping their ids");
       check(math::pixels(*shots.front()) && shots.front()->rgba.size() == size_t(1600) * 900 * 4,

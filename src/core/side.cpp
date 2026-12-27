@@ -14,6 +14,7 @@
 #include "base/json_write.h"
 #include "base/log.h"
 #include "base/path.h"
+#include "base/pipe.h"
 #include "core/pty.h"
 
 extern char** environ;
@@ -166,7 +167,7 @@ bool SideThreads::start(Thread& t, SideTurn& turn) {
   // Well under a pipe's buffer: prompt() bounds what it resends.
   size_t at = 0;
   while (at < ask.size()) {
-    const ssize_t n = write(in[1], ask.data() + at, ask.size() - at);
+    const ssize_t n = proc::write_pipe(in[1], ask.data() + at, ask.size() - at);
     if (n <= 0) break;
     at += size_t(n);
   }

@@ -329,25 +329,16 @@ std::string reload_daemon(int executable, int listener, int64_t started,
     c->needs_full = true;
   }
   app.force_redraw();
-  Handoff state;
+  const int fd = memfd_create("mico-handoff", MFD_CLOEXEC);
+  if (fd < 0) return "could not create reload state; agents are still running";
+  Handoff state(fd);
   std::string magic = "mico-handoff-" + std::to_string(kHandoffVersion);
   state.fields(magic, listener, started);
   text::handoff(state);
   ws.handoff(state);
   app.handoff(state);
   carry_clients(state, clients);
-  if (!state.ok()) return "could not prepare the reload; agents are still running";
-  const int fd = memfd_create("mico-handoff", MFD_CLOEXEC);
-  if (fd < 0) return "could not create reload state; agents are still running";
-  const std::string& data = state.data();
-  size_t at = 0;
-  while (at < data.size()) {
-    const ssize_t n = write(fd, data.data() + at, data.size() - at);
-    if (n > 0) at += size_t(n);
-    else if (n < 0 && errno == EINTR) continue;
-    else break;
-  }
-  if (at != data.size() || lseek(fd, 0, SEEK_SET) < 0) {
+  if (!state.flush() || lseek(fd, 0, SEEK_SET) < 0) {
     close(fd);
     return "could not write reload state; agents are still running";
   }
@@ -375,18 +366,27 @@ std::string reload_daemon(int executable, int listener, int64_t started,
   return "reload failed: " + error + "; agents are still running";
 }
 
-std::string read_handoff(int fd) {
-  std::string data;
-  char buf[65536];
-  for (;;) {
-    const ssize_t n = read(fd, buf, sizeof buf);
-    if (n > 0) data.append(buf, size_t(n));
-    else if (n < 0 && errno == EINTR) continue;
-    else break;
+// Read the memfd directly, then release it as soon as the last client has
+// been restored. A second heap copy used to live for the daemon's lifetime.
+struct Snapshot {
+  void* data = MAP_FAILED;
+  size_t size = 0;
+  std::string_view map(int fd) {
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+      size = size_t(st.st_size);
+      data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    close(fd);
+    if (data == MAP_FAILED) return {};
+    return {static_cast<const char*>(data), size};
   }
-  close(fd);
-  return data;
-}
+  void release() {
+    if (data != MAP_FAILED) munmap(data, size);
+    data = MAP_FAILED;
+  }
+  ~Snapshot() { release(); }
+};
 
 }  // namespace
 
@@ -420,7 +420,7 @@ void deliver_notices(App& app, std::vector<std::unique_ptr<Client>>& clients) {
 // show them: the layout is shared, and a placeholder means nothing to a
 // terminal without the protocol. The first such terminal's cell size
 // decides the image size. True when that changed what is drawn.
-bool configure_images(const std::vector<std::unique_ptr<Client>>& clients) {
+bool configure_images(const std::vector<std::unique_ptr<Client>>& clients, const memory::Monitor& memory) {
   math::Config mc = math::config();
   bool any = false, all = true;
   int cw = 0, ch = 0;
@@ -434,7 +434,8 @@ bool configure_images(const std::vector<std::unique_ptr<Client>>& clients) {
   // sixel terminal with other-sized cells would get misfit pictures.
   for (const auto& c : clients)
     if (c->hello && c->caps.sixel && (c->caps.cell_w != cw || c->caps.cell_h != ch)) all = false;
-  mc.enabled = any && all;
+  mc.enabled = any && all && !memory.text_only();
+  mc.conserve = memory.stage() >= memory::Stage::Watch || memory.text_only();
   mc.kitty = mc.enabled;
   for (const auto& c : clients)
     if (c->hello && !c->caps.kitty) mc.kitty = false;
@@ -582,8 +583,8 @@ int run_daemon(int handoff_fd) {
   }
   const std::string path = proto::socket_path();
 
-  const std::string carried = handoff_fd >= 0 ? read_handoff(handoff_fd) : std::string();
-  Handoff state(carried);
+  Snapshot carried;
+  Handoff state(handoff_fd >= 0 ? carried.map(handoff_fd) : std::string_view{});
   int lfd = -1;
   int64_t started = time(nullptr);
   if (handoff_fd >= 0) {
@@ -650,6 +651,7 @@ int run_daemon(int handoff_fd) {
       MLOG("incomplete reload state");
       return 1;
     }
+    carried.release();
     app.set_status("mico reloaded; " + std::to_string(workspace.live().size()) + " agents kept running");
     MLOG("reload complete, with %zu agents and %zu terminals", workspace.live().size(), clients.size());
   }
@@ -719,7 +721,7 @@ int run_daemon(int handoff_fd) {
     web.sync();
     web.pump();
 
-    if (configure_images(clients)) dirty = true;
+    if (configure_images(clients, workspace.memory_status())) dirty = true;
 
     // A new theme: every terminal is given its background and repainted.
     if (const Color bg = active_theme().bg; bg != theme_bg) {

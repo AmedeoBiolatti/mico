@@ -34,7 +34,10 @@ with open(root + '/starts', 'a') as f: f.write(str(os.getpid()) + '\n')
 # Work started by the agent must survive too, with the same process group.
 child = subprocess.Popen([sys.executable, '-c',
     "import os,time; open(os.environ['HOME']+'/worker.pid','w').write(str(os.getpid())); "
-    "exec(\"while True:\\n open(os.environ['HOME']+'/worker.beats','a').write('x')\\n time.sleep(.05)\")"])
+    # A final heartbeat can race cleanup after daemon exit. Keep writing
+    # to the same file descriptor so it cannot recreate the path.
+    "beats=open(os.environ['HOME']+'/worker.beats','ab',buffering=0); "
+    "exec(\"while True:\\n beats.write(b'x')\\n time.sleep(.05)\")"])
 tty.setraw(0)
 sys.stdout.write('\x1b[2J\x1b[HRAW_SCREEN_KEEP 👩‍💻 δ́ 🇮🇹\r\n✻ Working… (esc to interrupt)\r\n')
 sys.stdout.flush()

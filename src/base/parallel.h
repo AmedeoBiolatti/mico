@@ -27,6 +27,9 @@ class Batch {
   Batch& operator=(const Batch&) = delete;
   ~Batch() { stop(); }
 
+  // Retire excess workers between files. Worker zero always drains the batch.
+  void conserve(bool on) { conserve_ = on; }
+
   // Starts work(slot) for every slot, on up to `threads` threads (at least
   // one). A batch still running is stopped first.
   void start(std::vector<Slot> slots, std::function<void(Slot&)> work, unsigned threads) {
@@ -40,9 +43,10 @@ class Batch {
     next_ = 0;
     stopping_ = false;
     threads = std::max(1u, std::min<unsigned>(threads, unsigned(slots_.size())));
+    if (conserve_) threads = 1;
     for (unsigned t = 0; t < threads && !slots_.empty(); t++)
-      threads_.emplace_back([this] {
-        for (;;) {
+      threads_.emplace_back([this, t] {
+        while (t == 0 || !conserve_) {
           const size_t i = next_.fetch_add(1);
           if (i >= slots_.size() || stopping_.load()) return;
           work_(slots_[i]);
@@ -108,7 +112,7 @@ class Batch {
   std::vector<bool> taken_;
   size_t left_ = 0;
   std::atomic<size_t> next_{0};
-  std::atomic<bool> stopping_{false};
+  std::atomic<bool> stopping_{false}, conserve_{false};
   std::mutex mu_;
   std::condition_variable cv_;
   size_t finished_ = 0;  // under mu_

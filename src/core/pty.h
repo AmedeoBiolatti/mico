@@ -44,7 +44,7 @@ class Pty {
   int fd() const { return fd_; }
   pid_t pid() const { return pid_; }
 
-  // Appends whatever is readable without blocking. Returns false at EOF.
+  // Appends a bounded batch without blocking. Returns false at EOF.
   bool read_available(std::string& out);
   void write(std::string_view bytes);
   void flush_input();

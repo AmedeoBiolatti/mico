@@ -280,7 +280,9 @@ class ChatList final : public Pane {
 
     // Second line: what it is doing and which agent, then when a stored chat
     // last moved. A live one is happening now, so it has no time.
-    const std::string word = r.archived ? "archived" : r.live && r.live->exited() && !killed(r.live) ? "stopped" : cs.word;
+    const std::string word = r.archived ? "archived" : r.live && r.live->sleeping() ? "sleeping" :
+                             r.live && r.live->launch_held() ? "waiting for RAM" :
+                             r.live && r.live->exited() && !killed(r.live) ? "stopped" : cs.word;
     const std::string when = st == Old && !r.live ? rel_time(r.updated) : "";
     const int ww = text::str_width(when);
     int x = 3;

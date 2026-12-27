@@ -144,6 +144,20 @@ class PromptEditor {
 
   // The message as it goes to the agent: text with every paste put back, and
   // each image as a part of its own, in order.
+  // Don't copy an entire large attachment while rescuing drafts under pressure.
+  static constexpr size_t kRecoveryBytes = 1u << 20;
+  void append_recovery(std::string& out) const {
+    for (size_t i = 0; i < text_.size() && out.size() < kRecoveryBytes;) {
+      const size_t start = i;
+      const Attachment* a = attachment(text::decode(text_, i));
+      if (!a) out.append(text_, start, i - start);
+      else {
+        if (a->image) out += "[image] ";
+        if (out.size() < kRecoveryBytes) out.append(a->data, 0, kRecoveryBytes - out.size());
+      }
+    }
+  }
+
   using Part = MessagePart;
   std::vector<Part> parts() const {
     std::vector<Part> out;

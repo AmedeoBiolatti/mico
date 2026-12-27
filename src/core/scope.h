@@ -19,11 +19,18 @@ namespace mico::scope {
 // trial run. The trial runs once, the first time it is asked.
 bool available();
 
+// Only the agents share a soft RAM budget. Keep the daemon responsive
+// when jobs in several scopes are competing for memory.
+enum class Role { Agent, Daemon };
+// Percentage of physical RAM, or zero to turn throttling off.
+int agent_ram();
+void set_agent_ram(int percent);
+
 // `argv` run in a transient scope named `unit` (a ".scope" is added), or
 // `argv` unchanged when scopes are not available. The command keeps its
 // process: systemd-run moves itself into the scope, then becomes `argv`.
 std::vector<std::string> wrap(const std::vector<std::string>& argv, const std::string& unit,
-                              const std::string& description);
+                              const std::string& description, Role role);
 
 // A unit name from free text: what systemd allows ([A-Za-z0-9:_.-]), every
 // other byte a '-'. "mico-" first.

@@ -65,6 +65,13 @@ class LiveSession {
   bool start(const Launch& l);
   // Reuse the session identity so its pane and unsent draft survive a restart.
   bool restart(const Launch& l);
+  void hold_launch(bool hold) { launch_held_ = hold; }
+  bool launch_held() const { return launch_held_ && !spawned_; }
+  bool can_hibernate() const;
+  void hibernate();
+  bool sleeping() const { return hibernating_ && exited(); }
+  void mark_viewed();
+  bool recently_viewed() const;
   void handoff(Handoff& h);
   // Spawns on the first call, resizes on later ones. Returns true if this call
   // spawned the process.
@@ -85,6 +92,7 @@ class LiveSession {
   }
   // Input forwarded directly to the agent's raw terminal is use too.
   void note_user_input() {
+    raw_input_ = true;
     starting_until_ms_ = 0;
     fresh_chat_ = false;
     if (!startup_prompt()) first_input_ = false;
@@ -272,6 +280,8 @@ class LiveSession {
     return ++n;
   }
   bool was_exited_ = false;
+  bool launch_held_ = false, raw_input_ = false, hibernating_ = false;
+  int64_t viewed_ms_ = 0;
   int trust_tries_ = 0;
   int64_t starting_until_ms_ = 0;
   int64_t trust_next_ms_ = 0;

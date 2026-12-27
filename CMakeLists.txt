@@ -9,7 +9,19 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -g -fno-plt -fno-semantic-interposition")
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+option(CMAKE_INTERPROCEDURAL_OPTIMIZATION "Enable link-time optimization" ON)
+
+# Ninja otherwise starts a compiler per CPU and can link both binaries at
+# once. The links each have their own pool of LTO workers.
+if(CMAKE_GENERATOR MATCHES "Ninja")
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS mico_compile=4 mico_link=1)
+  if(NOT DEFINED CMAKE_JOB_POOL_COMPILE)
+    set(CMAKE_JOB_POOL_COMPILE mico_compile)
+  endif()
+  if(NOT DEFINED CMAKE_JOB_POOL_LINK)
+    set(CMAKE_JOB_POOL_LINK mico_link)
+  endif()
+endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
@@ -144,6 +156,7 @@ add_library(mico_core STATIC
   src/core/git.cpp
   src/core/notes.cpp
   src/core/procmem.cpp
+  src/core/memory.cpp
   src/core/scope.cpp
   src/core/conversation.cpp
   src/core/work.cpp
@@ -233,6 +246,10 @@ add_executable(mico-test
 )
 foreach(exe mico mico-test)
   target_link_libraries(${exe} PRIVATE mico_net)
+  # GCC's -flto=auto can use every CPU even with a small build --parallel.
+  if(CMAKE_INTERPROCEDURAL_OPTIMIZATION AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_options(${exe} PRIVATE -flto=2)
+  endif()
   # Resolve every symbol at load time: lazy PLT binding showed up at ~10% of
   # samples in a profile dominated by short-lived hot loops.
   target_link_options(${exe} PRIVATE -Wl,-z,now -static-libstdc++ -static-libgcc)

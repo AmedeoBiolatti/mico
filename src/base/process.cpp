@@ -1,4 +1,5 @@
 #include "base/process.h"
+#include "base/pipe.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -116,7 +117,7 @@ int feed(const std::vector<std::string>& argv, std::string_view input, int timeo
   fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
   bool late = false;
   for (size_t at = 0; at < input.size();) {
-    const ssize_t n = write(fds[1], input.data() + at, input.size() - at);
+    const ssize_t n = write_pipe(fds[1], input.data() + at, input.size() - at);
     if (n > 0) {
       at += size_t(n);
       continue;

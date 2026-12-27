@@ -19,12 +19,14 @@ struct Config {
   int cell_w = 10, cell_h = 20;
   Color fg = 0x56B6C2;
   bool kitty = false;  // every attached terminal takes kitty's protocol
+  bool conserve = false;
   bool operator==(const Config&) const = default;
 };
 
 // Changes what images are drawn for. Anything laid out under the old config
 // is stale: generation() moves, and every cached image is dropped.
 void configure(const Config& c);
+void release_cache();
 const Config& config();
 uint64_t generation();
 

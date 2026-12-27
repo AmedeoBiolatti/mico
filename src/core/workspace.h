@@ -12,6 +12,7 @@
 #include "core/files.h"
 #include "core/git.h"
 #include "core/models.h"
+#include "core/memory.h"
 #include "core/search.h"
 #include "core/session.h"
 #include "core/side.h"
@@ -37,7 +38,7 @@ class Workspace {
   static constexpr int kLaunchWaitMs = 1500;
   static constexpr int kDefaultCols = 120, kDefaultRows = 40;
 
-  Workspace();  // scans the store
+  explicit Workspace(proc::Memory (*read_memory)() = proc::system_memory);  // scans the store
   ~Workspace();
   Workspace(const Workspace&) = delete;
   Workspace& operator=(const Workspace&) = delete;
@@ -196,6 +197,9 @@ class Workspace {
   bool any_busy() const;
   // For the status bar, once: the machine is low on memory, and which agent's
   // work holds the most. Empty when there is nothing new to say.
+  const memory::Monitor& memory_status() const { return memory_; }
+  void refresh_memory() { watch_memory(true); }
+  std::string memory_action(const std::string& key, const std::string& action);
   std::string take_memory_warning() { return std::exchange(memory_warning_, {}); }
 
  private:
@@ -246,15 +250,11 @@ class Workspace {
   void launched_later(LiveSession* s);
   void launch_unsized();
 
-  // What each agent's process tree holds, looked at every 15 s (every 3 s
-  // while memory is short) and written to the log as it crosses 1, 2, 4 GB…,
-  // and all of them while the machine runs low: a kill for memory leaves no
-  // line of its own, so these are what say whose work it was.
-  void watch_memory();
+  void watch_memory(bool force = false);
   std::string describe(LiveSession& s) const;
-  int64_t mem_checked_ms_ = 0, low_logged_ms_ = 0, warned_ms_ = 0;
-  bool mem_tight_ = false;
-  std::map<LiveSession*, int> mem_level_;  // the size last logged, as a power of two in GB
+  proc::Memory (*read_memory_)();
+  memory::Monitor memory_;
+  int64_t next_launch_ms_ = 0;
   std::string memory_warning_;
 
   bool remember_running_ = false;

@@ -107,7 +107,7 @@ bool Pty::spawn(const std::vector<std::string>& argv, const std::string& cwd, in
   }
 
   // In a scope of its own, where there are scopes; built before the fork.
-  const std::vector<std::string> run = unit.empty() ? argv : scope::wrap(argv, unit, description);
+  const std::vector<std::string> run = unit.empty() ? argv : scope::wrap(argv, unit, description, scope::Role::Agent);
   unit_ = run.size() != argv.size() ? unit + ".scope" : std::string();
   if (!unit_.empty()) MLOG("spawn: in scope %s", unit_.c_str());
 
@@ -158,14 +158,18 @@ bool Pty::read_available(std::string& out) {
   if (fd_ < 0) return false;
   char buf[65536];
   bool any = false;
-  for (;;) {
-    ssize_t n = ::read(fd_, buf, sizeof buf);
+  // A fast writer can stay readable forever. Give the event loop a turn
+  // and leave the rest in the pty, where it also slows the writer down.
+  const size_t end = out.size() + (256u << 10);
+  while (out.size() < end) {
+    const ssize_t n = ::read(fd_, buf, std::min(sizeof buf, end - out.size()));
     if (n > 0) { out.append(buf, size_t(n)); any = true; continue; }
     if (n == 0) return false;  // EOF: child closed the terminal
     if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
     if (errno == EINTR) continue;
     return any;  // EIO on Linux means the child is gone
   }
+  return true;
 }
 
 void Pty::write(std::string_view bytes) {
@@ -220,7 +224,7 @@ bool Pty::reset_exited() {
   fd_ = -1;
   pid_ = -1;
   exited_ = false;
-  status_ = 0;
+  status_ = signal_ = 0;
   spawn_error_.clear();
   pending_input_.clear();
   return true;

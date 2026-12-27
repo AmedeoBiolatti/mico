@@ -42,6 +42,7 @@ struct SearchHit {
 // tool call or its output), never in JSON keys, ids or signatures.
 class ChatSearch {
  public:
+  void conserve(bool on) { batch_.conserve(on); }
   ~ChatSearch();
   void start(const std::vector<Project>& projects, const Store& store, std::string query,
              SearchScope scope = {});

@@ -13,6 +13,7 @@ namespace mico::math {
 
 // Draws every image on `back` whose cells differ from `front`, and brings
 // `front` up to date for them. Run after encode_frame(…, ImageMode::Sixel).
+void clear_sixel_cache();
 void sixel_pass(const Surface& back, Surface& front, std::string& out);
 
 // One picture: `alpha` (w x h, row stride `stride`) in `fg` over `bg`.

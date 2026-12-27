@@ -35,7 +35,7 @@ int64_t page_size() {
 
 }  // namespace
 
-bool Table::parse_stat(std::string_view s, pid_t* ppid, std::string* name, int64_t* rss_pages) {
+bool Table::parse_stat(std::string_view s, pid_t* ppid, std::string* name, int64_t* rss_pages, int64_t* start_time) {
   // "pid (comm) state ppid …": comm can hold spaces and parentheses, so it
   // ends at the last ')'.
   const size_t open_p = s.find('('), close_p = s.rfind(')');
@@ -50,11 +50,12 @@ bool Table::parse_stat(std::string_view s, pid_t* ppid, std::string* name, int64
     const size_t start = i;
     while (i < s.size() && s[i] != ' ') i++;
     field++;
-    if (field == 4 || field == 24) vals[field] = std::atoll(std::string(s.substr(start, i - start)).c_str());
+    if (field == 4 || field == 22 || field == 24) vals[field] = std::atoll(std::string(s.substr(start, i - start)).c_str());
   }
   if (field < 24) return false;
   *ppid = pid_t(vals[4]);
   *rss_pages = vals[24];
+  if (start_time) *start_time = vals[22];
   return true;
 }
 
@@ -72,11 +73,11 @@ void Table::read() {
     snprintf(path, sizeof path, "/proc/%d/stat", int(pid));
     if (!slurp(path, buf)) continue;  // gone since the listing
     pid_t ppid = 0;
-    int64_t pages = 0;
-    if (!parse_stat(buf, &ppid, &name, &pages)) continue;
+    int64_t pages = 0, start = 0;
+    if (!parse_stat(buf, &ppid, &name, &pages, &start)) continue;
     at_[pid] = ps_.size();
     children_.emplace(ppid, ps_.size());
-    ps_.push_back(P{pid, ppid, pages * page_size(), name});
+    ps_.push_back(P{pid, ppid, pages * page_size(), start, name});
   }
   closedir(d);
 }
@@ -96,7 +97,9 @@ Usage Table::tree(pid_t root) const {
     if (p.rss > u.top_rss) {
       u.top_rss = p.rss;
       u.top_pid = p.pid;
+      u.top_start = p.start;
       u.top_name = p.name;
+      for (char& c : u.top_name) if ((unsigned char)c < 32 || c == 127) c = '?';
     }
     // Bounded by the table: a cycle cannot happen, but a bad read must not loop.
     if (u.procs > int(ps_.size())) break;
@@ -117,6 +120,13 @@ Memory system_memory() {
   };
   m.total = field("MemTotal:");
   m.available = field("MemAvailable:");
+  m.swap_total = field("SwapTotal:");
+  m.swap_free = field("SwapFree:");
+  if (buf.find("MemAvailable:") == std::string::npos) m.total = 0;
+  if (slurp("/proc/pressure/memory", buf)) {
+    const size_t at = buf.find("full avg10=");
+    if (at != std::string::npos) m.full_stall = std::atoi(buf.c_str() + at + 11);
+  }
   return m;
 }
 
