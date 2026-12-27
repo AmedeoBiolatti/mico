@@ -78,6 +78,10 @@ with tempfile.TemporaryDirectory(prefix='mico-images-') as directory:
     fake = root / 'bin/wl-copy'
     fake.write_text('#!/bin/sh\necho "$@" > "$HOME/wl-args"\ncat > "$HOME/wl-got"\n')
     fake.chmod(0o755)
+    # Opening the chat resumes its agent: one that stops at once, never the user's own.
+    agent = root / 'bin/claude'
+    agent.write_text('#!/bin/sh\nexit 0\n')
+    agent.chmod(0o755)
     env = dict(os.environ, HOME=directory, XDG_CONFIG_HOME=str(root / 'config'), XDG_STATE_HOME=str(root / 'state'),
                XDG_RUNTIME_DIR=directory, WAYLAND_DISPLAY='stand-in', PATH=f'{root / "bin"}:{os.environ.get("PATH", "")}')
     for k in ('TMUX', 'DISPLAY'):
@@ -173,7 +177,14 @@ with tempfile.TemporaryDirectory(prefix='mico-images-') as directory:
         receive(0.4)
         send(2, b'\r')
         receive(2.5)
-        normal = screen()
+        # What follows compares whole screens, so the first one waits for the
+        # agent to have stopped, which a busy machine takes its time over.
+        normal, deadline = screen(), time.monotonic() + 30
+        while time.monotonic() < deadline:
+            last, normal = normal, screen()
+            if normal == last and 'stopped' in clean(normal):
+                break
+        check('stopped' in clean(normal), 'the agent stopped, and the screen is still')
         check(normal.count(PH) > 0, 'the chat shows its pictures as images')
 
         # Each zooms on a click, and is back as it was on the next.
