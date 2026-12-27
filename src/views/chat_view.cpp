@@ -189,6 +189,10 @@ void chat_action(App& app, ChatRenderer& chat, const std::string& a) {
     }
     return;
   }
+  if (a == "save_note") {
+    if (const std::string text = chat.menu_message(); !text.empty()) app.save_to_note(text);
+    return;
+  }
   std::string copy;
   chat.on_action(a, app.filters(), &copy);
   if (!copy.empty()) {

@@ -89,6 +89,8 @@ class Pane {
   virtual LiveSession* session() const { return nullptr; }
   // Unsent text/attachments must survive switching away from a new chat.
   virtual bool has_draft() const { return false; }
+  // Puts `text` in the message box, for the user to send or change.
+  virtual void set_draft(std::string_view text) {}
   virtual void handoff(Handoff& h) {}
 
   void set_app(App* a) { app_ = a; }

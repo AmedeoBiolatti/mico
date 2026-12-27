@@ -2184,7 +2184,7 @@ The **Notes** tab (`:notes`) lists them for the selected folder, with the file
 the selected row is from beside the list (below it, on a narrow pane):
 
 ```
- Notes  shop · 4 to do          space tick · enter open · n todo · w note · …
+ Notes  shop · 4 to do          space tick · enter open · c chat · n todo · …
  ───────────────────────────────────────────────────────────────────────────
  Todo                                        │ notes/TODO.md
   Now                                        │
@@ -2207,6 +2207,7 @@ the selected row is from beside the list (below it, on a narrow pane):
 |---|---|
 | `Space` · click on the box | tick a todo, or untick it |
 | `Enter` · second click | open the file in `$VISUAL`/`$EDITOR`, a todo at its line; the tab is back when the editor exits |
+| `c` | start a chat from a todo |
 | `n` | add a todo, to the section the selection is in |
 | `w` | write a new note: its name, then the editor |
 | `h` | hide what is done, or show it |
@@ -2217,6 +2218,16 @@ the selected row is from beside the list (below it, on a narrow pane):
 one of the list's first section. A folder also lists what is open in its
 sub-projects; with every folder in the filter, the tab lists what is open in
 each, and `Enter` on a folder's name goes to it.
+
+**From a todo to a chat.** `c` on a todo asks which agent, and starts it in the
+todo's folder or sub-project. The todo waits in the message box, with whatever
+is indented under it, for you to add to and send: nothing goes to the agent
+before that. mico keeps no link between the two; tick the todo when it is done.
+
+**From a chat to a note.** Right-click a message → **Save to a note…** adds it
+to the end of one of the folder's notes, or of a new one if you type a name.
+It goes in as the markdown the agent wrote, under a line saying which chat it
+is from and the day.
 
 **Shared with agents.** The files are read again as they are shown, so what an
 agent writes is on screen within a second. mico reads a file again before each

@@ -127,6 +127,18 @@ int indent_of(std::string_view line) {
   return n;
 }
 
+// Where the list item on line `at` ends: past what it goes on with, its
+// text's other lines and the items nested in it.
+size_t item_end(const std::vector<std::string_view>& lines, size_t at, int indent) {
+  for (at++; at < lines.size(); at++) {
+    const std::string_view l = lines[at];
+    std::string_view title;
+    if (trim(l).empty() || fence(l) || heading(l, &title)) break;
+    if (item_body(l) && indent_of(l) <= indent) break;
+  }
+  return at;
+}
+
 std::string notes_dir(const std::string& home) { return home + "/notes"; }
 
 bool is_dir(const std::string& path) {
@@ -314,15 +326,7 @@ std::string add_task(const std::string& home, std::string_view what, const std::
     return write_all(path, text + "- [ ] " + todo + "\n");
   }
   const std::vector<std::string_view> lines = lines_of(text);
-  size_t at = size_t(last->line) + 1;
-  // Past what the last task goes on with: its text's other lines, and plain
-  // items nested in it.
-  for (; at < lines.size(); at++) {
-    const std::string_view l = lines[at];
-    std::string_view title;
-    if (trim(l).empty() || fence(l) || heading(l, &title)) break;
-    if (item_body(l) && indent_of(l) <= last->indent) break;
-  }
+  const size_t at = item_end(lines, size_t(last->line), last->indent);
   const size_t lead = like->raw.find_first_not_of(" \t");
   const char bullet = like->raw[lead] == '*' || like->raw[lead] == '+' ? like->raw[lead] : '-';
   const std::string added = like->raw.substr(0, lead) + bullet + " [ ] " + todo +
@@ -334,6 +338,32 @@ std::string add_task(const std::string& home, std::string_view what, const std::
     text += added;
   }
   return write_all(path, text);
+}
+
+std::string append(const std::string& path, std::string_view what) {
+  while (!what.empty() && std::strchr(" \t\r\n", what.back())) what.remove_suffix(1);
+  if (what.empty()) return "nothing to save";
+  std::string text;
+  if (!read_all(path, text)) return "could not read " + path;
+  if (!text.empty() && text.back() != '\n') text += '\n';
+  if (!text.empty() && !text.ends_with("\n\n")) text += '\n';
+  return write_all(path, text + std::string(what) + "\n");
+}
+
+std::string task_message(const std::string& path, const Task& t) {
+  std::string text, out = t.text;
+  if (!read_all(path, text)) return out;
+  const std::vector<std::string_view> lines = lines_of(text);
+  if (size_t(t.line) >= lines.size() || lines[size_t(t.line)] != t.raw) return out;
+  const size_t end = item_end(lines, size_t(t.line), t.indent);
+  // The least indented of them goes to the edge.
+  int left = INT_MAX;
+  for (size_t i = size_t(t.line) + 1; i < end; i++) left = std::min(left, indent_of(lines[i]));
+  for (size_t i = size_t(t.line) + 1; i < end; i++) {
+    const std::string_view body = trim(lines[i]);
+    out += "\n" + std::string(size_t(indent_of(lines[i]) - left), ' ') + std::string(body);
+  }
+  return out;
 }
 
 std::string new_note(const std::string& home, std::string_view title, std::string* path) {

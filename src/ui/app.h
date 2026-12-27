@@ -175,6 +175,8 @@ class App {
   // Spawns an agent in `cwd` and gives it a pane. Returns false if the binary
   // could not be started.
   bool spawn_agent(const std::string& agent, const std::string& cwd);
+  // The same, with `draft` waiting in its message box.
+  bool spawn_with_draft(const std::string& agent, const std::string& cwd, const std::string& draft);
   // Continues an existing conversation. `fork` branches it into a new session
   // instead of reopening the original. Both shell out to the agent's own
   // resume/fork support rather than touching its transcript files.
@@ -193,6 +195,12 @@ class App {
   // for the name of a new note there.
   void ask_todo(const std::string& home, const std::optional<std::string>& section = std::nullopt);
   void ask_note(const std::string& home);
+  // Asks which agent to start on a todo, in sub-project `sub` ("" for none) of
+  // `project`; `message` waits in the new chat's box, not sent.
+  void chat_from_todo(const std::string& project, const std::string& sub, const std::string& message);
+  // Asks which of the selected folder's notes to add a chat's message to, or
+  // the name of a new one.
+  void save_to_note(const std::string& message);
   // Adds it, and says where on the status line.
   void add_todo(const std::string& home, const std::string& text,
                 const std::optional<std::string>& section = std::nullopt);

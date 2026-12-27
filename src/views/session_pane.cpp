@@ -71,6 +71,7 @@ class SessionPane final : public Pane {
   bool has_draft() const override {
     return !prompt_.empty() || !suspended_prompt_.empty() || !work_prompt_.empty();
   }
+  void set_draft(std::string_view text) override { prompt_.assign(std::string(text)); }
   void handoff(Handoff& h) override {
     int permission_cursor = perm_pick_.cursor();
     h.fields(view_, view_chosen_, prompt_, hist_, hist_at_, hist_shown_, note_q_, note_header_,
