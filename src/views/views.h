@@ -141,6 +141,10 @@ PanePtr make_diff_view(ActivityIndex& index, DiffSettings& settings);
 // behind it. What it has focused outlives the pane.
 struct GitTabState;
 PanePtr make_git_view(GitTabState& state);
+// The selected folder's todos, notes and agent guides: the markdown files
+// kept in it (see core/notes.h).
+struct NotesTabState;
+PanePtr make_notes_view(NotesTabState& state);
 // What the chat renders (pictures, LaTeX, charts…) and what agents are given,
 // each switched on or off.
 PanePtr make_settings_view();

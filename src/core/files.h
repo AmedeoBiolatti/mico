@@ -9,7 +9,9 @@ namespace mico {
 // The files and folders under `cwd` that an "@" can name, as paths relative
 // to it, folders ending in '/'. Inside a git work tree this is what git
 // tracks plus what it does not ignore, so a build directory stays out;
-// elsewhere a walk that skips hidden and dependency folders. Stops at `cap`
+// elsewhere a walk that skips hidden and dependency folders. The folder's
+// notes are in it even where git ignores them (see core/notes.h), by their
+// whole path when they are outside `cwd`. Stops at `cap`
 // entries: a picker over a home directory has to stay quick.
 std::vector<std::string> list_files(const std::string& cwd, size_t cap = 60000);
 

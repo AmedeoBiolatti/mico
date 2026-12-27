@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include "base/process.h"
+#include "core/notes.h"
 
 namespace mico {
 
@@ -89,8 +90,9 @@ void walk_files(const std::string& cwd, size_t cap, std::vector<std::string>& ou
 }  // namespace
 
 std::vector<std::string> list_files(const std::string& cwd, size_t cap) {
-  std::vector<std::string> files;
-  if (!git_files(cwd, cap, files)) {
+  std::vector<std::string> files, outside;
+  for (std::string& n : notes::mentions(cwd)) (n.starts_with('/') ? outside : files).push_back(std::move(n));
+  if (const size_t own = files.size(); !git_files(cwd, cap + own, files)) {
     files.clear();
     walk_files(cwd, cap, files);
   }
@@ -99,9 +101,10 @@ std::vector<std::string> list_files(const std::string& cwd, size_t cap) {
   for (const auto& f : files)
     for (size_t s = f.find('/'); s != std::string::npos; s = f.find('/', s + 1)) dirs.insert(f.substr(0, s + 1));
   std::vector<std::string> out;
-  out.reserve(files.size() + dirs.size());
+  out.reserve(files.size() + dirs.size() + outside.size());
   out.insert(out.end(), dirs.begin(), dirs.end());
   out.insert(out.end(), files.begin(), files.end());
+  out.insert(out.end(), outside.begin(), outside.end());
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;

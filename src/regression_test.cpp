@@ -20,6 +20,9 @@
 #include "base/records.h"
 #include "base/fs.h"
 #include "base/path.h"
+#include "core/files.h"
+#include "core/git.h"
+#include "core/notes.h"
 #include "core/session.h"
 #include "core/store.h"
 #include "adapters/user_text.h"
@@ -2012,6 +2015,221 @@ int run_regression_tests() {
     check(show(pipe).find("Cannot preview this file") != std::string::npos,
           "a file link to a pipe never blocks the UI");
     unlink(pipe.c_str());
+  }
+
+  // Notes: a folder's TODO.md, read and changed a line at a time.
+  {
+    const auto slurp = [](const std::string& path) {
+      std::ifstream f(path);
+      return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const std::string home = base + "/notes-home";
+    const std::string todo = notes::todo_path(home);
+    const std::string text =
+        "# Work\n\nintro - [ ] not a task\n\n- [ ] first\n  goes on\n  - [x] nested\n    - detail\n\n"
+        "```\n- [ ] in code\n```\n## Later\n* [X] old\n* [ ] twice\n* [ ] twice\n1. [ ] numbered\n- [link](x)\n- [ ]\n\nend\n";
+    put(todo, text);
+    std::vector<notes::Task> t = notes::parse_tasks(text);
+    check(t.size() == 7 && t[0].text == "first" && t[0].section.empty() && !t[0].done && t[0].line == 4 &&
+              t[1].text == "nested" && t[1].done && t[1].indent == 2 && t[2].text == "old" && t[2].done &&
+              t[2].section == "Later" && t[5].text == "numbered" && t[6].text.empty(),
+          "notes: tasks are read with their headings, code and links left out");
+
+    check(notes::set_done(todo, t[4], true).empty(), "notes: a task is ticked");
+    std::string want = text;
+    want.replace(want.rfind("* [ ] twice"), 11, "* [x] twice");
+    check(slurp(todo) == want, "notes: ticking changes that line's mark and nothing else");
+    check(!notes::set_done(todo, t[4], true).empty() && slurp(todo) == want,
+          "notes: a line that is no longer the one read is left alone");
+    put(todo, "- [ ] new on top\n" + want);
+    check(!notes::set_done(todo, t[0], true).empty(), "notes: so is one that moved");
+    check(slurp(todo) == "- [ ] new on top\n" + want, "notes: and the file is as it was");
+
+    put(todo, text);
+    check(notes::add_task(home, "  added\nhere ").empty() &&
+              slurp(todo).find("    - detail\n- [ ] added here\n\n```") != std::string::npos,
+          "notes: a new task goes after the first section's last, past what is nested in it");
+    check(notes::add_task(home, "for later", std::string("Later")).empty() &&
+              slurp(todo).find("- [ ]\n- [ ] for later\n\nend\n") != std::string::npos,
+          "notes: or at the end of the section named");
+    check(!notes::add_task(home, " \n ").empty(), "notes: an empty task is not added");
+    put(todo, "- [ ] one\r\n- [ ] two");
+    notes::add_task(home, "three");
+    check(slurp(todo) == "- [ ] one\r\n- [ ] two\n- [ ] three\n", "notes: a file without a last newline gets one");
+    put(todo, "- [ ] one\r\n- [ ] two\r\n");
+    notes::add_task(home, "three");
+    notes::set_done(todo, notes::parse_tasks(slurp(todo))[1], true);
+    check(slurp(todo) == "- [ ] one\r\n- [x] two\r\n- [ ] three\r\n", "notes: Windows line ends are kept");
+    put(todo, "just prose");
+    notes::add_task(home, "a task");
+    check(slurp(todo) == "just prose\n\n- [ ] a task\n", "notes: a file with no list gets one at its end");
+
+    // Through a link, and with the permissions it had.
+    std::filesystem::remove(todo);
+    put(home + "/real.md", "- [ ] linked\n");
+    chmod((home + "/real.md").c_str(), 0664);
+    std::filesystem::create_symlink("../real.md", todo);
+    notes::set_done(todo, notes::parse_tasks("- [ ] linked\n")[0], true);
+    struct stat st{};
+    check(std::filesystem::is_symlink(todo) && slurp(home + "/real.md") == "- [x] linked\n" &&
+              stat((home + "/real.md").c_str(), &st) == 0 && (st.st_mode & 0777) == 0664,
+          "notes: a linked TODO.md stays a link, its file's permissions kept");
+
+    std::string path;
+    check(notes::new_note(home, "Design: the big / plan", &path).empty() && path == home + "/notes/Design-the-big-plan.md" &&
+              slurp(path) == "# Design: the big / plan\n\n",
+          "notes: a note is named after its title");
+    put(path, "mine");
+    check(notes::new_note(home, "Design: the big / plan", &path).empty() && slurp(path) == "mine",
+          "notes: a note already there is not written over");
+    check(!notes::new_note(home, "../", &path).empty(), "notes: a name that says nothing makes no note");
+
+    put(home + "/docs/build.md", "how to build\n");
+    put(home + "/CLAUDE.md", "@AGENTS.md\nSee docs/build.md, docs/gone.md and ../outside.md.\n");
+    notes::Folder f = notes::read(home);
+    check(!f.told && f.guides.size() == 2 && f.guides[0].name == "CLAUDE.md" && f.guides[1].name == "docs/build.md" &&
+              f.notes.size() == 1 && f.notes[0].name == "Design-the-big-plan.md",
+          "notes: the guides are the files agents read and those they name");
+    check(notes::tell_agents(home).empty() && notes::read(home).told && notes::tell_agents(home).empty() &&
+              slurp(home + "/AGENTS.md") == "# Agent guide\n\n" + notes::agents_line(home) + "\n",
+          "notes: AGENTS.md is told of the notes once");
+  }
+
+  // Notes in a repository: one copy for all its work trees, out of git.
+  {
+    const std::string repo = base + "/notes repo", linked = repo + "/wt/feature";
+    const auto sh = [](const std::string& c) { return system((c + " >/dev/null 2>&1").c_str()) == 0; };
+    const std::string git = "git -c user.name=T -c user.email=t@example.com -C '" + repo + "' ";
+    put(repo + "/pkg/a.txt", "a\n");
+    check(sh("git init -q -b main '" + repo + "'") && sh(git + "add .") && sh(git + "commit -q -m one") &&
+              sh(git + "worktree add -q '" + linked + "' -b feature"),
+          "notes: fixture repository");
+    check(notes::home_of(linked) == repo && notes::home_of(linked + "/pkg") == repo + "/pkg" &&
+              notes::home_of(repo + "/pkg") == repo + "/pkg" && notes::home_of(base) == base,
+          "notes: a linked work tree's are the main one's");
+    check(notes::add_task(notes::home_of(linked), "shared").empty() && fs::exists(repo + "/notes/TODO.md") &&
+              !fs::exists(linked + "/notes"),
+          "notes: a todo added from a work tree goes to the main one");
+    check(notes::add_task(repo + "/pkg", "in the package").empty(), "notes: a folder of the repository has its own");
+    check(sh("test -z \"$(" + git + "status --porcelain -- notes pkg)\""), "notes: git does not see them");
+    std::ifstream ex(repo + "/.git/info/exclude");
+    const std::string rules(std::istreambuf_iterator<char>(ex), {});
+    check(rules.find("\n/notes/\n") != std::string::npos && rules.find("\n/pkg/notes/\n") != std::string::npos,
+          "notes: through the repository's own exclude file");
+    const auto has = [](const std::vector<std::string>& v, const std::string& x) {
+      return std::count(v.begin(), v.end(), x) == 1;
+    };
+    check(has(list_files(repo), "notes/TODO.md") && has(list_files(repo), "notes/") && has(list_files(repo), "pkg/a.txt"),
+          "notes: \"@\" names them although git ignores them");
+    const std::vector<std::string> there = list_files(linked);
+    check(has(there, repo + "/notes/TODO.md") && has(there, "pkg/a.txt") && !has(there, "/"),
+          "notes: and from a linked work tree, by their whole path");
+
+    // One the user has made is theirs to track.
+    const std::string own = base + "/notes-tracked";
+    put(own + "/notes/plan.md", "plan\n");
+    check(sh("git init -q '" + own + "'") && notes::add_task(own, "x").empty() &&
+              sh("test -n \"$(git -C '" + own + "' status --porcelain)\""),
+          "notes: a notes folder already there is not hidden from git");
+  }
+
+  // The Notes tab.
+  {
+    const std::string place = base + "/tab-notes", sub = place + "/web";
+    std::filesystem::create_directories(sub);
+    put(place + "/AGENTS.md", "# Guide\n\nGUIDE_BODY\n");
+    put(place + "/notes/ideas.md", "# Ideas\n\nIDEA_BODY\n");
+    put(place + "/notes/TODO.md", "# Todo\n\n## Now\n- [ ] ship it\n- [x] was done\n");
+    put(sub + "/notes/TODO.md", "- [ ] fix the page\n- [x] page done\n");
+    const auto slurp = [](const std::string& path) {
+      std::ifstream f(path);
+      return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    EnvScope visual("VISUAL", "/bin/sh -c 'echo EDITED >> \"$1\"' editor");
+    App app;
+    app.store().add_folder(place, false);
+    app.store().add_subproject(place, "web", sub);
+    for (size_t i = 0; i < app.store().projects().size(); i++)
+      if (app.store().projects()[i].path == place) app.select_project(int(i));
+    app.run_command("notes");
+    Surface sf; sf.resize(170, 40);
+    const auto draw = [&] { app.draw(sf); return screen(sf); };
+    const auto key = [&](KeyEvent k) { app.feed(InputEvent{InputEvent::Type::Key, k, {}, {}}); };
+    const auto type = [&](std::string_view t) { for (const char c : t) key(KeyEvent{Key::Char, char32_t(c)}); };
+    draw();
+    std::string shown = draw();
+    const auto has = [&](const char* w) { return shown.find(w) != std::string::npos; };
+    check(has("ship it") && has("was done") && has("ideas.md") && has("AGENTS.md") && has("2 to do") &&
+              has("fix the page") && !has("page done"),
+          "the Notes tab lists the folder's todos, notes and guides, and what its sub-projects have open");
+    type(" ");
+    shown = draw();
+    check(slurp(place + "/notes/TODO.md").find("- [x] ship it") != std::string::npos && has("1 to do") &&
+              has("done: ship it"),
+          "space ticks the selected todo in its file");
+    type(" ");
+    check(slurp(place + "/notes/TODO.md").find("- [ ] ship it") != std::string::npos, "and unticks it");
+    type("h");
+    shown = draw();
+    check(!has("\xE2\x98\x91 was done\xE2\x94\x82") && has("h show done"), "h hides what is done");
+    type("h");
+    type("n");
+    type("say so");
+    key(KeyEvent{Key::Enter});
+    check(slurp(place + "/notes/TODO.md") == "# Todo\n\n## Now\n- [ ] ship it\n- [x] was done\n- [ ] say so\n",
+          "n adds a todo to the section the selection is in");
+    app.run_command("todo from anywhere: a task");
+    check(slurp(place + "/notes/TODO.md").ends_with("- [ ] from anywhere: a task\n"), ":todo adds one to the selected folder");
+    shown = draw();
+    check(has("from anywhere: a task"), "and the tab shows it at once");
+
+    // Down past the tasks to the note, then the guide.
+    for (int i = 0; i < 4; i++) key(KeyEvent{Key::Down});
+    shown = draw();
+    check(has("IDEA_BODY"), "a note selected is shown beside the list");
+    key(KeyEvent{Key::Down});
+    shown = draw();
+    check(has("GUIDE_BODY"), "and so is a guide");
+    key(KeyEvent{Key::Down});
+    shown = draw();
+    check(has("AGENTS.md would gain this line"), "what agents would be told is shown first");
+    key(KeyEvent{Key::Enter});
+    shown = draw();
+    check(slurp(place + "/AGENTS.md").find("notes/TODO.md") != std::string::npos && !has("point agents to these notes"),
+          "Enter adds it to AGENTS.md");
+
+    // Enter on a note edits it, and comes back when the editor exits.
+    key(KeyEvent{Key::Home});
+    for (int i = 0; i < 4; i++) key(KeyEvent{Key::Down});
+    key(KeyEvent{Key::Enter});
+    for (int i = 0; i < 300; i++) {
+      app.draw(sf);
+      app.service();
+      if (i > 5 && !app.has_live()) break;
+      usleep(10000);
+    }
+    shown = draw();
+    check(slurp(place + "/notes/ideas.md").find("EDITED") != std::string::npos, "Enter opens the note in $EDITOR");
+    check(!app.has_live() && has("Guides for agents") && has("EDITED"), "and the tab is back when the editor exits");
+
+    // Every folder: what is open, by folder; Enter goes to one.
+    type("a");
+    shown = draw();
+    check(has("all folders") && has("tab-notes \xE2\x80\xBA web") && has("ship it") && !has("ideas.md") && !has("was done\xE2\x94\x82"),
+          "over all folders the tab lists what is open in each");
+    key(KeyEvent{Key::End});
+    key(KeyEvent{Key::Up});
+    key(KeyEvent{Key::Enter});
+    draw();
+    shown = draw();
+    check(!app.all_folders() && app.current_sub() && app.current_sub()->name == "web" && has("page done"),
+          "Enter on a folder's heading goes to it");
+    // A phone's width: the same rows, the file under them.
+    sf.resize(60, 30);
+    draw();
+    shown = draw();
+    check(has("fix the page") && has("nothing yet") == false, "the tab fits a narrow terminal");
+    app.store().remove_folder(place);
   }
 
   for (int format = 0; format < 5; format++) {

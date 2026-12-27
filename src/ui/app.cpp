@@ -18,6 +18,7 @@
 #include "base/path.h"
 #include "core/away.h"
 #include "core/clipboard.h"
+#include "core/notes.h"
 #include "core/opener.h"
 #include "core/pty.h"
 #include "core/settings.h"
@@ -125,13 +126,14 @@ void App::load_view() {
     if (key == "density") {
       filters_.density = value == "minimal" ? Density::Minimal : value == "full" ? Density::Full : Density::Normal;
     } else if (key == "tab") {
-      // By name; a number is from before the Git tab, when Settings was 5.
+      // By name; a number is from before the Git and Notes tabs, when Settings
+      // was 5.
       for (size_t t = 0; t < tabs_.size(); t++)
         if (tabs_[t].name == value) tab_ = t;
       if (!value.empty() && std::isdigit(uint8_t(value[0]))) {
         const size_t t = size_t(std::atoi(value.c_str()));
         if (t < 5) tab_ = t;
-        else if (t == 5) tab_ = 6;
+        else if (t == 5) tab_ = 7;
       }
     } else if (key == "folder") {
       project_path_ = value;
@@ -252,7 +254,8 @@ void App::build_layout() {
   else if (tab_ == 3) main = Node::leaf(make_tools_view(ws_.activity()));
   else if (tab_ == 4) main = Node::leaf(make_diff_view(ws_.activity(), diff_));
   else if (tab_ == 5) main = Node::leaf(make_git_view(git_));
-  else if (tab_ == 6) main = Node::leaf(make_settings_view());
+  else if (tab_ == 6) main = Node::leaf(make_notes_view(notes_));
+  else if (tab_ == 7) main = Node::leaf(make_settings_view());
   if (!main && selected_live_) {
     bool alive = false;
     for (auto& s : ws_.live())
@@ -457,6 +460,7 @@ void App::reap_sessions() {
       selected_live_ = nullptr;
     }
     if (focus_after_build_ == gone) focus_after_build_ = nullptr;
+    if (visit_ && visit_->editor == gone) visit_.reset();
     watch_.erase(gone);
   });
   if (closed) layout_dirty_ = true;
@@ -512,6 +516,10 @@ bool App::service() {
   }
 
   watch_agents(now_ms);
+  if (visit_ && visit_->editor->exited()) {
+    end_editor_visit();
+    changed = true;
+  }
   if (std::string w = ws_.take_memory_warning(); !w.empty()) set_status(std::move(w));
 
   // What git blame said: the chat behind the commit, when an agent made it.
@@ -635,6 +643,62 @@ void App::open_in_editor(const std::string& url) {
   argv.push_back(path);
   const size_t slash = path.rfind('/');
   spawn_raw(std::move(argv), slash == std::string::npos ? std::string(".") : path.substr(0, slash));
+}
+
+void App::edit_from_tab(const std::string& path, int line) {
+  EditorVisit v;
+  v.tab = tab_;
+  v.live = selected_live_;
+  v.path = selected_path_;
+  open_in_editor(file_url(path) + (line > 0 ? "#L" + std::to_string(line) : ""));
+  if (!selected_live_ || selected_live_ == v.live) {
+    set_status("could not start the editor");
+    return;
+  }
+  v.editor = selected_live_;
+  visit_ = std::move(v);
+  show_tab(0);
+}
+
+// The editor has exited. One that failed stays on screen, for what it said;
+// one left for another chat or tab is not come back from.
+void App::end_editor_visit() {
+  const EditorVisit v = std::move(*visit_);
+  visit_.reset();
+  if (v.editor->exit_status() != 0 || v.editor->exit_signal() != 0) return;
+  if (tab_ == 0 && selected_live_ == v.editor) {
+    selected_live_ = nullptr;
+    for (const auto& s : ws_.live())
+      if (s.get() == v.live) selected_live_ = v.live;
+    selected_path_ = selected_live_ ? std::string() : v.path;
+    filter_version_++;
+    show_tab(v.tab);
+    layout_dirty_ = true;
+  }
+  ws_.close(v.editor);
+}
+
+namespace {
+// Where a todo went, for the status line: "shop › Now".
+std::string todo_place(const std::string& home, const std::optional<std::string>& section) {
+  std::string out = home.substr(home.rfind('/') + 1);
+  if (section && !section->empty()) out += " \xE2\x80\xBA " + *section;
+  return out;
+}
+}  // namespace
+
+void App::ask_todo(const std::string& home, const std::optional<std::string>& section) {
+  ask("Todo for " + text::ellipsize(todo_place(home, section), 50), "add_todo", {}, home + (section ? "\n" + *section : ""));
+}
+
+void App::ask_note(const std::string& home) {
+  ask("Name of a new note in " + text::ellipsize(todo_place(home, {}), 40), "new_note", {}, home);
+}
+
+void App::add_todo(const std::string& home, const std::string& text, const std::optional<std::string>& section) {
+  const std::string error = notes::add_task(home, text, section);
+  set_status(error.empty() ? "added to " + todo_place(home, section) + ": " + text::oneline(text, 60) : error);
+  notify_state_changed();
 }
 
 void App::copy_to_clipboard(std::string text) {
@@ -911,6 +975,19 @@ void App::prompt_submit() {
     } else {
       set_status("could not add folder: " + text);
     }
+    return;
+  }
+  if (p.action == "add_todo") {
+    // "folder", or "folder\nsection".
+    const size_t nl = p.carry.find('\n');
+    if (nl == std::string::npos) add_todo(p.carry, text);
+    else add_todo(p.carry.substr(0, nl), text, p.carry.substr(nl + 1));
+    return;
+  }
+  if (p.action == "new_note") {
+    std::string path;
+    if (std::string e = notes::new_note(p.carry, text, &path); !e.empty()) set_status(e);
+    else edit_from_tab(path);
     return;
   }
   if (p.action == "add_sub_name" || p.action == "rename_sub") {
@@ -1445,6 +1522,8 @@ constexpr Command kCommands[] = {
     {"tools", "show where the agents' time went"},
     {"diff", "show what the agents changed in files, and which chat did"},
     {"git", "show the repository: work trees, who works in each, changes and commits"},
+    {"notes", "show the folder's todos, notes and agent guides"},
+    {"todo", "add a todo to the selected folder: todo <text>"},
     {"commit", "go to the chat that made a commit: commit <hash>"},
     {"blame", "go to the chat that last changed a line: blame <file>:<line>"},
     {"charts", "tell agents they can draw charts: charts on|off"},
@@ -1709,7 +1788,7 @@ void App::run_command(std::string line) {
     return;
   }
   if (cmd == "settings") {
-    show_tab(6);
+    show_tab(7);
     return;
   }
   if (cmd == "theme") {
@@ -1740,6 +1819,13 @@ void App::run_command(std::string line) {
   if (cmd == "tools") { show_tab(3); return; }
   if (cmd == "diff") { show_tab(4); return; }
   if (cmd == "git") { show_tab(5); return; }
+  if (cmd == "notes") { show_tab(6); return; }
+  if (cmd == "todo") {
+    if (!pr) set_status("no folder selected");
+    else if (const std::string home = notes::home_of(selected_cwd()); arg.empty()) ask_todo(home);
+    else add_todo(home, arg);
+    return;
+  }
   if (cmd == "tab") { show_tab(size_t(std::atoi(arg.c_str()))); return; }
   if (cmd == "back") { compact_back(); return; }
   if (cmd == "view") {
