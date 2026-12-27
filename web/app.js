@@ -297,7 +297,7 @@ function receive(m) {
     case "result": {
       const then = st.pending.get(m.rid);
       st.pending.delete(m.rid);
-      todoSettled(m.rid);
+      todoSettled(m.rid, m.ok);
       if (!m.ok) toast(m.error || "that did not work", true);
       else if (then) then(m);
       break;
@@ -814,7 +814,9 @@ const todos = {
   wanted: new Set(),   // the folders in the list as drawn
   asked: new Set(),    // those followed on this connection
   open: new Map(store.get("todos", [])),  // folder -> unfolded or not, where one chose
-  ticking: new Map(),  // rid -> {id, on}: a tick on its way
+  // task id -> a tick on its way: {rid, sent, on, settled}. `on` is what was
+  // chosen last, which may no longer be what was sent.
+  ticking: new Map(),
   ticked: new Set(),   // done since the page opened: still shown, to undo
   all: new Set(),      // folders whose done ones are shown
   section: new Map(),  // folder -> the section to add to, where one chose
@@ -837,19 +839,39 @@ function gotTodos(m) {
     const n = seen.get(words) || 0;
     seen.set(words, n + 1);
     t.id = `${words}\u0000${n}`;
+    // Its line as the tick left it. Chosen otherwise meanwhile, it goes again.
+    const k = todos.ticking.get(t.id);
+    if (!k || !k.settled) continue;
+    todos.ticking.delete(t.id);
+    if (k.on !== k.sent && k.on !== t.done) sendTick(m.path, t, k.on);
   }
   todos.lists.set(m.path, m.tasks);
   renderSide();
 }
 
-function todoSettled(rid) { if (todos.ticking.delete(rid)) renderSide(); }
-
-function tickTodo(dir, t, on) {
-  const rid = command({ type: "todo_done", path: dir, line: t.line, mark: t.mark, on });
-  if (rid) {
-    todos.ticking.set(rid, { id: t.id, on });
-    todos.ticked.add(t.id);
+// The answer to a tick. One that took is followed by the list with it in; one
+// refused leaves the task as the list has it.
+function todoSettled(rid, ok) {
+  for (const [id, k] of todos.ticking) {
+    if (k.rid !== rid) continue;
+    if (ok) k.settled = true;
+    else todos.ticking.delete(id);
+    renderSide();
   }
+}
+
+function sendTick(dir, t, on) {
+  const rid = command({ type: "todo_done", path: dir, line: t.line, mark: t.mark, on });
+  if (rid) todos.ticking.set(t.id, { rid, sent: on, on, settled: false });
+}
+
+function tickTodo(dir, id, on) {
+  todos.ticked.add(id);
+  // A tick changes the line it names, so the next one waits for the list; and
+  // the list may be newer than the row, which is drawn a frame later.
+  const k = todos.ticking.get(id), t = todos.lists.get(dir).find((x) => x.id === id);
+  if (k) k.on = on;
+  else if (t && t.done !== on) sendTick(dir, t, on);
   renderSide();  // back as it was, when it could not be sent
 }
 
@@ -897,11 +919,10 @@ function todoRow(dir, t, on) {
   const e = kept(`todo ${t.id}`, () => {
     const e = { node: el("label", "todo"), box: el("input"), t: el("span", "t") };
     e.box.type = "checkbox";
-    e.box.onchange = () => tickTodo(dir, e.task, e.box.checked);
+    e.box.onchange = () => tickTodo(dir, t.id, e.box.checked);
     e.node.append(e.box, e.t);
     return e;
   });
-  e.task = t;
   if (e.text !== t.text) { e.text = t.text; e.t.replaceChildren(); inline(e.t, t.text); }
   if (e.box.checked !== on) e.box.checked = on;
   setClass(e.node, `todo in${Math.min(3, Math.floor(t.indent / 2))}${on ? " done" : ""}`);
@@ -928,8 +949,7 @@ function todoList(dir, main) {
     return e;
   });
   e.open = open;
-  const sent = new Map([...todos.ticking.values()].map((k) => [k.id, k.on]));
-  const isDone = (t) => sent.get(t.id) ?? t.done;
+  const isDone = (t) => todos.ticking.get(t.id)?.on ?? t.done;
   const left = tasks.filter((t) => !isDone(t)).length;
   setText(e.n, left ? `${left} to do` : tasks.length ? "all done" : "");
   e.head.setAttribute("aria-expanded", String(open));

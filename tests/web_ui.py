@@ -614,6 +614,38 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         tick('use make')
         lines[3] = '- [ ] use `make`'
         check(on_disk('\n'.join(lines)) and page.wait("document.querySelector('.todos .n').textContent === '3 to do'"), 'undone')
+        # Changed again before the daemon has answered, as over a phone's slow
+        # connection: the last choice stands, and nothing is refused.
+        page.eval("toast(''); window.quick = st.ws.onmessage; st.ws.onmessage = e => setTimeout(() => quick(e), 400)")
+        tick('use make')
+        tick('use make')
+        check(rows()[0] == 'use make' and page.wait("todos.ticking.size === 0") and on_disk('\n'.join(lines)) and
+              rows() == ['use make', 'and test', 'rest'] and page.eval("document.getElementById('toast').textContent === ''"),
+              'a tick undone at once is undone')
+        tick('use make')
+        tick('use make')
+        tick('use make')
+        lines[3] = '- [x] use `make`'
+        check(page.wait("todos.ticking.size === 0") and on_disk('\n'.join(lines)) and rows()[0] == 'use make x' and
+              page.eval("document.getElementById('toast').textContent === ''"), 'and one done again is done')
+        page.eval("st.ws.onmessage = quick")
+        tick('use make')
+        lines[3] = '- [ ] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("todos.ticking.size === 0"), 'and back')
+        # The list can be newer than the rows, drawn a frame later: held undrawn
+        # here, with the task's line changed and its words the same.
+        page.eval("window.draw = renderSide; renderSide = () => {}; "
+                  "window.marked = todos.lists.get(st.project)[0].mark")
+        lines[3] = '* [ ] use `make`'
+        todo.write_text('\n'.join(lines))
+        check(page.wait("todos.lists.get(st.project)[0].mark !== marked"), 'a line changed is sent')
+        tick('use make')
+        page.eval("renderSide = draw; renderSide()")
+        lines[3] = '* [x] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("todos.ticking.size === 0"), 'a tick goes by the list, not by the row')
+        tick('use make')
+        lines[3] = '* [ ] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("todos.ticking.size === 0"), 'and so does its undoing')
         # In a chosen section, with the box as it was for another.
         page.eval("[...document.querySelectorAll('.todo-section')].find(s => s.textContent.startsWith('Later')).querySelector('button').click()")
         check(page.eval("document.activeElement === document.querySelector('.todo-add input') && "
