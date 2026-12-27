@@ -38,9 +38,8 @@ MICO_WEB_ASSET(mico_web_app_css, "app.css")
 namespace mico {
 namespace {
 
-// A page's ```mermaid block, drawn as the terminal draws it: text alone, for
-// the page's monospace font. A pie is left to the page, which draws it as the
-// bar chart it is in the terminal, without the terminal's pictures.
+// Send the terminal's grid so the page can draw strokes over the same
+// cells and keep the text selectable. The page handles pies as bar charts.
 bool draw_diagram(std::string_view src, int cols, api::DiagramRows& rows) {
   const size_t head = src.find_first_not_of(" \t\r\n");
   if (head == std::string_view::npos || src.substr(head).starts_with("pie")) return false;

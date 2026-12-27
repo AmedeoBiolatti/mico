@@ -303,6 +303,7 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         rec2('assistant', {'role': 'assistant', 'content': [{'type': 'text', 'text':
             f'A file:\n\n![the file]({inner}/pic.png)\n\nA chart:\n\n```chart\n{chart}\n```\n\n$$x^2 + y^2$$\n\n'
             '```mermaid\ngraph TD\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Ship it]\n```\n\n'
+            '```mermaid\ngraph LR\n  A[👩🏽‍💻 Developer] -->|publish| B[数据库] --> C[Search]\n```\n\n'
             '```mermaid\npie title Pets\n  "Dogs" : 386\n  "Cats" : 85\n```\n\n'
             '```mermaid\ngantt\n  title Plan\n```\n\nDone.'}]}),
     ]
@@ -914,6 +915,47 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
                         "return b.querySelector('pre.diagram').hidden && !b.querySelector('pre.block').hidden && "
                         "b.querySelector('pre.block').textContent.startsWith('graph TD'); })()"),
               'which one click shows instead')
+        # A proportional fallback font and fractional zoom must not move
+        # the boxes, labels and arrows relative to one another.
+        check(page.wait("document.querySelectorAll('#events pre.diagram')[1]?.textContent.includes('▶')"),
+              'a wide flowchart initially fits left to right')
+        check(page.eval("""(() => {
+          const pre = document.querySelectorAll('#events pre.diagram')[1];
+          const grid = pre.querySelector('.d-grid');
+          grid.style.fontFamily = 'sans-serif';
+          grid.style.zoom = '1.25';
+          const boxes = [...grid.querySelectorAll('svg rect.node')];
+          const labels = [...grid.querySelectorAll('.d-t')];
+          const centered = ['👩🏽‍💻 Developer', '数据库', 'Search'].every((name, i) => {
+            const label = labels.find(s => s.textContent.trim() === name)?.getBoundingClientRect();
+            const box = boxes[i]?.getBoundingClientRect();
+            return box && label && Math.abs(label.x + label.width / 2 - box.x - box.width / 2) < 1 &&
+                   Math.abs(label.y + label.height / 2 - box.y - box.height / 2) < 1;
+          });
+          const selection = window.getSelection();
+          selection.selectAllChildren(pre);
+          const copied = selection.toString();
+          selection.removeAllRanges();
+          return centered && grid.querySelector('path.line').getTotalLength() > 0 &&
+                 grid.querySelector('path.arrow').getTotalLength() > 0 && copied === pre.textContent;
+        })()"""), 'wide and joined glyphs stay aligned with the vector drawing, which still copies as text')
+        page.eval("""(() => {
+          const box = document.querySelectorAll('#events pre.diagram')[1].closest('.code');
+          box.querySelector('.code-tools button').click();
+          box.style.width = '220px';
+        })()""")
+        check(page.wait("""(() => {
+          const pre = document.querySelectorAll('#events pre.diagram')[1];
+          const box = pre.closest('.code');
+          return pre.hidden && !box.querySelector('pre.block').hidden && pre.textContent.includes('▼') &&
+                 box.querySelectorAll('pre.diagram').length === 1 && box.querySelectorAll('.code-tools button').length === 2;
+        })()"""), 'resizing reflows the drawing without closing the source or duplicating controls')
+        check(page.eval("""(() => {
+          const pre = document.querySelectorAll('#events pre.diagram')[1];
+          pre.closest('.code').querySelector('.code-tools button').click();
+          const label = [...pre.querySelectorAll('.d-t')].find(s => s.textContent === 'publish');
+          return !pre.hidden && pre.scrollWidth === pre.clientWidth && label?.offsetWidth === 7 * 8;
+        })()"""), 'at the narrower width the edge label occupies its own seven cells')
         check(page.eval("[...document.querySelectorAll('#events .chart-title')].some(t => t.textContent === 'Pets') && "
                         "document.querySelectorAll('#events svg.chart-svg rect[fill]').length >= 2"),
               'a mermaid pie is drawn as a bar chart')

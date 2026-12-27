@@ -333,10 +333,12 @@ was.
   ×, the browser's back, or a tap beside an unzoomed picture closes it. The
   page itself does not pinch-zoom, which only made its bars bigger. **Charts**
   (```` ```chart ````) are drawn as SVG: line, scatter, bar, hist, heatmap and
-  several side by side. **Mermaid diagrams** (```` ```mermaid ````) are drawn
-  by mico as the terminal draws them, in box-drawing characters: flowcharts,
-  state and sequence diagrams, laid out for the chat's width (a phone's
-  included) and scrolled sideways when one cannot fit; a pie is a bar chart.
+  several side by side. **Mermaid diagrams** (```` ```mermaid ````) use the same
+  layout as the terminal. The browser draws boxes and connectors as SVG so
+  lines meet at any zoom. A dot marks a junction and a small gap marks a
+  crossing. You can select and copy the drawing as text. Flowcharts, state and
+  sequence diagrams adjust to the width of the chat and scroll sideways
+  when they cannot fit. A pie is a bar chart.
   **Source** shows the block's code instead, and **Copy** copies it. A kind
   mico does not draw (gantt, class, ER…) shows as code. **Equations** (`$…$`
   and `\(…\)` in a line; `$$…$$`, `\[…\]` and a bare
@@ -1533,13 +1535,12 @@ groups; `subgraph` blocks as dashed, titled boxes round their members),
 state diagrams (`[*]` start and end, `A --> B : event`, composite
 `state X { … }` as boxes), sequence
 diagrams (participants and aliases, `->>` / `-->>` messages, notes, `loop` /
-`alt` / `opt` blocks, self-messages) and pies (as a bar chart). Flowcharts are
-laid out in layers: a cycle's closing edge is turned to run back up from a
-port of its own, nodes are ordered to cut crossings and placed under their
-neighbours so edges run straight, and each node's edges bend in a lane of
-their own between layers, so lines that join really do meet. A diagram too
-wide for the pane one way is tried the other way; one that fits neither, or a
-kind not drawn (gantt, class, ER…), shows as code.
+`alt` / `opt` blocks, self-messages) and pies (as a bar chart). Mico orders
+the boxes and bends to reduce crossings. Where two lines still cross, `╪`
+means they pass each other and `┼` means they join. Labelled arrows arrive
+separately, and a loop back has its own connection. If a diagram is too
+wide for the pane, mico tries the other orientation. A diagram that fits
+neither way, or a kind mico cannot draw (gantt, class, ER…), shows as code.
 
 **Images.** In a terminal that shows images, pictures are drawn in the chat:
 a screenshot a browser tool returns, an image file the agent read, one you

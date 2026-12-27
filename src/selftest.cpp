@@ -7279,7 +7279,9 @@ int run_selftest() {
       if (!diagram::draw(src, cols, f)) return false;
       text->clear();
       for (const auto& row : f.rows) {
+        const size_t start = text->size();
         for (const auto& p : row) *text += p.text;
+        if (mico::text::str_width(std::string_view(*text).substr(start)) > f.width) return false;
         *text += '\n';
       }
       return f.width <= cols;
@@ -7297,6 +7299,34 @@ int run_selftest() {
     check(drawn("flowchart LR\n  a --> b --> c\n", 60, &t) && t.find('\n') != std::string::npos &&
               t.find("\xE2\x96\xB6") != std::string::npos,  // ▶
           "mermaid: left to right");
+    const auto count = [&](char32_t ch) {
+      int n = 0;
+      for (size_t i = 0; i < t.size();) n += text::decode(t, i) == ch;
+      return n;
+    };
+    const std::string fork = "graph TD\nA\nB\nC\nD\nE\nF\nA --> E & F\nB --> D\nC --> F\n";
+    check(drawn(fork, 60, &t) && !count(U'┼') && !count(U'╪') && count(U'▼') == 4,
+          "mermaid: reorder both layers so a separate branch does not cut across a fork");
+    const std::string ordered = t;
+    check(drawn(fork, 60, &t) && t == ordered, "mermaid: a redraw keeps the same ordering");
+    check(drawn("graph TD\nA & B --> C & D\n", 60, &t) && count(U'├') == 1 && count(U'┤') == 1 &&
+              !count(U'╪') && count(U'▼') == 2,
+          "mermaid: identical unlabelled connections share a single bar");
+    check(drawn("graph TD\nA & B --> C & D\nA --> E\nB --> F\n", 60, &t) &&
+              count(U'╪') == 1 && count(U'▼') == 6,
+          "mermaid: independent paths cross without joining the extra branches");
+    check(drawn("graph TD\nA --> B --> C --> D\nA --> D\nB --> E\nE --> F\nD --> E\nC --> F\nA --> C\n", 60, &t) &&
+              count(U'╪') == 1 && !count(U'┼') && count(U'▼') == 7,
+          "mermaid: a blocked drop detours past a separate join");
+    const std::string inputs = "\nA -->|one| Z\nB -->|two| Z\nC -->|three| Z\nD -->|four| Z\n";
+    for (bool lr : {false, true}) {
+      check(drawn((lr ? "graph LR" : "graph TD") + inputs, 60, &t) && count(lr ? U'▶' : U'▼') == 4 &&
+                t.contains("one") && t.contains("two") && t.contains("three") && t.contains("four"),
+            "mermaid: every labelled input has space and an arrow of its own");
+    }
+    check(drawn("graph TD\nA[👩🏽‍💻 Development] --> B[数据库]\nB -->|try again| B\n", 40, &t) &&
+              t.contains("│ 👩🏽‍💻 Development │") && t.contains("数据库") && t.contains("↺ try again"),
+          "mermaid: joined emoji, wide labels and self-loops stay inside their boxes");
     const std::string wide = "graph LR\n  a[aaaaaaaaaaaa] --> b[bbbbbbbbbbbb] --> c[cccccccccccc] --> d[dddddddddddd]\n";
     check(drawn(wide, 30, &t) && t.find("\xE2\x96\xBC") != std::string::npos,
           "mermaid: too wide across turns top-down");
@@ -7312,11 +7342,18 @@ int run_selftest() {
               t.find("\xE2\x97\x80") != std::string::npos && t.find("\xE2\x94\x84") != std::string::npos &&
               t.find("loop again") != std::string::npos && t.find("think") != std::string::npos,
           "mermaid: a sequence diagram's messages, replies and blocks");
+    check(drawn("sequenceDiagram\nparticipant A\nparticipant B\nparticipant C\nA->>C: one two\n"
+                "B->>B: after the call\nNote over B: wrap up\n", 60, &t) &&
+              t.contains("one two") && t.contains("after the call") && t.contains("wrap up"),
+          "mermaid: a lifeline never cuts through a space in a message or note");
     check(drawn("graph TD\n  x[Outside] --> a\n  subgraph g1 [Group]\n    a[Inner A] --> b[Inner B]\n  end\n", 60, &t) &&
               t.find(" Group ") != std::string::npos && t.find("\xE2\x95\x8C") != std::string::npos &&  // ╌
               t.find("\xE2\x95\x8E") != std::string::npos &&                                            // ╎
               t.find("Outside") < t.find("Inner A"),
           "mermaid: a subgraph is a titled box round its members");
+    check(drawn("graph TD\nX --> A\nsubgraph s [Second]\nA[Validate] --> B[Import]\nend\nB --> Y\n", 16, &t) &&
+              t.contains("Second") && count(U'▼') == 3,
+          "mermaid: a frame and title fit right up to the pane edge without covering an arrow");
     check(drawn("stateDiagram-v2\n  [*] --> A\n  state Busy {\n    A --> B\n  }\n", 60, &t) && t.find(" Busy ") != std::string::npos,
           "mermaid: a composite state is a box");
     check(drawn("pie title Pets\n  \"Dogs\" : 3\n  \"Cats\" : 2\n", 60, &t) && t.find("Dogs") != std::string::npos,

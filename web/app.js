@@ -2645,9 +2645,8 @@ function gotPicture(m) {
 
 // ------------------------------------------------------------------ diagrams
 
-// A ```mermaid block, drawn by mico as the terminal draws it: boxes and lines
-// in box-drawing characters, as wide as the message has room for (wider, and
-// scrolled sideways, when it cannot fit). A pie is the bar chart it reads
+// A ```mermaid block uses the terminal's grid and scrolls sideways
+// when it cannot fit. A pie is the bar chart it reads
 // better as. The block shows its source until the drawing comes, and keeps
 // it when none does: a kind mico does not draw (gantt, class, ER…).
 const DRAWN = /^(graph|flowchart|stateDiagram|sequenceDiagram)\b/;
@@ -2658,8 +2657,19 @@ function diagramNode(code) {
   if (/^pie\b/.test(lines[0])) return pieChart(lines);
   if (!DRAWN.test(lines[0])) return null;
   const box = codeBox("mermaid", code);
-  // Asked for once the block is on the page, where its width is known.
-  requestAnimationFrame(() => askDiagram(box, code));
+  // Measure on first display (possibly inside a folded step), and again
+  // when the pane changes width. A change in drawing height is immaterial.
+  let timer;
+  new ResizeObserver(() => {
+    if (!box.clientWidth) return;
+    const cols = diagramCols(box);
+    if (cols === box._diagramCols) return;
+    const first = !box._diagramCols;
+    box._diagramCols = cols;
+    clearTimeout(timer);
+    if (first) askDiagram(box, code);
+    else timer = setTimeout(() => askDiagram(box, code), 100);
+  }).observe(box);
   return box;
 }
 
@@ -2680,22 +2690,15 @@ function pieChart(lines) {
   return box;
 }
 
-// How many characters of the diagram's font fit across `box`.
-let monoWidth = 0;
+// Fixed 8 x 16 cells for both the layout request and the drawing. The
+// terminal supplies display widths for labels with wide or joined glyphs.
+const diagramCell = 8;
 function diagramCols(box) {
-  if (!monoWidth) {
-    const probe = el("span", "mono-probe", "0".repeat(40));
-    document.body.append(probe);
-    monoWidth = probe.getBoundingClientRect().width / 40 || 7.5;
-    probe.remove();
-  }
-  // A block not on screen (in a folded step) takes the chat's width.
-  const width = box.clientWidth || $("events").clientWidth || 600;
-  return Math.max(20, Math.floor((width - 26) / monoWidth));
+  return Math.min(160, Math.max(20, Math.floor((box.clientWidth - 24) / diagramCell)));
 }
 
 function askDiagram(box, code) {
-  const cols = diagramCols(box);
+  const cols = box._diagramCols;
   const key = `${cols}\n${code}`;
   const done = st.diagrams.get(key);
   if (done) return showDiagram(box, done);
@@ -2716,21 +2719,94 @@ function gotDiagram(m) {
   const done = Array.isArray(m.rows) ? { rows: m.rows } : { error: m.error || "not drawn" };
   if (st.diagrams.size >= 200) st.diagrams.clear();
   st.diagrams.set(key, done);
-  for (const box of wait ? wait.boxes : []) showDiagram(box, done);
+  if (wait) for (const box of wait.boxes) {
+    if (box._diagramCols === wait.msg.cols) showDiagram(box, done);
+  }
   if (st.atBottom) scrollToBottom();
+}
+
+// Keep the original text selectable, including the box-drawing characters.
+// Paint the strokes on a single grid behind it. Font fallback, line spacing
+// and rounding at fractional zoom can no longer move the ends of the lines.
+function diagramGrid(rows) {
+  const grid = el("span", "d-grid");
+  const borders = rows.map(row => row.map(([text, ink, n = text.length]) =>
+    ink === "b" ? text : " ".repeat(n)).join(""));
+  const width = Math.max(...borders.map(line => line.length)) * diagramCell;
+  const art = svg("svg", { viewBox: `0 0 ${width} ${rows.length * 16}`, width: "100%", height: "100%",
+                           preserveAspectRatio: "none", "aria-hidden": "true" });
+  grid.append(art);
+  const paths = { line: "", heavy: "", dash: "", frame: "", arrow: "" };
+  const arrows = {
+    "▼": "m-4 4h8l-4 9z", "▲": "m-4 -4h8l-4 -9z",
+    "▶": "m-1 -4v8l7 -4z", "◀": "m1 -4v8l-7 -4z",
+  };
+  function wire(col, row, ch) {
+    const cx = col * 8 + 4, cy = row * 16 + 8, m = `M${cx} ${cy}`;
+    const up = borders[row - 1]?.[col], down = borders[row + 1]?.[col];
+    const left = borders[row][col - 1], right = borders[row][col + 1];
+    // Extend stems to the middle of the adjacent border cell.
+    const top = "─═".includes(up) ? 16 : 8, bottom = "─═".includes(down) ? 16 : 8;
+    const l = "│║".includes(left) ? 8 : 4, r = "│║".includes(right) ? 8 : 4;
+    if (arrows[ch]) {
+      paths.arrow += m + arrows[ch];
+      paths.line += m + ({ "▼": `m0 4v-${4 + top}`, "▲": `m0 -4v${4 + bottom}`,
+        "▶": `m-1 0h${1 - l}`, "◀": `m1 0h${r - 1}` })[ch];
+    } else if ("─━┄╌│┃┆╎".includes(ch)) {
+      const kind = "━┃".includes(ch) ? "heavy" : "┄┆".includes(ch) ? "dash" : "╌╎".includes(ch) ? "frame" : "line";
+      paths[kind] += m + ("─━┄╌".includes(ch) ? `m-${l} 0h${l + r}` : `m0 -${top}v${top + bottom}`);
+    } else if (ch === "╪") {
+      // A gap under the horizontal line distinguishes a crossing from a join.
+      paths.line += m + "m-4 0h8" + m + "m0 -8v5m0 6v5";
+    } else {
+      if ("├┤┬┴┼".includes(ch)) art.append(svg("circle", { cx, cy, r: 2.4, class: "joint" }));
+      if ("└┘├┤┴┼".includes(ch)) paths.line += m + "v-8";
+      if ("┌┐├┤┬┼".includes(ch)) paths.line += m + "v8";
+      if ("┐┘┤┬┴┼".includes(ch)) paths.line += m + "h-4";
+      if ("┌└├┬┴┼".includes(ch)) paths.line += m + "h4";
+    }
+  }
+  rows.forEach((row, i) => {
+    if (i) grid.append("\n");
+    let col = 0;
+    for (const [text, ink, n = text.length] of row) {
+      const span = el("span", `d-${ink}`, text);
+      span.style.width = n * diagramCell + "px";
+      grid.append(span);
+      if (ink === "l") {
+        for (let k = 0; k < n; k++) wire(col + k, i, text[k]);
+      } else if (ink === "b" && "┌╭╔".includes(text[0])) {
+        // The entire top border is one run. Follow its left side to the
+        // bottom corner, so wrapped labels and taller nodes work too.
+        let end = i + 1;
+        while ("│║".includes(borders[end]?.[col])) end++;
+        const x = col * 8 + 4, y = i * 16 + 8, w = (n - 1) * 8, h = (end - i) * 16;
+        art.append(svg("rect", { x, y, width: w, height: h, rx: text[0] === "╭" ? 12 : 2, class: "node" }));
+        if (text[0] === "╔") art.append(svg("rect", { x: x + 3, y: y + 3, width: w - 6, height: h - 6, class: "decision" }));
+      }
+      col += n;
+    }
+  });
+  for (const [kind, d] of Object.entries(paths)) {
+    if (d) art.append(svg("path", { d, class: kind }));
+  }
+  return grid;
 }
 
 // The drawing in place of the source, which a button brings back.
 function showDiagram(box, done) {
   const source = box.querySelector("pre.block");
-  if (!done.rows || !source || box.querySelector("pre.diagram")) return;
+  if (!done.rows || !source) return;
+  const previous = box.querySelector("pre.diagram");
+  if (previous) {
+    // Keep the user's choice of source or drawing across a resize.
+    previous.replaceChildren(diagramGrid(done.rows));
+    return;
+  }
   const pre = el("pre", "diagram");
   pre.setAttribute("role", "img");
   pre.setAttribute("aria-label", "diagram");
-  done.rows.forEach((row, i) => {
-    if (i) pre.append("\n");
-    for (const [text, ink] of row) pre.append(ink === "t" ? text : el("span", `d-${ink}`, text));
-  });
+  pre.append(diagramGrid(done.rows));
   source.hidden = true;
   source.after(pre);
   const toggle = el("button", "", "Source");
