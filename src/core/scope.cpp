@@ -62,7 +62,61 @@ const std::string& systemd_run() {
   return path;
 }
 
+// A slice per daemon (the pid survives :reset). A limit on each agent
+// separately would let several simultaneous builds exhaust the machine.
+// Only touch this user's runtime properties for mico's own slice.
+std::string agent_slice() { return "app-mico" + std::to_string(getpid()) + ".slice"; }
+
+bool configure_slice(int percent) {
+  const std::string slice = agent_slice();
+  const std::string high = percent ? std::to_string(percent) + "%" : "infinity";
+  proc::Options opt;
+  opt.timeout_ms = 2000;
+  opt.stop_signal = SIGKILL;
+  opt.capture_stderr = true;
+  const auto result = proc::capture({"systemctl", "--user", "--runtime", "set-property", slice,
+                                     "MemoryHigh=" + high}, opt);
+  if (!result.ok()) {
+    MLOG("memory: could not set MemoryHigh=%s on %s: %s", high.c_str(), slice.c_str(), result.out.c_str());
+    return false;
+  }
+  MLOG("memory: agent scopes share %s with MemoryHigh=%s", slice.c_str(), high.c_str());
+  return true;
+}
+
+bool use_slice() {
+  static const bool supported = [] {
+    // Test the extra option separately. A failure must still leave each
+    // agent in its own regular scope, including on older user managers.
+    proc::Options opt;
+    opt.timeout_ms = 2000;
+    opt.stop_signal = SIGKILL;
+    if (access("/sys/fs/cgroup/cgroup.controllers", F_OK) != 0 ||
+        !proc::capture({systemd_run(), "--user", "--scope", "--quiet", "--collect",
+                        "--slice=" + agent_slice(), "--", "true"}, opt).ok()) {
+      MLOG("memory: shared agent slice unavailable, using individual scopes");
+      return false;
+    }
+    return configure_slice(agent_ram());
+  }();
+  return supported;
+}
+
 }  // namespace
+
+int agent_ram() {
+  const std::string setting = read_setting("agent-ram");
+  if (setting == "off") return 0;
+  if (setting == "45") return 45;
+  if (setting == "75") return 75;
+  return 60;
+}
+
+void set_agent_ram(int percent) {
+  if (!write_setting("agent-ram", percent ? std::to_string(percent) : "off")) return;
+  // Also works after a live reload, before the next agent starts.
+  if (available()) configure_slice(agent_ram());
+}
 
 bool enabled() { return setting_on("scopes", true); }
 
@@ -85,11 +139,13 @@ std::string unit_name(const std::string& text) {
 }
 
 std::vector<std::string> wrap(const std::vector<std::string>& argv, const std::string& unit,
-                              const std::string& description) {
+                              const std::string& description, Role role) {
   if (argv.empty() || unit.empty() || !available()) return argv;
   std::vector<std::string> out = {systemd_run(), "--user",          "--scope",
                                   "--quiet",     "--collect",       "--unit=" + unit,
-                                  "--description=" + description, "--"};
+                                  "--description=" + description};
+  if (role == Role::Agent && use_slice()) out.push_back("--slice=" + agent_slice());
+  out.push_back("--");
   out.insert(out.end(), argv.begin(), argv.end());
   return out;
 }

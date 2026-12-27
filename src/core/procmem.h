@@ -15,7 +15,7 @@ struct Usage {
   int64_t rss = 0;       // resident bytes, all of them
   int procs = 0;
   pid_t top_pid = 0;     // the one holding the most
-  int64_t top_rss = 0;
+  int64_t top_rss = 0, top_start = 0;
   std::string top_name;  // its command name, as /proc has it ("xc121")
 };
 
@@ -27,12 +27,13 @@ class Table {
   Usage tree(pid_t root) const;
   // From a `/proc/<pid>/stat` line: its parent, name and resident pages.
   // False when it is not one.
-  static bool parse_stat(std::string_view stat, pid_t* ppid, std::string* name, int64_t* rss_pages);
+  static bool parse_stat(std::string_view stat, pid_t* ppid, std::string* name, int64_t* rss_pages,
+                         int64_t* start = nullptr);
 
  private:
   struct P {
     pid_t pid, ppid;
-    int64_t rss;
+    int64_t rss, start;
     std::string name;
   };
   std::vector<P> ps_;
@@ -43,6 +44,12 @@ class Table {
 // The machine's memory, from /proc/meminfo, in bytes.
 struct Memory {
   int64_t total = 0, available = 0;
+  int64_t swap_total = 0, swap_free = 0;
+  int full_stall = 0;  // Percent of the last ten seconds stalled on memory (PSI).
+  bool tight() const { return total > 0 && available * 4 < total; }
+  bool low() const {
+    return tight() && (available * 100 < total * 15 || swap_free * 10 <= swap_total);
+  }
 };
 Memory system_memory();
 // This process's resident bytes.

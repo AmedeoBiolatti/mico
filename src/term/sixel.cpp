@@ -231,7 +231,7 @@ const std::string& encoded(const Image& im, const CacheKey& k, int cw, int ch) {
   std::string data = im.rgba.empty()
                          ? sixel(im.alpha.data() + corner, im.w, k.w * cw, k.h * ch, k.fg, k.bg)
                          : sixel_rgba(im.rgba.data() + corner * 4, im.w, k.w * cw, k.h * ch, k.bg);
-  constexpr size_t kEntries = 256, kBytes = 24u << 20;
+  const size_t kEntries = 256, kBytes = (config().conserve ? 4u : 24u) << 20;
   cache.insert(cache.begin(), Cached{k, std::move(data)});
   size_t total = 0, keep = 0;
   while (keep < cache.size() && keep < kEntries && total + cache[keep].data.size() <= kBytes)
@@ -241,6 +241,8 @@ const std::string& encoded(const Image& im, const CacheKey& k, int cw, int ch) {
 }
 
 }  // namespace
+
+void clear_sixel_cache() { sixel_cache().clear(); }
 
 namespace {
 

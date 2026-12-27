@@ -18,6 +18,7 @@ class Vt {
  public:
   void resize(int w, int h);
   void write(std::string_view bytes);
+  void trim_history(size_t bytes);
   // Moves whenever the screen may have changed, and is never the same for two
   // different screens, even of two emulators: what reads of the screen are
   // cached against, so a frame reads it once and an idle agent's not at all.
@@ -27,6 +28,7 @@ class Vt {
   int height() const { return h_; }
 
   // Rows addressed across scrollback + screen: 0 is the oldest retained line.
+  // History may omit trailing default blanks. Live rows are always full width.
   int total_rows() const { return int(scrollback_.size()) + h_; }
   const VtRow& row(int i) const;
 
@@ -65,6 +67,7 @@ class Vt {
   void reverse_index();
   void carriage_return() { cx_ = 0; wrap_pending_ = false; }
   void scroll_up(int n);
+  void archive(const VtRow& row);
   void scroll_down(int n);
   void erase_in_display(int mode);
   void erase_in_line(int mode);
@@ -107,6 +110,7 @@ class Vt {
   std::vector<VtRow> screen_;
   std::vector<VtRow> alt_buf_;
   std::deque<VtRow> scrollback_;
+  size_t scrollback_bytes_ = 0;
 
   State state_ = State::Ground;
   std::string params_;

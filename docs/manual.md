@@ -576,11 +576,12 @@ wrapping computes break points instead of copying substrings, and indentation is
 a draw-time x-offset instead of a prefix of spaces. A steady frame allocates
 nothing.
 
-**Recycled storage.** When agent output scrolls the emulator, the row leaving
-the top does not free its cell buffer: it is either carried down to become the
-new blank bottom row, or archived to scrollback while the line that just aged
-out of scrollback is reused instead. Steady-state scrolling — the common case
-during a long build log or file dump — allocates nothing.
+**Terminal history.** The emulator reuses each screen row when it scrolls
+off the top. In the raw terminal (`F2`), each agent keeps up to 10,000 rows
+of scrollback or 6 MiB of cells, whichever fills first. Default blanks at
+the end of a line cost nothing. Long, dense lines leave less room for old
+output. The chat view still reads the full transcript. Live reload writes
+the snapshot in chunks and frees it as soon as the new daemon has read it.
 
 **Doing less.** Codex writes `type` before `payload`, so the 60% of a rollout
 that is token counts and event mirrors is rejected after three members and its
@@ -929,12 +930,12 @@ damaged record cannot be reconstructed by this reader.
   predecessor died, when it was last seen alive, and what the journal says of
   its end — for example `systemd-oomd` killing the terminal window's scope it
   ran in — and says so in the status bar.
-- **Memory.** Every 15 s (every 3 s while less than a quarter is free) the
-  daemon adds up each agent's process tree from `/proc`, and logs a session as
-  it passes 1, 2, 4, 8… GB, naming its largest process. While less than a
-  tenth of memory is free it logs every agent's share each 30 s, and the
-  status bar names the one holding the most. The last of these lines before a
-  kill are what say whose work filled the machine.
+- **Memory.** Once a second mico checks available RAM, swap and Linux
+  [memory stalls](https://docs.kernel.org/accounting/psi.html). It samples
+  each agent's process tree every five seconds, or every second under pressure.
+  The log records the largest process as the tree passes 1, 2, 4, 8… GB.
+  When RAM is low, every 30 seconds it lists trees holding at least 100 MB.
+  See [Agent RAM](#agent-ram) for the controls.
 
 **Scopes of their own.** Under memory pressure `systemd-oomd` kills a whole
 cgroup. A daemon started from a terminal would share that terminal's — and
@@ -944,14 +945,97 @@ manager runs scopes, the client starts the daemon in one of its own
 (`mico-daemon-<pid>.scope`), and the daemon starts each agent in another
 (`mico-claude-<daemon pid>-<n>.scope`), through `systemd-run --user --scope`,
 which moves itself into the scope and then becomes the command — the agent
-keeps its pid, its terminal and its environment. Now a kill for memory takes
-the agent whose work it was, with what it ran, and nothing else: the daemon
+keeps its pid, its terminal and its environment. This lets Linux stop an
+agent's scope without taking down the terminal and daemon too. The daemon
 logs `session KILLED (SIGKILL)` with the scope to look up
 (`journalctl --user -u <scope>`), the status bar says which chat it was, and
 it can be resumed. Whether scopes work is tried once, with a trial scope;
 without them (no systemd, a container, Settings → Away → Own scopes off, or
 `MICO_SCOPES=0`) everything runs as before. A daemon started in a scope that
 does not come up within three seconds is started again without one.
+
+### Agent RAM
+
+Under `:settings` → **Away** → **Agent RAM**, choose **45%**, **60%**
+(default), **75%**, or **off**. A lower value makes Linux reclaim memory
+from agent jobs sooner, which can slow large builds and increase swapping.
+The [soft limit](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html#memory)
+can be exceeded. It neither reserves RAM for the desktop nor directly kills
+jobs. It does not manage GPU memory.
+
+With **Own scopes** on and systemd user memory control available, the
+agent scopes and their children share one budget per daemon. The daemon
+and your terminal stay outside it. Mico sets `MemoryHigh` on
+`app-mico<daemon pid>.slice` at runtime. Check `:log` for the slice name
+and limit or a setup failure. If setup fails, individual scopes still work.
+The preference is stored in `~/.config/mico/agent-ram`.
+
+Changing the percentage updates the slice for running jobs too. After an
+upgrade via `:reset`, agents launched by an older version stay in their
+original scopes until the next time they start.
+
+#### Inspecting a workload
+
+Open `:memory` for a snapshot of available RAM, free swap, NVIDIA memory
+when available, and agents sorted by total resident memory (RSS). Shared
+pages may count more than once. Each row shows the largest process and
+the tree's recent growth. A tree growing by at least 128 MB/s once it
+holds 512 MB can trigger a status warning without interrupting typing.
+
+Select a row to **Throttle agent** (a soft limit of 4% of RAM, at least
+256 MB), **Release throttle**, mute growth alerts for ten minutes, or
+**Stop** the named process. Throttling needs a writable agent scope.
+A manual throttle lasts until released, the agent exits or mico reloads.
+Stopping requires confirmation and sends SIGTERM only if the same process
+is still the largest in that agent's tree. This can lose unsaved work.
+There is no automatic stop of a growing job.
+
+#### RAM guard
+
+The guard is on by default in `:settings` → **Away**. These thresholds
+apply to a 16 GiB or larger machine and scale down on smaller ones. Low
+swap or sustained stalls can bring protections on earlier. Restrictions
+ease after ten seconds of better readings.
+
+| Available RAM | What mico does |
+|---|---|
+| Under 4 GiB | Drops cached graphics, reduces image budgets and background scrollback, and uses one worker per transcript index. |
+| Under 2 GiB | Holds new agent launches and applies lower soft limits to background agents. The open chat retains access to the shared budget. |
+| Under 1 GiB | Tightens those limits, trims background raw history to 128 KiB per agent and saves terminal drafts. |
+| Under 512 MiB | Switches terminal graphics to text and offers workload controls through `:memory`. |
+
+At critical pressure with swap space and limited stalls, mico can ask
+[Linux to reclaim](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory)
+about 64 MiB from one idle scope in the background. When memory recovers,
+queued launches start one at a time, two seconds apart. A cold restart
+also staggers restores after the first two agents. Agent RAM **off** disables automatic per-agent limits too. RAM guard
+**off** keeps warnings and leaves the shared Agent RAM budget in place.
+Trimming raw scrollback leaves saved conversations intact.
+
+Below the critical threshold, mico saves a private plain-text copy of
+unsent terminal drafts and queued messages every two seconds when changed.
+After a crash look for `recovery-<pid>.txt` under `$XDG_STATE_HOME/mico`
+(default `~/.local/state/mico`). The copy is limited to about 1 MiB and
+includes image paths. Review it before copying text back. Mico never
+replays it and removes the current copy when pressure subsides.
+
+On systems with an active NVIDIA GPU and `nvidia-smi`, mico samples free
+VRAM in the background about every 30 seconds. Below both 512 MiB and
+10% free it temporarily uses text in the terminal. This reduces mico's
+graphics load. Other applications can still exhaust RAM or VRAM.
+
+#### Other Away settings
+
+- **Hibernate idle** is off by default. After 30 minutes at a recognized
+  empty prompt, an offscreen Claude or Codex agent with a resumable
+  transcript can receive SIGTERM. Opening the chat resumes it in the same
+  pane with its draft. In-process state such as a tool's REPL may be lost.
+  A visible chat, raw terminal input, pending work, questions, active
+  helpers or unknown processes in the scope prevent hibernation. Mico
+  skips sessions whose scope or idle state it cannot verify.
+- **Small builds** defaults new agents to two jobs in Cargo, CMake and
+  Make. Existing environment settings and explicit build flags take
+  precedence. Turn this off to inherit the usual build defaults.
 
 ## Commands
 
@@ -962,6 +1046,7 @@ command.
 
 ```
 :help            open the palette — every command, clickable
+:memory          inspect agent RAM and manage the largest processes
 :go [name]       jump to any chat (Ctrl+K)
 :new [command]   start an agent; no argument asks which
 :folder          track another folder
@@ -1104,8 +1189,8 @@ whether it is working or waiting on you. pi and omp load extensions rather than 
   passed with `-e`, which asks `mico --mcp` for the tool and hands it each
   call, so the check is the same. omp calls an extension's tool through its
   `write` tool, at `xd://mico_plot`; either way the call is drawn as a chart.
-- **Away:** notifications (off · bell · desktop) and whether a daemon resumes
-  the agents its predecessor was running; see **While you are away**.
+- **Away** covers notifications, resuming agents, separate systemd scopes
+  and the [memory controls](#agent-ram), including idle hibernation and build parallelism.
 
 Pictures are their own axis, not part of density: shown, a screenshot or plot
 appears at every density, even among the folded steps of a finished turn;
@@ -1668,9 +1753,9 @@ do when mico starts:
 
 - **kitty (0.28+) and Ghostty:** kitty's graphics protocol with Unicode
   placeholders. Each image is sent once, compressed, and from then on the
-  cells themselves name it; the terminal moves it with the text. A terminal
-  is left holding at most 192 MB of pictures: past that, the ones it showed
-  longest ago are freed, and sent again if they scroll back into view. An older
+  cells themselves name it; the terminal moves it with the text. Above 64 MiB
+  of pictures, mico frees the oldest offscreen images and sends them again if
+  they return to view. Visible pictures can exceed that budget. An older
   kitty, which would draw placeholders as stray glyphs, is detected by its
   version and left on Unicode.
 - **Inside tmux:** the same, wrapped for tmux's passthrough, when the terminal

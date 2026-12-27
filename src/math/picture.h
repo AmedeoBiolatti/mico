@@ -65,6 +65,7 @@ bool kitty_wire(const Image& im);
 // Hands what the workers finished to their pictures. True when any was: the
 // screen is to be drawn again, and sends them.
 bool collect_prepared();
+void cancel_picture_queue();
 // Whether workers are busy on pictures, so the loop wakes soon to collect.
 bool preparing();
 // A picture about to scroll into view: where terminals take kitty's

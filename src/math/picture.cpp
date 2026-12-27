@@ -450,7 +450,7 @@ namespace {
 // Decoded pictures, most recently used last, and what their pixels (and
 // kitty payloads) hold in all. A chat full of screenshots holds a few of
 // them decoded, not all.
-constexpr size_t kPixelBudget = 64u << 20;
+constexpr size_t kPixelBudget = 32u << 20;
 std::vector<uint32_t>& resident() {
   static std::vector<uint32_t> r;
   return r;
@@ -486,7 +486,7 @@ void remember(const Image& im) {
     total += p->rgba.size() + p->wire.size();
     i++;
   }
-  while (total > kPixelBudget && r.size() > 1) {
+  while (total > (config().conserve ? kPixelBudget / 4 : kPixelBudget) && r.size() > 1) {
     const Image* p = find(r.front());
     if (p) {
       total -= std::min(total, p->rgba.size() + p->wire.size());
@@ -549,10 +549,13 @@ struct Workers {
   }
 };
 
+Workers* active_workers = nullptr;
+
 Workers& workers() {
   // Never torn down: the threads sleep until the process ends.
   static Workers* w = [] {
     auto* p = new Workers;
+    active_workers = p;
     const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 3u);
     for (unsigned i = 0; i < n; i++) std::thread([p] { p->run(); }).detach();
     return p;
@@ -606,7 +609,7 @@ bool kitty_wire(const Image& im) {
   j.w = im.w, j.h = im.h, j.fit_w = im.fit_w, j.fit_h = im.fit_h;
   {
     std::lock_guard<std::mutex> lock(wk.mu);
-    while (wk.todo.size() >= kMaxQueued) {
+    while (wk.todo.size() >= (config().conserve ? 2 : kMaxQueued)) {
       wk.asked.erase(wk.todo.front().id);
       wk.todo.pop_front();
     }
@@ -617,7 +620,16 @@ bool kitty_wire(const Image& im) {
   return false;
 }
 
+void cancel_picture_queue() {
+  if (!active_workers) return;
+  auto& wk = *active_workers;
+  std::lock_guard<std::mutex> lock(wk.mu);
+  for (const auto& job : wk.todo) wk.asked.erase(job.id);
+  wk.todo.clear();
+}
+
 bool collect_prepared() {
+  if (!active_workers) return false;
   Workers& wk = workers();
   std::vector<Job> got;
   {
@@ -646,11 +658,12 @@ bool collect_prepared() {
 }
 
 void prefetch(uint32_t id) {
-  if (!config().kitty) return;
+  if (!config().kitty || config().conserve) return;
   if (const Image* im = find(id); im && im->encoded) kitty_wire(*im);
 }
 
 bool preparing() {
+  if (!active_workers) return false;
   Workers& wk = workers();
   if (wk.asked.empty()) return false;
   std::lock_guard<std::mutex> lock(wk.mu);

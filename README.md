@@ -106,6 +106,16 @@ close the terminal to detach: your agents keep running.
 | `mico reset` | reload the daemon and attach; agents keep working |
 | `mico --local` | single process; agents stop when it exits |
 
+**On a busy desktop**, `:settings` → **Away** → **Agent RAM** lets you
+choose when Linux should slow memory-hungry agent jobs. On systems with
+systemd user memory control, agents share a [soft budget](docs/manual.md#agent-ram)
+of 60% of RAM by default. Choose 45% for more room for other apps.
+
+Use `:memory` to see which jobs are growing, throttle one agent or request
+a process stop. **RAM guard** trims caches, queues launches and favors the
+open chat when RAM runs low. New agents default to two parallel build jobs.
+**Hibernate idle** is optional and starts off.
+
 ## Keys
 
 | key | |
@@ -175,6 +185,7 @@ The [full manual](docs/manual.md) covers every feature in detail, including
 ctest --test-dir build --output-on-failure   # every test, each in its own HOME
 ./build/mico-test --selftest                 # parsers, renderers, adapters
 ./build/mico-test --bench                    # scan, open, frame and scroll timings
+MICO_BENCH=terminals ./build/mico-test --bench  # RAM for eight busy terminals
 python3 tests/render_preview.py out/         # render the UI to PNGs (needs Pillow)
 ```
 

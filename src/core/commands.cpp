@@ -14,6 +14,7 @@ extern char** environ;
 
 #include "adapters/adapters.h"
 #include "base/log.h"
+#include "base/pipe.h"
 #include "core/pty.h"
 
 namespace mico {
@@ -128,7 +129,7 @@ void CommandCatalog::start_probe(Entry& e, const Adapter& agent, const std::stri
   }
   close(in[0]);
   close(out[1]);
-  if (write(in[1], ask.data(), ask.size()) < 0) {}
+  if (proc::write_pipe(in[1], ask.data(), ask.size()) < 0) {}
   // Closing stdin now would end the agent before it answers: it goes with the
   // process once the answer is in.
   e.probe.pid = pid;

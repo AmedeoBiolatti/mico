@@ -88,6 +88,8 @@ class Pane {
   // point at panes without the App tracking a parallel index.
   virtual LiveSession* session() const { return nullptr; }
   // Unsent text/attachments must survive switching away from a new chat.
+  virtual bool pending_dialog() const { return false; }
+  virtual void append_drafts(std::string&) const {}
   virtual bool has_draft() const { return false; }
   // Puts `text` in the message box, for the user to send or change.
   virtual void set_draft(std::string_view text) {}

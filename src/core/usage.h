@@ -59,6 +59,7 @@ void apply_prices(const PriceBook& book, UsageEntry& e);
 // visible through a refresh, and read only new lines for growing log files.
 class UsageIndex {
  public:
+  void conserve(bool on) { batch_.conserve(on); }
   struct Source {
     std::string path, agent, cwd, project, sub;
   };

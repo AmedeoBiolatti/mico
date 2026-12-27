@@ -1,5 +1,8 @@
 #pragma once
+#include <unistd.h>
+
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -16,12 +19,21 @@ inline constexpr int kHandoffVersion = 3;
 class Handoff {
  public:
   Handoff() = default;
+  // Stream large daemon snapshots to the exec fd. Smaller, nested pane
+  // snapshots still use the in-memory form above.
+  explicit Handoff(int fd) : fd_(fd) {}
   explicit Handoff(std::string_view data) : reading_(true), input_(data) {}
   bool reading() const { return reading_; }
   bool ok() const { return ok_; }
   bool finished() const { return ok_ && at_ == input_.size(); }
   const std::string& data() const { return output_; }
   void fail() { ok_ = false; }
+  bool flush() {
+    if (fd_ < 0 || !ok_) return ok_;
+    send_bytes(output_);
+    output_.clear();
+    return ok_;
+  }
 
   template<class... T> void fields(T&... v) { (field(v), ...); }
   template<class C, class F> void items(C& c, F f) {
@@ -34,6 +46,16 @@ class Handoff {
   }
 
  private:
+  static constexpr size_t kChunk = 65536;
+  void send_bytes(std::string_view data) {
+    while (!data.empty()) {
+      const ssize_t n = write(fd_, data.data(), data.size());
+      if (n > 0) data.remove_prefix(size_t(n));
+      else if (n < 0 && errno == EINTR) continue;
+      else { fail(); return; }
+    }
+  }
+
   template<class T> requires (std::is_integral_v<T> || std::is_enum_v<T>)
   void field(T& v) {
     uint64_t n = uint64_t(v);
@@ -43,6 +65,7 @@ class Handoff {
       for (int i = 0; i < 8; i++) n |= uint64_t(uint8_t(input_[at_++])) << (i * 8);
       v = T(n);
     } else {
+      if (!ok_ || (fd_ >= 0 && output_.size() >= kChunk && !flush())) return;
       for (int i = 0; i < 8; i++) output_ += char(n >> (i * 8));
     }
   }
@@ -59,6 +82,8 @@ class Handoff {
       if (n > input_.size() - at_) { fail(); return; }
       v.assign(input_.substr(at_, size_t(n)));
       at_ += size_t(n);
+    } else if (fd_ >= 0 && n >= kChunk) {
+      if (flush()) send_bytes(v);
     } else output_ += v;
   }
   template<class T> void field(std::vector<T>& v) { items(v, [&](T& x) { field(x); }); }
@@ -67,6 +92,7 @@ class Handoff {
   void field(T& v) { v.handoff(*this); }
 
   bool reading_ = false, ok_ = true;
+  int fd_ = -1;
   size_t at_ = 0;
   std::string_view input_;
   std::string output_;

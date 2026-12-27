@@ -565,6 +565,12 @@ class App {
   bool layout_dirty_ = true;
   std::unique_ptr<Node> root_;
   std::map<LiveSession*, PanePtr> session_panes_;
+  void rescue_drafts(int64_t now);
+  int64_t rescue_at_ = 0;
+  bool rescue_written_ = false, conserving_ = false;
+  size_t rescue_hash_ = 0;
+  std::vector<memory::Agent> memory_rows_;
+  void open_memory();
   int viewport_w_ = 0, viewport_h_ = 0;
   // Split fractions the user dragged, kept across rebuilds and restarts.
   std::vector<std::vector<float>> layout_fracs_;

@@ -121,8 +121,19 @@ std::string png_file(int w, int h, int bits, int colour_type, const std::string&
 
 }  // namespace
 
+void release_cache() {
+  // A menu that is already open holds the image id. Retain the source and
+  // dimensions while returning regenerable pixels and terminal payloads.
+  for (auto& [id, im] : state().by_id) {
+    if (im.encoded) std::vector<uint8_t>().swap(im.rgba);
+    std::string().swap(im.wire);
+    im.wire_png = false;
+  }
+}
+
 void configure(const Config& c) {
   State& s = state();
+  s.cfg.conserve = c.conserve;  // A budget change alone never invalidates layout.
   if (c == s.cfg) return;
   s.cfg = c;
   drop_all(s);

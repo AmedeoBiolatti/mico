@@ -68,6 +68,18 @@ class SessionPane final : public Pane {
   static constexpr int kMaxPromptRows = 6;
 
   LiveSession* session() const override { return s_; }
+  bool pending_dialog() const override {
+    return chat_.has_pending_question() || chat_.open_async_questions() || perm_live_ ||
+           reply_live_ || btw_live_ || prompt_suspended_ || !pending_choice_.first.empty();
+  }
+  void append_drafts(std::string& out) const override {
+    for (const auto* box : {&prompt_, &suspended_prompt_, &work_prompt_}) {
+      if (box->empty()) continue;
+      out += "\nDraft\n";
+      box->append_recovery(out);
+      out += '\n';
+    }
+  }
   bool has_draft() const override {
     return !prompt_.empty() || !suspended_prompt_.empty() || !work_prompt_.empty();
   }
@@ -275,7 +287,9 @@ class SessionPane final : public Pane {
       body.clear(Style{th.text, th.panel});
       std::string msg;
       bool err = false;
-      if (!s_->start_error().empty()) {
+      if (s_->launch_held()) {
+        msg = "Waiting for RAM · :memory for details";
+      } else if (!s_->start_error().empty()) {
         msg = s_->start_error();
         err = true;
       } else if (s_->exited()) {
@@ -494,7 +508,8 @@ class SessionPane final : public Pane {
   Badge badge() const override {
     const Theme& th = app_->theme();
     const auto status = s_->status();
-    const std::string state = s_->exited() ? "Stopped" : !s_->spawned() ? "Starting"
+    const std::string state = s_->launch_held() ? "Waiting for RAM" : s_->sleeping() ? "Sleeping"
+                            : s_->exited() ? "Stopped" : !s_->spawned() ? "Starting"
                             : s_->startup_prompt() ? "Agent prompt · terminal"
                             : s_->command_blocked() ? "Finish setting · F2 terminal"
                             : s_->answer_sending() && !pending_choice_.first.empty() ? "Changing setting…"
@@ -731,6 +746,10 @@ class SessionPane final : public Pane {
   // Sends the prompt now. While the agent works that is steering: claude
   // takes it at its next tool call, codex at once.
   bool send_prompt() {
+    if (s_->launch_held()) {
+      app_->set_status("Waiting for RAM · Alt+Enter to queue this message");
+      return false;
+    }
     if (s_->command_blocked()) {
       app_->set_status("Finish the setting in the terminal with F2. Your draft is here.");
       return false;

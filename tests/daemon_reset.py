@@ -29,9 +29,11 @@ with open(os.path.join(os.environ['HOME'], 'argv.log'), 'a') as f:
     f.write(' '.join(sys.argv[1:2] + sys.argv[2:3]) + '\n')
 with open(os.path.join(os.environ['HOME'], 'agent.pid'), 'w') as f:
     f.write(str(os.getpid()))
-time.sleep(0.5)
+# More than a single pty read budget and many chunks of reload state.
+sys.stdout.write(('progress ' + 'x' * 52 + '\r\n') * 10000)
 sys.stdout.write('✻ Working… (esc to interrupt)\r\n')
 sys.stdout.flush()
+open(os.path.join(os.environ['HOME'], 'output.done'), 'w').close()
 time.sleep(2)
 sys.stdout.write('\x1b[2J\x1b[H> \r\n')
 sys.stdout.flush()
@@ -123,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix='mico-daemon-reset-') as directory:
         pid, fd = reset_in_terminal()
         wait_for('a daemon', address.exists, 10)
         wait_for('claude to be resumed', lambda: argv_log.exists() and SESSION in argv_log.read_text(), 10)
-        time.sleep(0.5)
+        wait_for('terminal output to drain', (root / 'output.done').exists, 10)
         drain(fd)
         assert len(argv_log.read_text().splitlines()) == 1, argv_log.read_text()
         agent_pid = int((root / 'agent.pid').read_text())
@@ -137,6 +139,7 @@ with tempfile.TemporaryDirectory(prefix='mico-daemon-reset-') as directory:
         assert len(argv_log.read_text().splitlines()) == 1, argv_log.read_text()
         assert int((root / 'agent.pid').read_text()) == agent_pid
         assert int((state / 'daemon').read_text().split()[0]) == daemon_pid
+        assert 'memfd:mico-handoff' not in Path(f'/proc/{daemon_pid}/maps').read_text()
         os.kill(agent_pid, 0)
         assert all(f'--resume {SESSION}' in line for line in argv_log.read_text().splitlines())
         wait_for('the new daemon', address.exists, 5)

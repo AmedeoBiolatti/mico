@@ -5,6 +5,7 @@
 
 #include "core/away.h"
 #include "core/scope.h"
+#include "core/store.h"
 #include "core/session.h"
 #include "core/settings.h"
 #include "base/text.h"
@@ -121,6 +122,30 @@ std::vector<Section> sections() {
                                      "each agent, and the daemon, in a systemd scope of its own: killed for memory, "
                                      "an agent's work takes only that agent (agents started from now on)",
                                      scope::enabled, scope::set_enabled));
+  s.back().rows.push_back(switch_row("RAM guard", "monitor only, always allow launches and graphics",
+      "under pressure, trim caches, defer launches and slow background agents first",
+      [] { return setting_on("ram-guard", true); }, [](bool on) { set_setting_on("ram-guard", on); }));
+  s.back().rows.push_back(switch_row("Hibernate idle", "leave idle agents running",
+      "after 30 minutes at an idle prompt, close eligible background agents and resume on open",
+      [] { return setting_on("hibernate", false); }, [](bool on) { set_setting_on("hibernate", on); }));
+  s.back().rows.push_back(switch_row("Small builds", "inherit build parallelism",
+      "default to two build jobs for Cargo, CMake and Make in new agents",
+      [] { return setting_on("build-jobs", true); }, [](bool on) { set_setting_on("build-jobs", on); }));
+  Row ram;
+  ram.label = "Agent RAM";
+  ram.names = {"off", "45%", "60%", "75%"};
+  ram.details = {"no shared memory throttle",
+                 "slow agents above 45% of RAM combined, leaving more room for desktop apps",
+                 "slow agents above 60% of RAM combined (default)",
+                 "slow agents above 75% of RAM combined, allowing larger jobs"};
+  for (auto& detail : ram.details) detail += ". Requires Own scopes and systemd memory control.";
+  static constexpr int budgets[] = {0, 45, 60, 75};
+  ram.get = [] {
+    const int value = scope::agent_ram();
+    return int(std::find(std::begin(budgets), std::end(budgets), value) - std::begin(budgets));
+  };
+  ram.set = [](int i) { scope::set_agent_ram(budgets[i]); };
+  s.back().rows.push_back(std::move(ram));
   return s;
 }
 

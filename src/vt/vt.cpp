@@ -7,6 +7,10 @@
 #include "base/text.h"
 
 namespace mico {
+namespace {
+constexpr size_t kMaxScrollback = 10000;
+constexpr size_t kHistoryBytes = 6u << 20;
+}  // namespace
 
 void Vt::handoff(Handoff& h) {
   h.fields(w_, h_, cx_, cy_, saved_cx_, saved_cy_, top_, bot_, wrap_pending_, autowrap_,
@@ -18,13 +22,23 @@ void Vt::handoff(Handoff& h) {
   row(blank_row_);
   h.items(screen_, row);
   h.items(alt_buf_, row);
-  h.items(scrollback_, row);
+  // Same count and rows as h.items. Import old, full-width histories one
+  // row at a time so a reload also benefits from the storage budget.
+  if (h.reading()) {
+    uint64_t count = 0;
+    h.fields(count);
+    if (count > kMaxScrollback) h.fail();
+    erase_in_display(3);
+    VtRow r;
+    for (uint64_t i = 0; i < count && h.ok(); ++i) {
+      row(r);
+      archive(r);
+    }
+  } else h.items(scrollback_, row);
   h.fields(state_, params_, intermediates_, nums_, utf8_, last_cp_, last_x_, last_y_, after_x_, after_wrap_);
   if (h.reading()) gen_ = next_generation();
 }
 namespace {
-
-constexpr size_t kMaxScrollback = 10000;
 
 // xterm's 256-colour cube, so SGR 38;5;n renders the same colour the agent meant.
 Color xterm256(int n) {
@@ -85,26 +99,42 @@ void Vt::set_cursor(int x, int y) {
   wrap_pending_ = false;
 }
 
+void Vt::archive(const VtRow& r) {
+  // A cell costs 20 bytes, even when it just fills the gap
+  // between the end of the line and the right edge. Keep styled blanks
+  // and wide-glyph tails. Charge capacity, including any reused space.
+  size_t end = r.size();
+  while (end && r[end - 1] == Cell{}) --end;
+  VtRow saved;
+  if (!scrollback_.empty() && (scrollback_.size() == kMaxScrollback ||
+                               scrollback_bytes_ + end * sizeof(Cell) > kHistoryBytes)) {
+    saved = std::move(scrollback_.front());
+    scrollback_.pop_front();
+    scrollback_bytes_ -= saved.capacity() * sizeof(Cell);
+  }
+  if (saved.capacity() > 2 * end) VtRow{}.swap(saved);
+  saved.assign(r.begin(), r.begin() + end);
+  scrollback_bytes_ += saved.capacity() * sizeof(Cell);
+  scrollback_.push_back(std::move(saved));
+  trim_history(kHistoryBytes);
+}
+
+void Vt::trim_history(size_t bytes) {
+  if (scrollback_bytes_ > bytes) gen_ = next_generation();
+  while (scrollback_bytes_ > bytes) {
+    scrollback_bytes_ -= scrollback_.front().capacity() * sizeof(Cell);
+    scrollback_.pop_front();
+  }
+}
+
 void Vt::scroll_up(int n) {
   auto& buf = alt_ ? alt_buf_ : screen_;
   // Only lines leaving the top of a full-height region are real history;
   // a scrolling region is the app repainting, not the conversation moving.
-  const bool archive = !alt_ && top_ == 0 && bot_ == h_ - 1;
+  const bool history = !alt_ && top_ == 0 && bot_ == h_ - 1;
   for (int i = 0; i < n; i++) {
-    // The row about to leave the top: either it carries its allocation down to
-    // become the new blank bottom row, or it is archived and the buffer we
-    // recycle comes from the scrollback line that just aged out. Steady-state
-    // scrolling then costs no allocation at all.
-    VtRow fresh;
-    if (archive) {
-      scrollback_.push_back(std::move(buf[size_t(top_)]));
-      if (scrollback_.size() > kMaxScrollback) {
-        fresh = std::move(scrollback_.front());
-        scrollback_.pop_front();
-      }
-    } else {
-      fresh = std::move(buf[size_t(top_)]);
-    }
+    VtRow fresh = std::move(buf[size_t(top_)]);
+    if (history) archive(fresh);
     for (int y = top_; y < bot_; y++) buf[size_t(y)] = std::move(buf[size_t(y) + 1]);
     blank(fresh);
     buf[size_t(bot_)] = std::move(fresh);
@@ -251,7 +281,7 @@ void Vt::erase_in_line(int mode) {
 }
 
 void Vt::erase_in_display(int mode) {
-  if (mode == 3) { scrollback_.clear(); return; }
+  if (mode == 3) { scrollback_.clear(); scrollback_bytes_ = 0; return; }
   int from = mode == 0 ? cy_ + 1 : 0;
   int to = mode == 1 ? cy_ : h_;
   if (mode == 2) { from = 0; to = h_; }

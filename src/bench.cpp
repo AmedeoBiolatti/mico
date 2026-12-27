@@ -1,4 +1,7 @@
 #include <sys/resource.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <unistd.h>
 
 #include <chrono>
@@ -74,6 +77,34 @@ int run_bench() {
   // MICO_BENCH=indexes runs only the store scan and the index passes, so a
   // profile of them is not drowned out by the rest.
   const char* only = getenv("MICO_BENCH");
+  if (only && !strcmp(only, "terminals")) {
+    // Independent of the user's transcripts. Run in a fresh process so
+    // earlier benchmark allocations don't mask the cost of scrollback.
+    Vt terminals[8];
+    const auto t0 = Clock::now();
+    for (auto& vt : terminals) {
+      vt.resize(160, 48);
+      for (int i = 0; i < 13000; ++i)
+        vt.write("\033[1;32m✓\033[0m building src/core/workspace.cpp (132/156)\r\n");
+    }
+    char note[96];
+    snprintf(note, sizeof note, "%.1f MiB RSS, %d history rows per terminal",
+             rss_kb() / 1024., terminals[0].total_rows() - terminals[0].height());
+    line("8 terminals, 160x48, 13000 lines each", ms_since(t0), note);
+    // Keep the foreground intact and measure what seven idle terminals
+    // actually return to Linux as pressure increases.
+    for (const int kib : {2048, 512, 128}) {
+      const auto begin = Clock::now();
+      for (int i = 1; i < 8; ++i) terminals[i].trim_history(size_t(kib) * 1024);
+#ifdef __GLIBC__
+      malloc_trim(0);
+#endif
+      snprintf(note, sizeof note, "%.1f MiB RSS, %d KiB each, %d rows per background terminal",
+               rss_kb() / 1024., kib, terminals[1].total_rows() - terminals[1].height());
+      line("trim 7 background histories", ms_since(begin), note);
+    }
+    return 0;
+  }
   const bool indexes_only = only && !strcmp(only, "indexes");
   // MICO_BENCH=chat skips the pictures and the index passes, for profiling a
   // chat's open, scroll and jump paths.
