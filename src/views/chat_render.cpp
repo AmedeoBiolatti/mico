@@ -2693,7 +2693,10 @@ std::vector<MenuItem> ChatRenderer::context_menu(Point local) {
     if (src.starts_with("file:")) items.push_back(MenuItem{"Copy file path", "img:path"});
     items.push_back(MenuItem::sep());
   }
-  if (on_message) items.push_back(MenuItem{"Copy this message", "copy"});
+  if (on_message) {
+    items.push_back(MenuItem{"Copy this message", "copy"});
+    if (!menu_message().empty()) items.push_back(MenuItem{"Save to a note\xE2\x80\xA6", "save_note"});
+  }
   if (clicked) {
     char buf[32];
     snprintf(buf, sizeof buf, "toggle:%llu", (unsigned long long)clicked);
@@ -2716,6 +2719,17 @@ std::vector<MenuItem> ChatRenderer::context_menu(Point local) {
     }
   }
   return items;
+}
+
+std::string ChatRenderer::menu_message() const {
+  std::string out;
+  for (const auto& e : conv_.events()) {
+    if (e.src_line != menu_line_ || e.bare) continue;
+    if (e.kind != EventKind::User && e.kind != EventKind::Assistant) continue;
+    if (!out.empty()) out.push_back('\n');
+    out.append(conv_.arena().view(e.text));
+  }
+  return out;
 }
 
 bool ChatRenderer::on_action(const std::string& a, Filters& f, std::string* copy_out) {

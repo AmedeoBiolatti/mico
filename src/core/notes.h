@@ -62,6 +62,8 @@ std::string set_done(const std::string& path, const Task& t, bool done);
 // when none is given. The first makes notes/TODO.md.
 std::string add_task(const std::string& home, std::string_view text,
                      const std::optional<std::string>& section = std::nullopt);
+// Puts `text` at the end of a note, set apart from what is there.
+std::string append(const std::string& path, std::string_view text);
 // Makes a note titled `title` and gives its path; one of that name already
 // there is left as it is.
 std::string new_note(const std::string& home, std::string_view title, std::string* path);
@@ -69,6 +71,10 @@ std::string new_note(const std::string& home, std::string_view title, std::strin
 // the file when there is none.
 std::string tell_agents(const std::string& home);
 std::string agents_line(const std::string& home);
+
+// A task as a message to an agent: its words, then the lines under it (what it
+// goes on with, the tasks nested in it), without the indent they had.
+std::string task_message(const std::string& path, const Task& t);
 
 // The notes an "@" typed in `cwd` can name although git ignores them: those of
 // the nearest folder that has some, relative to `cwd` when they are inside it

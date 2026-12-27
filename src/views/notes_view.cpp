@@ -74,7 +74,7 @@ class NotesView final : public Pane {
     if (k.is('k')) { move(-1); return true; }
     if (k.is('j')) { move(+1); return true; }
     if (k.is(' ')) { toggle(); return true; }
-    for (const char* a : {"n", "w", "h", "a"})
+    for (const char* a : {"c", "n", "w", "h", "a"})
       if (k.is(char32_t(a[0]))) {
         on_action(a);
         return true;
@@ -115,7 +115,10 @@ class NotesView final : public Pane {
       items.push_back(std::move(it));
     };
     if (const Line* l = selected()) {
-      if (l->kind == Kind::Task) add(task(*l).done ? "Mark as not done" : "Mark as done", "tick", "Space");
+      if (l->kind == Kind::Task) {
+        add("Start a chat from this\xE2\x80\xA6", "c", "c");
+        add(task(*l).done ? "Mark as not done" : "Mark as done", "tick", "Space");
+      }
       if (l->kind == Kind::Task || l->kind == Kind::File) add("Open in the editor", "open", "Enter");
       if (l->kind == Kind::Place) add("Go to this folder", "open", "Enter");
       items.push_back(MenuItem::sep());
@@ -134,7 +137,12 @@ class NotesView final : public Pane {
   }
 
   void on_action(const std::string& a) override {
-    if (a == "n") {
+    if (a == "c") {
+      const Line* l = selected();
+      if (!l || l->kind != Kind::Task) return;
+      const Place& pl = places_[size_t(l->place)];
+      app_->chat_from_todo(pl.project, pl.sub, notes::task_message(notes::todo_path(pl.folder.home), task(*l)));
+    } else if (a == "n") {
       const std::string* home = target();
       if (!home) return;
       const Line* l = selected();
@@ -395,7 +403,7 @@ class NotesView final : public Pane {
     x += p.text_clipped(x, 0, where, Style{th.accent, th.panel}, std::max(0, W - x - 1));
     x += p.text_clipped(x, 0, " \xC2\xB7 " + (open_ ? std::to_string(open_) + " to do" : std::string("nothing to do")),
                         Style{th.dim, th.panel}, std::max(0, W - x - 1));
-    const std::string keys = std::string("space tick \xC2\xB7 enter open \xC2\xB7 n todo \xC2\xB7 w note \xC2\xB7 h ") +
+    const std::string keys = std::string("space tick \xC2\xB7 enter open \xC2\xB7 c chat \xC2\xB7 n todo \xC2\xB7 w note \xC2\xB7 h ") +
                              (st_.hide_done ? "show done" : "hide done") + " \xC2\xB7 a " +
                              (all_ ? "this folder" : "all folders");
     const int kw = text::str_width(keys);

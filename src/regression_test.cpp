@@ -2075,6 +2075,12 @@ int run_regression_tests() {
               stat((home + "/real.md").c_str(), &st) == 0 && (st.st_mode & 0777) == 0664,
           "notes: a linked TODO.md stays a link, its file's permissions kept");
 
+    put(todo, "- [ ] ship\n  the thing\n  - [ ] part\n      - deep\n- [ ] next\n");
+    t = notes::parse_tasks(slurp(todo));
+    check(notes::task_message(todo, t[0]) == "ship\nthe thing\n- [ ] part\n    - deep" &&
+              notes::task_message(todo, t[1]) == "part\n- deep" && notes::task_message(todo, t[2]) == "next",
+          "notes: a task as a message has what is under it, without its indent");
+
     std::string path;
     check(notes::new_note(home, "Design: the big / plan", &path).empty() && path == home + "/notes/Design-the-big-plan.md" &&
               slurp(path) == "# Design: the big / plan\n\n",
@@ -2083,6 +2089,11 @@ int run_regression_tests() {
     check(notes::new_note(home, "Design: the big / plan", &path).empty() && slurp(path) == "mine",
           "notes: a note already there is not written over");
     check(!notes::new_note(home, "../", &path).empty(), "notes: a name that says nothing makes no note");
+
+    check(notes::append(path, "more\n\n").empty() && slurp(path) == "mine\n\nmore\n" &&
+              notes::append(path, "again").empty() && slurp(path) == "mine\n\nmore\n\nagain\n" &&
+              !notes::append(path, " \n").empty() && !notes::append(home + "/notes/gone.md", "x").empty(),
+          "notes: what is added to a note goes at its end, a blank line apart");
 
     put(home + "/docs/build.md", "how to build\n");
     put(home + "/CLAUDE.md", "@AGENTS.md\nSee docs/build.md, docs/gone.md and ../outside.md.\n");
@@ -2224,6 +2235,91 @@ int run_regression_tests() {
     shown = draw();
     check(!app.all_folders() && app.current_sub() && app.current_sub()->name == "web" && has("page done"),
           "Enter on a folder's heading goes to it");
+
+    // A todo starts a chat: the agent is asked for, the message waits.
+    put(base + "/notes-bin/codex", "#!/bin/sh\nexec sleep 60\n");
+    chmod((base + "/notes-bin/codex").c_str(), 0755);
+    {
+      EnvScope path("PATH", base + "/notes-bin:" + getenv("PATH"));
+      put(sub + "/notes/TODO.md", "- [ ] fix the page\n  - [ ] and its title\n");
+      app.set_all_folders(true);
+      app.select_sub("");
+      draw();
+      key(KeyEvent{Key::End});
+      key(KeyEvent{Key::Up});
+      type("c");
+      shown = draw();
+      check(has("New chat: fix the page") && has("codex") && !app.has_live(), "c on a todo asks which agent, and starts none yet");
+      type("codex");
+      key(KeyEvent{Key::Enter});
+      draw();
+      shown = draw();
+      LiveSession* s = app.selected_live();
+      check(s && s->agent() == "codex" && s->cwd() == sub && app.current_sub() && app.current_sub()->name == "web",
+            "the chat runs in the todo's folder, whatever was selected");
+      check(has("fix the page") && has("- [ ] and its title"), "the todo waits in its message box, with what is under it");
+      app.select_sub("");
+      draw();
+      check(app.live_sessions().size() == 1, "and keeps the chat open while it is not sent");
+      for (LiveSession* l : app.live_sessions()) app.close_session(l);
+      app.service();
+    }
+
+    // A message goes to a note, from its menu.
+    {
+      const std::string chat = base + "/.claude/projects/note-chat/note-chat.jsonl";
+      put(chat, "{\"type\":\"user\",\"cwd\":" + js::quote(place) + ",\"sessionId\":\"note-chat\",\"message\":{\"content\":\"how so\"}}\n" +
+                    "{\"type\":\"ai-title\",\"aiTitle\":\"Asking why\",\"sessionId\":\"note-chat\"}\n" +
+                    "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"REPLY **bold**\\n\\n- because\"}]}}\n" +
+                    "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"n1\",\"name\":\"Bash\",\"input\":{\"command\":\"TOOLROW\"}}]}}\n");
+      app.store().scan();
+      for (size_t i = 0; i < app.store().projects().size(); i++)
+        if (app.store().projects()[i].path == place) app.select_project(int(i));
+      app.select_stored(chat);
+      app.open_tab(0);
+      draw();
+      const auto menu_on = [&](const char* word) {
+        shown = draw();
+        std::string row;
+        for (int y = 0; y < sf.height(); y++) {
+          row.clear();
+          for (int x = 0; x < sf.width(); x++) text::encode(sf.at(x, y).cp ? sf.at(x, y).cp : U' ', row);
+          const size_t at = row.find(word);
+          if (at == std::string::npos) continue;
+          const int x = text::str_width(std::string_view(row).substr(0, at));
+          app.feed({InputEvent::Type::Mouse, {}, {MouseKind::Press, MouseButton::Right, {x, y}}, {}});
+          break;
+        }
+        shown = draw();
+      };
+      menu_on("TOOLROW");
+      check(has("Copy this message") && !has("Save to a note"), "a tool call is not a message to keep");
+      key(KeyEvent{Key::Escape});
+      menu_on("REPLY");
+      check(has("Save to a note"), "a reply's menu offers to save it");
+      type("save to");
+      key(KeyEvent{Key::Enter});
+      shown = draw();
+      check(has("ideas.md") && has("A new note"), "to one of the folder's notes, or a new one");
+      type("ideas");
+      key(KeyEvent{Key::Enter});
+      const std::string ideas = slurp(place + "/notes/ideas.md");
+      check(ideas.starts_with("# Ideas\n") && ideas.find("\n\nFrom a Claude") != std::string::npos &&
+                ideas.find("Asking why") != std::string::npos && ideas.ends_with(":\n\nREPLY **bold**\n\n- because\n"),
+            "it is added as the agent wrote it, with where it is from");
+      menu_on("REPLY");
+      type("save to");
+      key(KeyEvent{Key::Enter});
+      type("Why it is so");
+      key(KeyEvent{Key::Enter});
+      check(slurp(place + "/notes/Why-it-is-so.md").starts_with("# Why it is so\n\nFrom a Claude"), "a new name makes a new note");
+      shown = draw();
+      check(app.current_session() && has("REPLY") && has("saved to"), "and the chat stays open");
+      std::filesystem::remove_all(base + "/.claude/projects/note-chat");
+      app.run_command("notes");
+      app.select_sub("web");
+    }
+
     // A phone's width: the same rows, the file under them.
     sf.resize(60, 30);
     draw();

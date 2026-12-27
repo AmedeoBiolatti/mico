@@ -45,6 +45,9 @@ class ChatRenderer {
   // The URL a click just landed on, once.
   std::string take_url() { return std::exchange(open_url_, {}); }
   std::vector<MenuItem> context_menu(Point local);
+  // What was said in the message the menu was last opened on, as its markdown;
+  // empty on a tool call.
+  std::string menu_message() const;
   // `copy_out`, when given, receives text the action asked to put on the
   // clipboard.
   bool on_action(const std::string& a, Filters& f, std::string* copy_out = nullptr);

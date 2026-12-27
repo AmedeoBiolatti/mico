@@ -399,6 +399,16 @@ bool App::spawn_agent(const std::string& agent, const std::string& cwd) {
   return true;
 }
 
+bool App::spawn_with_draft(const std::string& agent, const std::string& cwd, const std::string& draft) {
+  if (!spawn_agent(agent, cwd)) return false;
+  // Its pane is made now rather than with the layout, to hold the draft.
+  PanePtr& pane = session_panes_[selected_live_];
+  if (!pane) pane = make_session_pane(selected_live_);
+  pane->set_app(this);
+  pane->set_draft(draft);
+  return true;
+}
+
 bool App::spawn_continuation(const std::string& agent, const std::string& session_id,
                              const std::string& cwd, bool fork) {
   if (session_id.empty()) return false;

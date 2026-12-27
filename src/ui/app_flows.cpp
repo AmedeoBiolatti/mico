@@ -14,6 +14,7 @@
 
 #include "adapters/adapters.h"
 #include "base/fs.h"
+#include "core/notes.h"
 #include "core/store.h"
 #include "base/text.h"
 #include "ui/app.h"
@@ -94,10 +95,11 @@ void App::open_flow(std::string flow, std::string title, std::string footer, std
   o.footer_text = std::move(footer);
   // In a folder or command step Tab puts the item in the query to go on
   // from; the switcher has nothing to go on to.
-  o.tab_completes = flow != "switch" && flow != "chat_agent";
+  o.tab_completes = flow != "switch" && flow != "chat_agent" && flow != "note";
   o.back_on_empty = flow == "agent_dir";
   o.query_placeholder = flow == "switch"  ? "a chat, a folder or an agent"
                         : flow == "chat_agent" ? "an agent type"
+                        : flow == "note" ? "a note, or a name for a new one"
                         : flow == "agent" ? "an agent, or any command"
                         : flow == "agent_dir" ? "a tracked folder, or ~/ or / to browse"
                                                : "a path";
@@ -162,6 +164,38 @@ void App::open_new_chat() {
             "enter start \xC2\xB7 esc close", selected_cwd());
 }
 
+void App::chat_from_todo(const std::string& project, const std::string& sub, const std::string& message) {
+  std::string dir = project;
+  for (const auto& pr : ws_.store().projects())
+    if (pr.path == project)
+      for (const auto& sp : pr.subs)
+        if (sp.name == sub) dir = sp.path;
+  open_flow("chat_agent", "New chat: " + text::oneline(message.substr(0, message.find('\n')), 40),
+            "enter start \xC2\xB7 esc close", dir + "\n" + project + "\n" + sub + "\n" + message);
+}
+
+void App::save_to_note(const std::string& message) {
+  // Where it is from, so a note of several can be read later.
+  std::string title, agent;
+  if (selected_live_) {
+    title = session_title(*selected_live_);
+    agent = selected_live_->agent();
+  } else if (const SessionRef* s = current_session()) {
+    const std::string* named = ws_.store().custom_name(s->agent, s->id);
+    title = named ? *named : s->title;
+    agent = s->agent;
+  }
+  const time_t now = time(nullptr);
+  tm local{};
+  char day[16] = "";
+  if (localtime_r(&now, &local)) strftime(day, sizeof day, "%Y-%m-%d", &local);
+  std::string from = "From a " + (agent.empty() ? "" : agent_label(agent) + " ") + "chat";
+  if (title = text::oneline(title, 80); !title.empty()) from += ", \xE2\x80\x9C" + title + "\xE2\x80\x9D";
+  from += ", " + std::string(day) + ":";
+  open_flow("note", "Save to a note", "enter save \xC2\xB7 esc close",
+            notes::home_of(selected_cwd()) + "\n" + from + "\n\n" + message);
+}
+
 void App::pick_subproject_folder(const std::string& project, const std::string& parent) {
   // Where it can run: the parent's folder or one under it.
   std::string root = project;
@@ -191,6 +225,29 @@ std::vector<PickItem> App::flow_items(const std::string& flow, const std::string
   if (flow == "switch") return switcher_items();
   if (flow == "agent_dir") return folder_items(query, true);
   if (flow == "folder") return folder_items(query, false);
+  if (flow == "note") {
+    // The carry is "folder\nwhat to save".
+    const std::string carry = menu_ ? menu_->carry : std::string();
+    const std::string home = carry.substr(0, carry.find('\n'));
+    std::vector<PickItem> out;
+    for (const notes::File& n : notes::read(home).notes) {
+      PickItem it;
+      it.label = n.name;
+      it.hint = ago(n.mtime);
+      it.id = "note:" + n.path;
+      it.group = "Notes in " + abbreviate(home);
+      out.push_back(std::move(it));
+    }
+    const std::string typed = text::oneline(query, 200);
+    PickItem made;
+    made.label = typed.empty() ? "A new note" : "New note \xE2\x80\x9C" + typed + "\xE2\x80\x9D";
+    if (typed.empty()) made.detail = "type its name";
+    made.enabled = !typed.empty();
+    made.id = "new:" + typed;
+    made.pinned = true;
+    out.push_back(std::move(made));
+    return out;
+  }
   if (flow == "subdir") {
     // Browsing, but only inside the project, or the sub-project it goes in:
     // that folder first, then the folders under it; what is typed can be used
@@ -459,7 +516,32 @@ void App::flow_chosen(const PickItem& it) {
   }
   if (flow == "chat_agent") {
     close_menu();
-    spawn_agent(it.id.substr(4), carry);
+    const std::string agent = it.id.substr(4);
+    // The carry is the folder, or for a todo "folder\nproject\nsub-project\nmessage".
+    const size_t a = carry.find('\n');
+    if (a == std::string::npos) {
+      spawn_agent(agent, carry);
+      return;
+    }
+    const size_t b = carry.find('\n', a + 1), c = carry.find('\n', b + 1);
+    // Filed where the todo is, whatever was selected.
+    const auto& ps = ws_.store().projects();
+    for (size_t i = 0; i < ps.size(); i++)
+      if (ps[i].path == carry.substr(a + 1, b - a - 1)) select_project(int(i));
+    select_sub(carry.substr(b + 1, c - b - 1));
+    spawn_with_draft(agent, carry.substr(0, a), carry.substr(c + 1));
+    return;
+  }
+  if (flow == "note") {
+    close_menu();
+    const size_t nl = carry.find('\n');
+    const std::string home = carry.substr(0, nl);
+    std::string path, error;
+    if (it.id.starts_with("note:")) path = it.id.substr(5);
+    else error = notes::new_note(home, it.id.substr(4), &path);
+    if (error.empty()) error = notes::append(path, carry.substr(nl + 1));
+    set_status(error.empty() ? "saved to " + abbreviate(path) : error);
+    notify_state_changed();
     return;
   }
   if (flow == "agent") {
