@@ -151,6 +151,8 @@ function disconnected(ws, code) {
   clearTimeout(connectionTimer);
   connectionTimer = 0;
   st.pending.clear();
+  todos.asked.clear();
+  todos.ticking.clear();
   if (ws.readyState < WebSocket.CLOSING) ws.close();
   if (code === 1008) {
     needsLink = true;
@@ -178,6 +180,7 @@ function opened() {
   connectionTimer = 0;
   st.backoff = 500;
   setConn(true);
+  followTodos();
   if (st.chat && st.chat.path) {
     send({ type: "open", path: st.chat.path });
     if (st.work.open) requestWork();
@@ -270,6 +273,7 @@ function command(msg, then) {
   msg.rid = String(++st.rid);
   if (!send(msg)) return toast("mico is disconnected.", true);
   if (then) st.pending.set(msg.rid, then);
+  return msg.rid;
 }
 
 let toastTimer = 0;
@@ -288,10 +292,12 @@ function receive(m) {
     case "agents": st.agents = m.agents; agentsChanged(); break;
     case "chat": if (st.chat && m.path === st.chat.path) addEvents(m); break;
     case "chat_state": if (st.chat && m.path === st.chat.path) applyState(m); break;
+    case "todos": gotTodos(m); break;
     case "work_state": if (st.chat && m.path === st.chat.path) applyWork(m); break;
     case "result": {
       const then = st.pending.get(m.rid);
       st.pending.delete(m.rid);
+      todoSettled(m.rid, m.ok);
       if (!m.ok) toast(m.error || "that did not work", true);
       else if (then) then(m);
       break;
@@ -474,9 +480,11 @@ let drawPass = 0;
 let revealCurrent = false;  // the open chat was reached from the keyboard: scroll its row into view
 function drawSide() {
   drawPass++;
+  todos.wanted.clear();
   renderAgents();
   renderFolders();
   renderCount();
+  followTodos();
   for (const [key, e] of drawn) if (e.pass !== drawPass) drawn.delete(key);
   if (revealCurrent) {
     revealCurrent = false;
@@ -606,7 +614,8 @@ function isCurrent(path, key) {
   return (key && st.chat.key === key) || (path && st.chat.path === path);
 }
 
-// The "start an agent" row of a folder or sub-project.
+// The "start an agent" row of a folder or sub-project, which offers a todo too;
+// on a folder's own screen (`label`) its todos are there already.
 function newRow(path, name, label) {
   const e = kept(`new ${path} ${label || ""}`, () => ({ node: el("div", "newrow") }));
   if (e.adapters === st.adapters) return e.node;
@@ -622,6 +631,12 @@ function newRow(path, name, label) {
       st.openKey = r.key;  // opened once the agents list names it
       agentsChanged();
     });
+    e.node.append(b);
+  }
+  if (!label) {
+    const b = el("button", "add-todo", "Add a todo");
+    b.type = "button";
+    b.onclick = () => { st.newFor = null; writeTodo(path); };
     e.node.append(b);
   }
   return e.node;
@@ -693,7 +708,7 @@ function folderHead(h, sub) {
   setClass(e.dot, state ? `dot ${state}` : "");
   e.toggle.title = h.path + (state ? `\n${STATUS[state]}` : "");
   e.toggle.setAttribute("aria-expanded", String(h.open));
-  e.plus.title = `Start an agent in ${h.label}`;
+  e.plus.title = `Start an agent or add a todo in ${h.label}`;
   e.plus.setAttribute("aria-label", e.plus.title);
   return e.node;
 }
@@ -720,6 +735,7 @@ function renderFolders() {
     setClass(e.node, "folder" + (open ? " open" : ""));
     const parts = [folderHead({ key: f.path, name: f.name, count: chats.length, open, path: f.path, label: f.name, live: liveIn(f.path) })];
     if (st.newFor === f.path) parts.push(newRow(f.path, f.name));
+    if (!st.filter && (open || todos.writing === f.path)) parts.push(...todoList(f.path));
     if (open) parts.push(...folderBody(f, chats, hits));
     place(e.node, parts);
     shown.push(e.node);
@@ -766,14 +782,16 @@ function folderBody(f, chats, hits) {
       const open = !bare && (st.filter ? true : !st.collapsed.has(key));
       const e = kept(`sub ${key}`, () => ({ node: el("div") }));
       const nested = level(sp.name);
+      const list = st.filter ? [] : todoList(sp.path);
       setClass(e.node, "subfolder" + (open ? " open" : "") + (bare ? " bare" : ""));
       const parts = [folderHead({ key, name: subLeaf(sp.name), count: mine.length, open, path: sp.path, label: subLabel(sp.name), live, bare }, true)];
       if (st.newFor === sp.path) parts.push(newRow(sp.path, subLabel(sp.name)));
+      if (open || bare || todos.writing === sp.path) parts.push(...list);
       if (open) parts.push(...chatsIn(key, hits.filter((c) => home(c.sub) === sp.name)));
       if (open || bare) parts.push(...nested);
       place(e.node, parts);
       // One with nothing in it is a line at the end, there to start an agent in.
-      (bare ? empty : out).push(e.node);
+      (bare && !list.length ? empty : out).push(e.node);
     }
     // Several of them are one line until asked for.
     const key = `${f.path}\u0000${scope}\u0000empty`;
@@ -784,6 +802,190 @@ function folderBody(f, chats, hits) {
   const parts = chatsIn(f.path, hits.filter((c) => home(c.sub) === "")).concat(level(""));
   if (!hits.length && !subs.length && !st.filter) parts.push(note(`none ${f.path}`, "No chats yet."));
   return parts;
+}
+
+// -------------------------------------------------------------------- todos
+
+// The todos of the folders listed: each one's notes/TODO.md, as the daemon
+// last read it. It is followed while it is listed, and comes again when it
+// changes, whoever changed it; the page keeps no list of its own.
+const todos = {
+  lists: new Map(),    // folder -> its tasks, as last sent
+  wanted: new Set(),   // the folders in the list as drawn
+  asked: new Set(),    // those followed on this connection
+  open: new Map(store.get("todos", [])),  // folder -> unfolded or not, where one chose
+  // task id -> a tick on its way: {rid, sent, on, settled}. `on` is what was
+  // chosen last, which may no longer be what was sent.
+  ticking: new Map(),
+  ticked: new Set(),   // done since the page opened: still shown, to undo
+  all: new Set(),      // folders whose done ones are shown
+  section: new Map(),  // folder -> the section to add to, where one chose
+  writing: null,       // the folder whose first todo is being written
+};
+
+function followTodos() {
+  for (const dir of todos.wanted)
+    if (!todos.asked.has(dir) && send({ type: "todos", path: dir, open: true })) todos.asked.add(dir);
+  for (const dir of todos.asked)
+    if (!todos.wanted.has(dir) && send({ type: "todos", path: dir, open: false })) todos.asked.delete(dir);
+}
+
+function gotTodos(m) {
+  // A task is known by its words, and which of those with the same it is: its
+  // line moves as others are added.
+  const seen = new Map();
+  for (const t of m.tasks) {
+    const words = `${m.path}\u0000${t.section}\u0000${t.text}`;
+    const n = seen.get(words) || 0;
+    seen.set(words, n + 1);
+    t.id = `${words}\u0000${n}`;
+    // Its line as the tick left it. Chosen otherwise meanwhile, it goes again.
+    const k = todos.ticking.get(t.id);
+    if (!k || !k.settled) continue;
+    todos.ticking.delete(t.id);
+    if (k.on !== k.sent && k.on !== t.done) sendTick(m.path, t, k.on);
+  }
+  todos.lists.set(m.path, m.tasks);
+  renderSide();
+}
+
+// The answer to a tick. One that took is followed by the list with it in; one
+// refused leaves the task as the list has it.
+function todoSettled(rid, ok) {
+  for (const [id, k] of todos.ticking) {
+    if (k.rid !== rid) continue;
+    if (ok) k.settled = true;
+    else todos.ticking.delete(id);
+    renderSide();
+  }
+}
+
+function sendTick(dir, t, on) {
+  const rid = command({ type: "todo_done", path: dir, line: t.line, mark: t.mark, on });
+  if (rid) todos.ticking.set(t.id, { rid, sent: on, on, settled: false });
+}
+
+function tickTodo(dir, id, on) {
+  todos.ticked.add(id);
+  // A tick changes the line it names, so the next one waits for the list; and
+  // the list may be newer than the row, which is drawn a frame later.
+  const k = todos.ticking.get(id), t = todos.lists.get(dir).find((x) => x.id === id);
+  if (k) k.on = on;
+  else if (t && t.done !== on) sendTick(dir, t, on);
+  renderSide();  // back as it was, when it could not be sent
+}
+
+// Opens a folder's todos with the cursor in the box for a new one. Drawn at
+// once: a phone brings its keyboard up only from within the tap.
+function writeTodo(dir, section) {
+  todos.writing = dir;
+  todos.open.set(dir, true);
+  if (section !== undefined) todos.section.set(dir, section);
+  drawSide();
+  const e = drawn.get(`todo add ${dir}`);
+  if (e) e.input.focus();
+}
+
+function todoForm(dir, tasks) {
+  const e = kept(`todo add ${dir}`, () => {
+    const e = { node: el("form", "todo-add"), input: el("input"), add: el("button", "", "Add") };
+    e.input.type = "text";
+    e.input.maxLength = 1000;
+    e.input.autocomplete = "off";
+    e.input.enterKeyHint = "done";
+    e.add.type = "submit";
+    e.node.append(e.input, e.add);
+    e.node.onsubmit = (ev) => {
+      ev.preventDefault();
+      const typed = e.input.value, text = typed.trim();
+      if (!text) return;
+      const msg = { type: "todo_add", path: dir, text };
+      if (e.section) msg.section = e.section;
+      // What is written stays until it is in the list; the cursor, for another.
+      command(msg, () => { if (e.input.value === typed) e.input.value = ""; });
+    };
+    return e;
+  });
+  // The section chosen while there is one of that name; else the list's first,
+  // which is where mico puts one that names none.
+  const chosen = todos.section.get(dir);
+  e.section = tasks.some((t) => t.section === chosen) ? chosen : tasks.length ? tasks[0].section : "";
+  const label = e.section ? `Add to ${e.section}` : "Add a todo";
+  if (e.input.placeholder !== label) { e.input.placeholder = label; e.input.setAttribute("aria-label", label); }
+  return e.node;
+}
+
+function todoRow(dir, t, on) {
+  const e = kept(`todo ${t.id}`, () => {
+    const e = { node: el("label", "todo"), box: el("input"), t: el("span", "t") };
+    e.box.type = "checkbox";
+    e.box.onchange = () => tickTodo(dir, t.id, e.box.checked);
+    e.node.append(e.box, e.t);
+    return e;
+  });
+  if (e.text !== t.text) { e.text = t.text; e.t.replaceChildren(); inline(e.t, t.text); }
+  if (e.box.checked !== on) e.box.checked = on;
+  setClass(e.node, `todo in${Math.min(3, Math.floor(t.indent / 2))}${on ? " done" : ""}`);
+  return e.node;
+}
+
+// A folder's todos, folded to a line until asked for; on the folder's own
+// screen (`main`) they are open, and there to add to before there are any.
+function todoList(dir, main) {
+  todos.wanted.add(dir);
+  const tasks = todos.lists.get(dir) || [];
+  if (!tasks.length && !main && todos.writing !== dir) return [];
+  const open = todos.open.get(dir) ?? !!main;
+  const e = kept(`todos ${dir}`, () => {
+    const e = { node: el("div"), head: el("button", "folder-toggle"), n: el("span", "n") };
+    e.head.type = "button";
+    e.head.append(el("span", "chev", "▶"), el("span", "name", "Todos"), e.n);
+    e.head.onclick = () => {
+      todos.open.set(dir, !e.open);
+      if (todos.writing === dir) todos.writing = null;
+      store.set("todos", [...todos.open]);
+      drawSide();
+    };
+    return e;
+  });
+  e.open = open;
+  const isDone = (t) => todos.ticking.get(t.id)?.on ?? t.done;
+  const left = tasks.filter((t) => !isDone(t)).length;
+  setText(e.n, left ? `${left} to do` : tasks.length ? "all done" : "");
+  e.head.setAttribute("aria-expanded", String(open));
+  setClass(e.node, "todos" + (open ? " open" : ""));
+  const parts = [e.head];
+  if (open) {
+    const all = todos.all.has(dir);
+    let section = "", hidden = 0;
+    for (const t of tasks) {
+      if (isDone(t) && !all && !todos.ticked.has(t.id)) { hidden++; continue; }
+      if (t.section !== section) { section = t.section; if (section) parts.push(todoSection(dir, section)); }
+      parts.push(todoRow(dir, t, isDone(t)));
+    }
+    if (hidden || (all && left < tasks.length))
+      parts.push(linkRow(`todo done ${dir}`, hidden ? `Show ${hidden} done` : "Hide done", () => {
+        if (!todos.all.delete(dir)) todos.all.add(dir);
+        else for (const t of tasks) todos.ticked.delete(t.id);
+        drawSide();
+      }));
+    parts.push(todoForm(dir, tasks));
+  }
+  place(e.node, parts);
+  return [e.node];
+}
+
+function todoSection(dir, name) {
+  const e = kept(`todo section ${dir}\u0000${name}`, () => {
+    const node = el("div", "todo-section"), plus = el("button", "icon-btn", "+");
+    plus.type = "button";
+    plus.title = `Add a todo to ${name}`;
+    plus.setAttribute("aria-label", plus.title);
+    plus.onclick = () => writeTodo(dir, name);
+    node.append(el("span", "name", name), plus);
+    return { node };
+  });
+  return e.node;
 }
 
 // A phone's list: the chats last used, across every folder, the running
@@ -831,6 +1033,7 @@ function projectScreen(f) {
   });
   const parts = [head.node];
   if (st.adapters.length) parts.push(newRow(f.path, f.name, "New chat"));
+  parts.push(...todoList(f.path, true));
   const chats = chatsOf(f);
   const body = kept(`in ${f.path}`, () => ({ node: el("div", "folder open in-project") }));
   place(body.node, folderBody(f, chats, chats));
@@ -1110,7 +1313,7 @@ $("side-scroll").addEventListener("keydown", (e) => {
 
 // The arrows go through the list as it is seen, from the filter down.
 function moveFocus(d) {
-  const all = [$("filter"), ...document.querySelectorAll("#side-scroll .row, #side-scroll .folder-toggle, #side-scroll .more")]
+  const all = [$("filter"), ...document.querySelectorAll("#side-scroll .row, #side-scroll .folder-toggle, #side-scroll .more, #side-scroll .todos input")]
     .filter((n) => n.offsetParent);
   const to = all[all.indexOf(document.activeElement) + d];
   if (to) to.focus();

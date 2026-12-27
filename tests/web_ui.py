@@ -571,6 +571,129 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         check(page.wait("document.getElementById('app').dataset.screen === 'list'"), 'and its ‹ goes to the list')
         page.call('Page.close')
 
+        # A folder's todos: a plain file in it, listed on its screen, ticked
+        # and added to from there, and the same file for whoever else writes it.
+        todo = project / 'notes/TODO.md'
+        page = Page(debug_port, '')
+        page.open(base, 390, 800, True)
+        check(page.wait("document.querySelectorAll('#folders .row').length > 0"), 'the phone list is up for its todos')
+        page.eval("document.querySelector('#folders .row.project').click()")
+        rows = lambda: page.eval("[...document.querySelectorAll('.todos .todo')].map(r => r.querySelector('.t').textContent + "
+                                 "(r.querySelector('input').checked ? ' x' : ''))")
+        write = lambda text: page.eval("(() => { const f = document.querySelector('.todos .todo-add'); "
+                                       f"f.querySelector('input').value = {json.dumps(text)}; f.requestSubmit(); return true; }})()")
+        tick = lambda text: page.eval("[...document.querySelectorAll('.todos .todo')].find(r => r.querySelector('.t').textContent"
+                                      f" === {json.dumps(text)}).querySelector('input').click()")
+        def on_disk(text, seconds=5):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if todo.exists() and todo.read_text() == text:
+                    return True
+                time.sleep(0.05)
+            return False
+
+        check(page.wait("!!document.querySelector('.todos .todo-add input')") and not todo.exists() and rows() == [],
+              'a folder\'s screen has a place for its first todo, and no file yet')
+        write('fix the <img src=x onerror="document.title=1"> page')
+        check(page.wait("document.querySelectorAll('.todos .todo').length === 1") and
+              on_disk('# Todo\n\n- [ ] fix the <img src=x onerror="document.title=1"> page\n') and
+              page.eval("!document.querySelector('.todos img') && document.querySelector('.todo-add input').value === ''"),
+              'one written there is in the file, shown as text')
+        lines = ['# Todo', '', '## Now', '- [ ] use `make`', '  - [ ] and test', '- [x] was done', '', '## Later', '- [ ] rest', '']
+        todo.write_text('\n'.join(lines))
+        check(page.wait("document.querySelectorAll('.todos .todo').length === 3") and rows() == ['use make', 'and test', 'rest'] and
+              page.eval("document.querySelector('.todos .n').textContent === '3 to do' && "
+                        "[...document.querySelectorAll('.todo-section .name')].map(n => n.textContent).join() === 'Now,Later' && "
+                        "document.querySelector('.todos .more').textContent === 'Show 1 done' && "
+                        "document.querySelectorAll('.todo.in1').length === 1 && !!document.querySelector('.todo code')"),
+              f'what an agent writes to it is there by itself, with what is done put away: {rows()}')
+        tick('use make')
+        lines[3] = '- [x] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("document.querySelector('.todos .n').textContent === '2 to do'") and
+              rows() == ['use make x', 'and test', 'rest'], 'a tick changes its line alone, and stays in sight to undo')
+        tick('use make')
+        lines[3] = '- [ ] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("document.querySelector('.todos .n').textContent === '3 to do'"), 'undone')
+        # Changed again before the daemon has answered, as over a phone's slow
+        # connection: the last choice stands, and nothing is refused.
+        page.eval("toast(''); window.quick = st.ws.onmessage; st.ws.onmessage = e => setTimeout(() => quick(e), 400)")
+        tick('use make')
+        tick('use make')
+        check(rows()[0] == 'use make' and page.wait("todos.ticking.size === 0") and on_disk('\n'.join(lines)) and
+              rows() == ['use make', 'and test', 'rest'] and page.eval("document.getElementById('toast').textContent === ''"),
+              'a tick undone at once is undone')
+        tick('use make')
+        tick('use make')
+        tick('use make')
+        lines[3] = '- [x] use `make`'
+        check(page.wait("todos.ticking.size === 0") and on_disk('\n'.join(lines)) and rows()[0] == 'use make x' and
+              page.eval("document.getElementById('toast').textContent === ''"), 'and one done again is done')
+        page.eval("st.ws.onmessage = quick")
+        tick('use make')
+        lines[3] = '- [ ] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("todos.ticking.size === 0"), 'and back')
+        # The list can be newer than the rows, drawn a frame later: held undrawn
+        # here, with the task's line changed and its words the same.
+        page.eval("window.draw = renderSide; renderSide = () => {}; "
+                  "window.marked = todos.lists.get(st.project)[0].mark")
+        lines[3] = '* [ ] use `make`'
+        todo.write_text('\n'.join(lines))
+        check(page.wait("todos.lists.get(st.project)[0].mark !== marked"), 'a line changed is sent')
+        tick('use make')
+        page.eval("renderSide = draw; renderSide()")
+        lines[3] = '* [x] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("todos.ticking.size === 0"), 'a tick goes by the list, not by the row')
+        tick('use make')
+        lines[3] = '* [ ] use `make`'
+        check(on_disk('\n'.join(lines)) and page.wait("todos.ticking.size === 0"), 'and so does its undoing')
+        # In a chosen section, with the box as it was for another.
+        page.eval("[...document.querySelectorAll('.todo-section')].find(s => s.textContent.startsWith('Later')).querySelector('button').click()")
+        check(page.eval("document.activeElement === document.querySelector('.todo-add input') && "
+                        "document.activeElement.placeholder === 'Add to Later'"), 'a section\'s + goes to the box')
+        write('sleep')
+        lines.insert(9, '- [ ] sleep')
+        check(on_disk('\n'.join(lines)) and page.wait("document.querySelectorAll('.todos .todo').length === 4") and
+              page.eval("document.activeElement === document.querySelector('.todo-add input')"),
+              'and what is added goes there, the cursor staying for another')
+        # The list goes on after the connection is lost, as a phone's is.
+        page.eval("st.ws.close()")
+        check(page.wait("!connected") and page.wait("connected"), 'the page reconnects')
+        lines[8] = '- [ ] rest well'
+        todo.write_text('\n'.join(lines))
+        check(page.wait("[...document.querySelectorAll('.todo .t')].some(t => t.textContent === 'rest well')"),
+              'and follows the list again')
+        # A tick on a line that changed meanwhile: refused, and the list as it is.
+        page.eval("todos.lists.get(st.project).find(t => t.text === 'sleep').mark = '0000000000000000'")
+        tick('sleep')
+        check(page.wait("document.getElementById('toast').textContent.includes('changed under you')") and
+              page.wait("todos.ticking.size === 0 && ![...document.querySelectorAll('.todo input')].some(b => b.checked)") and
+              on_disk('\n'.join(lines), 1), 'a tick refused is taken back on the page')
+        overflow = page.eval("document.documentElement.scrollWidth")
+        check(overflow <= 390, f'the todos fit a phone: {overflow}')
+        page.call('Page.close')
+
+        # On a desk they are a line in the folder; a sub-project has its own.
+        page = Page(debug_port, '')
+        page.open(base, 1200, 900, False)
+        check(page.wait("document.querySelector('.todos .n')?.textContent === '4 to do'") and rows() == [] and
+              page.eval("document.querySelectorAll('.todos').length === 1"), 'on a desk the todos are one line, folded')
+        page.eval("document.querySelector('.todos .folder-toggle').click()")
+        check(page.wait("document.querySelectorAll('.todos .todo').length === 4"), 'which unfolds')
+        page.eval("document.querySelector('.todos .folder-toggle').click()")
+        page.eval("document.querySelector('#folders .subfolder .icon-btn').click()")
+        check(page.wait("!!document.querySelector('.subfolder .newrow .add-todo')"), 'a sub-project\'s + offers a todo')
+        page.eval("document.querySelector('.subfolder .newrow .add-todo').click()")
+        check(page.eval("document.activeElement === document.querySelector('.subfolder .todo-add input')"), 'and goes to its box')
+        page.eval("(() => { const f = document.querySelector('.subfolder .todo-add'); f.querySelector('input').value = 'inner one'; "
+                  "f.requestSubmit(); })()")
+        check(page.wait("document.querySelector('.subfolder .todos .n')?.textContent === '1 to do'") and
+              (inner / 'notes/TODO.md').read_text() == '# Todo\n\n- [ ] inner one\n', 'in a file of its own')
+        shutil.rmtree(project / 'notes')
+        shutil.rmtree(inner / 'notes')
+        check(page.wait("document.querySelectorAll('.todos').length === 1 && !document.querySelector('.todos .todo')"),
+              'a list deleted is gone from the page')
+        page.call('Page.close')
+
         # A chat's actions: a right-click on its row (a long press on a phone)
         # opens a sheet; rename and archive go through the daemon and come
         # back in the listing. Opening a chat resumes its agent, so none of

@@ -3,6 +3,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,6 +71,10 @@
 //               pixels, the last `depth` rows below the text's baseline
 //   work_state {path, items: [{id, kind, title, status, at, info, path, key}],
 //               supports_btw, selected, output?}              work panel snapshot
+//   todos      {path, tasks: [{line, mark, text, section,     while followed: when
+//               indent, done}]}                                asked, and as they change
+//               a folder's notes/TODO.md, whoever writes it; no tasks where
+//               there is no such file. line and mark name a task in todo_done
 //   event: {k, at, text?, name?, summary?, detail?, tool?, ok?}
 //     k: "user" | "assistant" | "thinking" | "tool_call" | "tool_result" |
 //        "task" | "question" | "turn_end" | "notice" | "queue_add" |
@@ -127,6 +132,12 @@
 //   interrupt {rid, key}               Esc to the agent: stop what it is doing
 //   work {path, item, open}            subscribe to the selected work's detail
 //   btw {rid, key, text?, action?}     side question; action: previous|next|close
+//   todos {path, open}                 follow the todos of a folder or sub-project,
+//                                      by its path in `folders`, or stop
+//   todo_add {rid, path, text,         one more, after the last of `section`, or of
+//             section?}                the list's first; the first makes the file
+//   todo_done {rid, path, line, mark,  tick a task (on) or untick it; refused when
+//              on}                     that line has changed since it was sent
 //   chip_choices {rid, key, field}     what state field `field` (a chat_state
 //                                      key: model, effort…) can be set to
 //   chip_set {rid, key, field, id}     set it to the choice whose id is `id`
@@ -221,6 +232,11 @@ class Client {
     int max_w = 0, max_h = 0;  // 0: the original
   };
 
+  void follow_todos(const std::string& path, bool on);
+  void todo_add(std::string_view rid, const std::string& path, const std::string& text,
+                const std::optional<std::string>& section);
+  void todo_done(std::string_view rid, const std::string& path, int line, const std::string& mark, bool on);
+  void send_todos(std::vector<std::string>& out);
   void open_chat(const std::string& path);
   void older(const std::string& path);
   // `made`: the smaller copy, once there is one (or it is known there is not).
@@ -258,6 +274,8 @@ class Client {
   // Whether a chat the listings name — stored, or running — is `id` of `agent`.
   bool known_chat(const std::string& agent, const std::string& id) const;
   bool tracked_dir(const std::string& dir) const;
+  // Whether the listing names `dir` itself: what is written goes nowhere else.
+  bool listed_dir(const std::string& dir) const;
 
   void send_folders(std::vector<std::string>& out);
   void send_agents(std::vector<std::string>& out);
@@ -280,6 +298,8 @@ class Client {
   uint64_t agents_seen_ = 0;
   std::string agents_sent_;
   std::map<std::string, Chat> chats_;
+  std::map<std::string, std::string> todos_;  // folder followed -> the message last sent
+  int64_t todos_polled_ms_ = 0;               // 0: look at the next poll
   DrawDiagram draw_diagram_;
   DrawMath draw_math_;
   MakePreview make_preview_;

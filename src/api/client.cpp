@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 
 #include "adapters/adapters.h"
@@ -13,6 +14,7 @@
 #include "core/chips.h"
 #include "core/clipboard.h"
 #include "core/images.h"
+#include "core/notes.h"
 #include "base/base64.h"
 
 namespace mico::api {
@@ -78,6 +80,29 @@ bool remote_choice(const ChipChoice& c) {
                        c.action.starts_with("chipmode:"));
 }
 
+int64_t now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// How often the todos a client follows are read again, for what others wrote.
+constexpr int64_t kTodosMs = 1000;
+// The longest todo a client may add, in bytes: it is a line in a list.
+constexpr size_t kMaxTodo = 4000;
+
+// A task's line as a client names it back: a hash (FNV-1a), since the line
+// itself may hold bytes that JSON cannot carry unchanged.
+uint64_t mark_of(const notes::Task& t) {
+  uint64_t h = 14695981039346656037ull;
+  for (const char c : t.raw) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  return h;
+}
+std::string mark_text(const notes::Task& t) {
+  char buf[17];
+  snprintf(buf, sizeof buf, "%016llx", (unsigned long long)mark_of(t));
+  return buf;
+}
+
 std::string text_of(const js::Value& v) {
   std::string s;
   if (v.is_string()) js::unescape_append(v.body(), s);
@@ -93,7 +118,9 @@ void Client::receive(std::string_view message) {
   std::string type, path, rid, agent, cwd, id, text;
   uint64_t key = 0;
   int index = -1, cols = 0, max_w = 0, max_h = 0;
-  std::string tool, note, file, item, action, title, field;
+  std::string tool, note, file, item, action, title, field, mark;
+  std::optional<std::string> section;
+  int line = -1;
   bool panel_open = false, on = false;
   uint64_t at = 0, off = 0, len = 0;
   std::string_view chosen, items;
@@ -129,6 +156,9 @@ void Client::receive(std::string_view message) {
     else if (k == "at" || k == "off" || k == "len")
       (k == "at" ? at : k == "off" ? off : len) = std::strtoull(std::string(v.raw).c_str(), nullptr, 10);
     else if (k == "note") note = text_of(v);
+    else if (k == "section" && v.is_string()) section = text_of(v);
+    else if (k == "mark") mark = text_of(v);
+    else if (k == "line" && v.type == js::Type::Number) line = std::atoi(std::string(v.raw).c_str());
     else if (k == "tool") tool = text_of(v);
     else if (k == "chosen" && v.is_array()) chosen = v.raw;
     else if (k == "images" && v.is_array())
@@ -164,6 +194,9 @@ void Client::receive(std::string_view message) {
   if (type == "answer") return answer_question(rid, key, tool, chosen);
   if (type == "interrupt") return interrupt(rid, key);
   if (type == "btw") return btw(rid, key, text, action);
+  if (type == "todos") return follow_todos(path, panel_open);
+  if (type == "todo_add") return todo_add(rid, path, text, section);
+  if (type == "todo_done") return todo_done(rid, path, line, mark, on);
   if (type == "chip_choices") return send_chip_choices(rid, key, field);
   if (type == "chip_set") return set_chip(rid, key, field, id);
   if (type == "work") {
@@ -230,6 +263,7 @@ void Client::poll(std::vector<std::string>& out) {
   send_agents(out);
   for (auto& m : queued_) out.push_back(std::move(m));
   queued_.clear();
+  send_todos(out);
   for (auto& [path, chat] : chats_) {
     Conversation& conv = *chat.conv;
     if (conv.refresh()) {
@@ -300,8 +334,7 @@ void Client::send_tail(const std::string& path, Chat& chat, std::vector<std::str
 }
 
 void Client::send_work(const std::string& path, Chat& chat, std::vector<std::string>& out) {
-  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count();
+  const int64_t now = now_ms();
   if (!chat.work_sent.empty() && now - chat.work_polled_ms < 500) return;
   chat.work_polled_ms = now;
   const LiveSession* live = nullptr;
@@ -709,6 +742,76 @@ bool Client::tracked_dir(const std::string& dir) const {
       if (dir == sp.path || dir.starts_with(sp.path + "/")) return true;
   return false;
 }
+
+bool Client::listed_dir(const std::string& dir) const {
+  for (const Project& p : ws_.store().projects()) {
+    if (dir == p.path) return true;
+    for (const SubProject& sp : p.subs)
+      if (dir == sp.path) return true;
+  }
+  return false;
+}
+
+// ------------------------------------------------------------------- todos
+
+void Client::follow_todos(const std::string& path, bool on) {
+  if (!on) {
+    todos_.erase(path);
+    return;
+  }
+  if (!listed_dir(path)) return error("not a tracked folder: " + path);
+  todos_[path].clear();
+  todos_polled_ms_ = 0;
+}
+
+void Client::send_todos(std::vector<std::string>& out) {
+  if (todos_.empty()) return;
+  const int64_t now = now_ms();
+  if (todos_polled_ms_ && now - todos_polled_ms_ < kTodosMs) return;
+  todos_polled_ms_ = now;
+  std::erase_if(todos_, [&](const auto& t) { return !listed_dir(t.first); });
+  for (auto& [path, sent] : todos_) {
+    std::string m;
+    jw::Writer w(m);
+    w.begin_object().field("type", "todos").field("path", path).key("tasks").begin_array();
+    for (const notes::Task& t : notes::read(path, false).tasks)
+      w.begin_object()
+          .field("line", int64_t(t.line))
+          .field("mark", mark_text(t))
+          .field("text", t.text)
+          .field("section", t.section)
+          .field("indent", int64_t(t.indent))
+          .field("done", t.done)
+          .end_object();
+    w.end_array().end_object();
+    if (m == sent) continue;
+    sent = m;
+    out.push_back(std::move(m));
+  }
+}
+
+void Client::todo_add(std::string_view rid, const std::string& path, const std::string& text,
+                      const std::optional<std::string>& section) {
+  if (!listed_dir(path)) return result(rid, false, "not a tracked folder: " + path);
+  if (text.size() > kMaxTodo) return result(rid, false, "too long for a todo");
+  const std::string error = notes::add_task(notes::home_of(path), text, section);
+  todos_polled_ms_ = 0;
+  result(rid, error.empty(), error);
+}
+
+void Client::todo_done(std::string_view rid, const std::string& path, int line, const std::string& mark, bool on) {
+  if (!listed_dir(path)) return result(rid, false, "not a tracked folder: " + path);
+  todos_polled_ms_ = 0;
+  const notes::Folder f = notes::read(path, false);
+  for (const notes::Task& t : f.tasks) {
+    if (t.line != line || mark_text(t) != mark) continue;
+    const std::string error = notes::set_done(notes::todo_path(f.home), t, on);
+    return result(rid, error.empty(), error);
+  }
+  result(rid, false, "the list changed under you; look again");
+}
+
+// ---------------------------------------------------------------- starting
 
 void Client::start(std::string_view rid, const std::string& agent, const std::string& cwd) {
   // Only agents mico knows, only in folders the user tracks: a client asks

@@ -398,6 +398,93 @@ int run_api_test() {
     }
   }
 
+  // --- a folder's todos -----------------------------------------------------
+  {
+    const auto slurp = [](const std::string& p) {
+      std::string s;
+      if (FILE* f = fopen(p.c_str(), "r")) {
+        char buf[4096];
+        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, n);
+        fclose(f);
+      }
+      return s;
+    };
+    const auto put = [](const std::string& p, const std::string& s) {
+      if (FILE* f = fopen(p.c_str(), "w")) {
+        fwrite(s.data(), 1, s.size(), f);
+        fclose(f);
+      }
+    };
+    // The mark the list gives the task whose text is `text`.
+    const auto mark = [](const std::string& list, const std::string& text) {
+      const size_t t = list.find("\"text\":\"" + text);
+      const size_t m = t == std::string::npos ? t : list.rfind("\"mark\":\"", t);
+      return m == std::string::npos ? std::string() : list.substr(m + 8, 16);
+    };
+    const std::string todo = dir + "/notes/TODO.md";
+    const std::string at = R"(,"path":")" + dir + "\"";
+    c.receive(R"({"type":"todos","open":true)" + at + "}");
+    check(has(poll_all(c), R"({"type":"todos","path":")" + dir + R"(","tasks":[]})"),
+          "a folder without todos says so, and is given no file");
+    check(!fs::exists(todo), "following todos writes nothing");
+    c.receive(R"({"type":"todo_add","rid":"t1","text":"buy \"milk\"\nand eggs")" + at + "}");
+    got = poll_all(c);
+    check(has(got, R"("rid":"t1","ok":true)") && has(got, R"("text":"buy \"milk\" and eggs")"),
+          "the first todo makes the list, and comes back in it at once");
+    check(slurp(todo) == "# Todo\n\n- [ ] buy \"milk\" and eggs\n", "as one line of a plain file");
+    check(!has(poll_all(c), "\"todos\""), "a list that did not change is not sent again");
+
+    const std::string text = "# Todo\n\n## Now\n- [ ] one\n- [ ] caf\xe9\n\n## Later\n- [ ] three\n";
+    put(todo, text);
+    c.receive(R"({"type":"todos","open":true)" + at + "}");
+    got = poll_all(c);
+    check(valid_utf8(got) && has(got, R"("text":"three","section":"Later")"), "what another program wrote is read");
+    c.receive(R"({"type":"todo_done","rid":"t2","on":true,"line":4,"mark":")" + mark(got, "caf") + "\"" + at + "}");
+    got = poll_all(c);
+    check(has(got, R"("rid":"t2","ok":true)") && slurp(todo).find("- [x] caf\xe9\n") != std::string::npos,
+          "a task is ticked, one with bytes that are not UTF-8 too, and they stay as they are");
+    const std::string stale = mark(got, "one");
+    c.receive(R"({"type":"todo_done","rid":"t3","on":false,"line":4,"mark":")" + mark(got, "caf") + "\"" + at + "}");
+    check(has(poll_all(c), R"("rid":"t3","ok":true)") && slurp(todo) == text, "and unticked, which leaves the file as it was");
+    c.receive(R"({"type":"todo_add","rid":"t4","text":"four","section":"Later")" + at + "}");
+    poll_all(c);
+    check(slurp(todo) == text + "- [ ] four\n", "a todo goes in the section it is meant for");
+    put(todo, "# Todo\n\n## Now\n- [ ] another\n");
+    c.receive(R"({"type":"todo_done","rid":"t5","on":true,"line":3,"mark":")" + stale + "\"" + at + "}");
+    got = poll_all(c);
+    check(has(got, R"("rid":"t5","ok":false)") && has(got, "\"another\"") &&
+              slurp(todo) == "# Todo\n\n## Now\n- [ ] another\n",
+          "a line changed meanwhile is not ticked: the list comes again instead");
+
+    // Only the folders listed, by the very path they are listed with.
+    const std::string side = dir + "-beside";
+    mkdir(side.c_str(), 0700);
+    mkdir((dir + "/deep").c_str(), 0700);
+    for (const std::string& p : {side, dir + "/../" + side.substr(5), dir + "/deep", dir + "/", std::string("/"), std::string()}) {
+      c.receive(R"({"type":"todos","open":true,"path":")" + p + "\"}");
+      c.receive(R"({"type":"todo_add","rid":"no","text":"x","path":")" + p + "\"}");
+      c.receive(R"({"type":"todo_done","rid":"no","on":true,"line":3,"mark":"","path":")" + p + "\"}");
+      got = poll_all(c);
+      check(!has(got, "\"ok\":true") && !has(got, "\"tasks\"") && has(got, "not a tracked folder"),
+            "todos are refused for a folder that is not listed");
+    }
+    check(!fs::exists(side + "/notes") && !fs::exists(dir + "/deep/notes"), "and nothing is written there");
+    const std::string before = slurp(todo);
+    c.receive(R"({"type":"todo_add","rid":"t6","text":")" + std::string(5000, 'x') + "\"" + at + "}");
+    c.receive(R"({"type":"todo_add","rid":"t7","text":"  ")" + at + "}");
+    got = poll_all(c);
+    check(has(got, R"("rid":"t6","ok":false)") && has(got, R"("rid":"t7","ok":false)") && slurp(todo) == before,
+          "one too long or empty is refused");
+
+    c.receive(R"({"type":"todos","open":false)" + at + "}");
+    put(todo, "- [ ] unseen\n");
+    c.receive(R"({"type":"todo_add","rid":"t8","text":"y")" + at + "}");
+    check(!has(poll_all(c), "\"tasks\""), "a list let go is not sent");
+    std::filesystem::remove_all(side);
+    std::filesystem::remove_all(dir + "/deep");
+    std::filesystem::remove_all(dir + "/notes");
+  }
+
   unlink(path.c_str());
   rmdir(dir.c_str());
   if (g_failures == 0) printf("api: all checks passed\n");

@@ -40,7 +40,7 @@ agents keep running.
 - **Notes beside the chats.** Each folder can keep todos, notes and agent
   guides. They are plain markdown files in the folder, so any editor and any
   agent can use them. Tick them off in the **Notes** tab, start a chat from a
-  todo, or save a reply to a note.
+  todo, or save a reply to a note. The web view has the todos too.
 - **Works anywhere.** Below 80 columns the layout switches to one pane at a
   time for phones. A web page on localhost can also be reached through
   Tailscale, or from any device on the same WiFi (`:web lan`).
