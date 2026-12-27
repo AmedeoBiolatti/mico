@@ -64,6 +64,17 @@ struct GitWorktree {
 // `git worktree list --porcelain`.
 std::vector<GitWorktree> parse_worktrees(std::string_view out);
 
+// Read off the disk, without asking git. The top of the work tree holding
+// `dir`: the nearest folder, `dir` or one above it, with a .git in it; empty
+// when there is none.
+std::string work_tree_top(const std::string& dir);
+// The main work tree of the repository work tree `top` belongs to: `top`
+// itself unless `git worktree add` made it.
+std::string main_work_tree(const std::string& top);
+// The git dir all the work trees of `top`'s repository share, where
+// info/exclude is. Empty when it cannot be told.
+std::string git_common_dir(const std::string& top);
+
 // A local branch.
 struct GitBranch {
   std::string name, head, upstream;
@@ -136,12 +147,8 @@ class GitIndex {
   // Read `dir` again soon: an agent there has just finished a turn.
   void refresh(const std::string& dir);
 
-  // The top of the work tree holding `dir`: the nearest folder, `dir` or one
-  // above it, with a .git in it. Empty when there is none. Found by looking,
-  // not by asking git, and remembered until refresh_all().
+  // work_tree_top() and main_work_tree(), remembered until refresh_all().
   const std::string& top_of(const std::string& dir);
-  // The main work tree of the repository work tree `top` belongs to: `top`
-  // itself unless `git worktree add` made it. Remembered until refresh_all().
   const std::string& main_of(const std::string& top);
   // The work trees in `dir` and one level further down, not looking inside
   // one once found, nor in hidden folders or node_modules. Read off this

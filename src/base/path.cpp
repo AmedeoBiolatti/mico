@@ -1,6 +1,7 @@
 #include "base/path.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -57,10 +58,13 @@ std::string state_dir() {
   return home_dir() + "/.local/state/mico";
 }
 
-bool write_file_atomic(const std::string& path, std::string_view data) {
+bool write_file_atomic(const std::string& path, std::string_view data, int mode) {
   const std::string tmp = path + ".tmp." + std::to_string(getpid());
   const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return false;
+  // Whatever the umask says; a filesystem without permissions refuses, which
+  // is no reason not to write.
+  if (mode != 0600) (void)!fchmod(fd, mode_t(mode));
   bool ok = true;
   for (size_t at = 0; ok && at < data.size();) {
     const ssize_t n = ::write(fd, data.data() + at, data.size() - at);

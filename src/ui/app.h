@@ -44,6 +44,12 @@ struct GitTabState {
   bool all_changes = false;  // Changes lists every repository's, not the focused one's
 };
 
+// The Notes tab's selection and what it hides, kept the same way.
+struct NotesTabState {
+  std::string sel;  // the selected row, by what it is of
+  bool hide_done = false;
+};
+
 // The Diff tab's choices, kept while its pane comes and goes.
 struct DiffSettings {
   int span = 1;          // last 7 days
@@ -179,6 +185,17 @@ class App {
   bool spawn_raw(std::vector<std::string> argv, const std::string& cwd);
   // A file:// link, opened in $VISUAL / $EDITOR at its #L line, in a pane.
   void open_in_editor(const std::string& url);
+  // The same for a file of a tab's own, at `line` (from 1): once the editor
+  // is done with, the screen goes back to that tab.
+  void edit_from_tab(const std::string& path, int line = 0);
+
+  // Asks for a todo to add to the notes kept in `home`, under `section`; and
+  // for the name of a new note there.
+  void ask_todo(const std::string& home, const std::optional<std::string>& section = std::nullopt);
+  void ask_note(const std::string& home);
+  // Adds it, and says where on the status line.
+  void add_todo(const std::string& home, const std::string& text,
+                const std::optional<std::string>& section = std::nullopt);
 
   // A directory that actually exists to run in. A tracked folder can be gone —
   // a disconnected network drive, a deleted checkout — and spawning there just
@@ -511,8 +528,19 @@ class App {
   // The terminal's focus as it reports it, when mico draws to it itself.
   bool term_focused_ = true, term_focus_known_ = false;
 
+  // An editor opened from a tab: where to go back to when it exits.
+  struct EditorVisit {
+    LiveSession* editor = nullptr;
+    size_t tab = 0;
+    LiveSession* live = nullptr;  // the chat that was selected, running
+    std::string path;             // or stored
+  };
+  std::optional<EditorVisit> visit_;
+  void end_editor_visit();
+
   DiffSettings diff_;
   GitTabState git_;
+  NotesTabState notes_;
   ChatOrder chat_order_;
   std::string search_request_;
   bool search_requested_ = false;
@@ -569,7 +597,7 @@ class App {
   struct Tab {
     std::string name;
   };
-  std::vector<Tab> tabs_{{"Sessions"}, {"Usage"}, {"Search"}, {"Tools"}, {"Diff"}, {"Git"}, {"Settings"}};
+  std::vector<Tab> tabs_{{"Sessions"}, {"Usage"}, {"Search"}, {"Tools"}, {"Diff"}, {"Git"}, {"Notes"}, {"Settings"}};
   size_t tab_ = 0;
   std::vector<Rect> tab_hit_;
   int tab_row_ = -1;

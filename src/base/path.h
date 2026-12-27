@@ -19,7 +19,8 @@ std::string config_dir();
 std::string state_dir();
 
 // Writes `data` to `path` whole or not at all: to a file beside it, renamed
-// over it, for the user alone. False when it could not be written.
-bool write_file_atomic(const std::string& path, std::string_view data);
+// over it, for the user alone unless `mode` says otherwise. False when it
+// could not be written.
+bool write_file_atomic(const std::string& path, std::string_view data, int mode = 0600);
 
 }  // namespace mico

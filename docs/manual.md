@@ -963,7 +963,8 @@ command.
 :fork  :resume   act on the selected chat
 :commit <hash>   the chat that made a commit
 :blame <file>:<line>   the chat that last changed a line
-:usage  :tools  :diff  :git  :sessions   switch tabs
+:todo [text]     add a todo to the selected folder
+:usage  :tools  :diff  :git  :notes  :sessions   switch tabs
 :density m|n|f   :select   :redraw   :rescan   :close
 :update [--check] install the latest release and reload; agents keep working
 :reset           reload an installed build; agents keep working
@@ -989,13 +990,14 @@ The Projects and Chats column is on the left on every tab; the tabs switch
 the rest of the screen — click one, or `[` / `]` to cycle, and the keys go to
 what the tab shows. `Sessions` is the working view; `Usage` adds up what the
 agents spent, `Search` searches chats, `Tools` shows where their time went,
-`Diff` what they changed in files, `Git` the repository and who works where.
+`Diff` what they changed in files, `Git` the repository and who works where,
+`Notes` the folder's todos, notes and agent guides.
 
 On `Sessions` the **All folders** row at the top of Projects lists the chats
 of every folder in Chats, newest first, each with its folder; opening one
 selects its folder.
 
-On `Usage`, `Search`, `Tools`, `Diff` and `Git` the column is the filter. Each list gains a
+On `Usage`, `Search`, `Tools`, `Diff`, `Git` and `Notes` the column is the filter. Each list gains a
 row at the top — **All folders** above the folders, **All chats** above the
 chats — and what is lit is what the tab covers:
 
@@ -1003,7 +1005,7 @@ chats — and what is lit is what the tab covers:
 |---|---|
 | All folders | every tracked folder |
 | a folder, All chats | that folder |
-| a folder, a chat | that one chat |
+| a folder, a chat | that one chat (on `Notes`, its folder) |
 
 Clicking a chat there only narrows the tab — nothing is opened or resumed for
 a look at its usage; `Enter` on it opens it in `Sessions`. `↑` from the first
@@ -1150,7 +1152,8 @@ such a change is committed, grouping by commit shows it, from git.
 
 ## Git
 
-mico reads git, never writes it: `status`, `show` and `blame`, each with
+mico reads git, never writes it (a line of `.git/info/exclude` aside, when it
+makes a `notes/` folder: see **Notes**): `status`, `show` and `blame`, each with
 `--no-optional-locks` so a look never takes the index lock from an agent
 that is committing, on a thread of their own so a slow repository never
 holds up a frame (`src/core/git.h`).
@@ -2165,6 +2168,72 @@ not `/doctor`.
 Question cards are not on it yet: they are laid out inside the chat's own
 rows, with notes and a Submit step, and remain their own code.
 
+## Notes
+
+A folder can keep todos, notes and guides for its agents beside its chats.
+They are plain markdown files in the folder itself, so they are there without
+mico too: any editor writes them and any agent reads them.
+
+| file | what it is |
+|---|---|
+| `notes/TODO.md` | what is left to do: `- [ ]` lines, under `##` headings if you like |
+| `notes/*.md` | notes, a file each (folders inside `notes/` too) |
+| `AGENTS.md` | the guide agents read by themselves, with `CLAUDE.md` and the markdown files either names |
+
+The **Notes** tab (`:notes`) lists them for the selected folder, with the file
+the selected row is from beside the list (below it, on a narrow pane):
+
+```
+ Notes  shop · 4 to do          space tick · enter open · n todo · w note · …
+ ───────────────────────────────────────────────────────────────────────────
+ Todo                                        │ notes/TODO.md
+  Now                                        │
+▌ ☐ Checkout fails when the basket is empty  │ Todo
+    ☑ Write a failing test                   │ Now
+  Later                                      │   ☐ Checkout fails when the
+  ☐ Dark mode                                │     basket is empty
+                                             │     ☑ Write a failing test
+ Notes                                       │ Later
+  pricing.md                        2d ago   │   ☐ Dark mode
+                                             │
+ Guides for agents                           │
+  AGENTS.md                         5d ago   │
+                                             │
+ shop › web 1                                │
+  ☐ Wire the search box                      │
+```
+
+| key | |
+|---|---|
+| `Space` · click on the box | tick a todo, or untick it |
+| `Enter` · second click | open the file in `$VISUAL`/`$EDITOR`, a todo at its line; the tab is back when the editor exits |
+| `n` | add a todo, to the section the selection is in |
+| `w` | write a new note: its name, then the editor |
+| `h` | hide what is done, or show it |
+| `a` | all folders, or this one |
+| `PgUp` · `PgDn` | scroll the file |
+
+`:todo <text>` adds a todo to the selected folder from any tab, after the last
+one of the list's first section. A folder also lists what is open in its
+sub-projects; with every folder in the filter, the tab lists what is open in
+each, and `Enter` on a folder's name goes to it.
+
+**Shared with agents.** The files are read again as they are shown, so what an
+agent writes is on screen within a second. mico reads a file again before each
+change and rewrites only the line it is about; if that line is no longer the
+one you were looking at, it changes nothing and says so. To let agents know,
+choose **point agents to these notes in AGENTS.md**: the tab shows the line,
+and `Enter` adds it (making the file when there is none). mico tells them in
+no other way.
+
+**Git.** When mico makes the `notes/` folder in a repository, it lists it in
+`.git/info/exclude`: the notes stay out of commits, on this machine only, with
+nothing to commit for it. To track them, delete that line. A `notes/` folder
+that is already there is left as git has it. Every linked work tree shows and
+changes the main one's notes, so there is one list, not one per branch. The
+`@` menu names the notes although git ignores them, by their whole path from a
+linked work tree.
+
 ## Layout
 
 ```
@@ -2183,6 +2252,7 @@ src/core/    fs.h        the little filesystem walking both agents need
              claude.cpp  codex.cpp  pi.cpp  store.cpp (project/session discovery)
              commands.h  what "/" offers per agent; claude's asked of claude
              files.h     what "@" can name in a folder
+             notes.h     a folder's TODO.md, notes and agent guides
 src/ui/      pane.h      the Pane interface: render / key / mouse / menu
              layout.h    split tree; places panes and hit-tests them
              picker.h    every list of choices: menus, palette, panels

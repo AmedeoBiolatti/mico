@@ -142,6 +142,7 @@ add_library(mico_core STATIC
   src/core/away.cpp
   src/core/answers.cpp
   src/core/git.cpp
+  src/core/notes.cpp
   src/core/procmem.cpp
   src/core/scope.cpp
   src/core/conversation.cpp
@@ -179,6 +180,7 @@ add_library(mico_tui STATIC
   src/views/markdown.cpp
   src/views/markdown_style.cpp
   src/views/file_preview.cpp
+  src/views/file_text.cpp
   src/views/code.cpp
   src/views/latex.cpp
   src/views/session_pane.cpp
@@ -194,6 +196,7 @@ add_library(mico_tui STATIC
   src/views/tools.cpp
   src/views/diff.cpp
   src/views/git_view.cpp
+  src/views/notes_view.cpp
   src/views/search.cpp
   src/views/completion.cpp
 )

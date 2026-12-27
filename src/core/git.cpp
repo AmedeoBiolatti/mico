@@ -109,6 +109,26 @@ std::string read_line(const std::string& path) {
   return trimmed(out.substr(0, out.find('\n')));
 }
 
+// The git dir shared by the work trees of `top`'s repository. A linked work
+// tree's .git is a file naming its own git dir, and that names the shared one
+// in `commondir`; a submodule's is a file too, but names no other.
+std::string common_dir(const std::string& top, bool* linked) {
+  struct stat st{};
+  if (stat((top + "/.git").c_str(), &st) != 0) return {};
+  if (S_ISDIR(st.st_mode)) return top + "/.git";
+  std::string gd = read_line(top + "/.git");
+  if (!gd.starts_with("gitdir: ")) return {};
+  gd = gd.substr(8);
+  if (!gd.starts_with('/')) gd = top + "/" + gd;
+  std::string common = read_line(gd + "/commondir");
+  if (common.empty()) return gd;
+  if (!common.starts_with('/')) common = gd + "/" + common;
+  char real[PATH_MAX];
+  if (!realpath(common.c_str(), real)) return {};
+  if (linked) *linked = true;
+  return real;
+}
+
 // The work trees in `dir` and in each folder in it, not inside one found.
 void scan_tops(const std::string& dir, int depth, std::vector<std::string>& out) {
   DIR* d = opendir(dir.c_str());
@@ -234,6 +254,20 @@ void parse_patch(std::string_view diff, const std::string& root, std::vector<Fil
     out.push_back(std::move(fc));
   }
 }
+
+std::string work_tree_top(const std::string& dir) {
+  for (std::string p = dir; !p.empty(); p = p == "/" ? std::string() : parent_of(p))
+    if (has_dot_git(p)) return p;
+  return {};
+}
+
+std::string main_work_tree(const std::string& top) {
+  bool linked = false;
+  const std::string common = common_dir(top, &linked);
+  return linked && common.ends_with("/.git") ? parent_of(common) : top;
+}
+
+std::string git_common_dir(const std::string& top) { return common_dir(top, nullptr); }
 
 std::vector<GitWorktree> parse_worktrees(std::string_view out) {
   std::vector<GitWorktree> v;
@@ -536,33 +570,13 @@ void GitIndex::refresh(const std::string& dir) {
 
 const std::string& GitIndex::top_of(const std::string& dir) {
   auto [it, fresh] = top_of_.try_emplace(dir);
-  if (fresh)
-    for (std::string p = dir; !p.empty(); p = p == "/" ? std::string() : parent_of(p))
-      if (has_dot_git(p)) {
-        it->second = p;
-        break;
-      }
+  if (fresh) it->second = work_tree_top(dir);
   return it->second;
 }
 
 const std::string& GitIndex::main_of(const std::string& top) {
-  auto [it, fresh] = main_of_.try_emplace(top, top);
-  if (!fresh) return it->second;
-  // A linked work tree's .git is a file naming its git dir, and that names
-  // the repository's own in `commondir`: the main work tree's .git.
-  struct stat st{};
-  if (stat((top + "/.git").c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return it->second;
-  std::string gd = read_line(top + "/.git");
-  if (!gd.starts_with("gitdir: ")) return it->second;
-  gd = gd.substr(8);
-  if (!gd.starts_with('/')) gd = top + "/" + gd;
-  std::string common = read_line(gd + "/commondir");
-  if (common.empty()) return it->second;  // a submodule's, which has none
-  if (!common.starts_with('/')) common = gd + "/" + common;
-  char real[PATH_MAX];
-  if (!realpath(common.c_str(), real)) return it->second;
-  common = real;
-  if (common.ends_with("/.git")) it->second = parent_of(common);
+  auto [it, fresh] = main_of_.try_emplace(top);
+  if (fresh) it->second = main_work_tree(top);
   return it->second;
 }
 
