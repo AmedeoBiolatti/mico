@@ -64,8 +64,9 @@
 //               preview: true when `data` is a smaller copy made for
 //               max_w by max_h; w, h: the original's size in pixels,
 //               when it is known
-//   diagram    {id, rows | error}  answers `diagram`: rows of [text, ink] runs,
-//               ink "t" text, "l" line, "b" box, "h" title
+//   diagram    {id, rows | error}  answers `diagram`: rows of [text, ink, cells?]
+//               runs, ink "t" text, "l" line, "b" box, "h" title. Non-ASCII
+//               text and titles include their width in terminal cells.
 //   math       {id, items: [{w, h, depth, data} | {error}]}  answers `math`, an item
 //               each: data is a base64 PNG as opaque as the ink, w by h
 //               pixels, the last `depth` rows below the text's baseline

@@ -425,9 +425,8 @@ void Client::image(const Picture& p, const Preview* made) {
   }
 }
 
-// A ```mermaid block drawn as the terminal draws it, for a page to show in
-// its monospace font: as wide as the page has room for, else wider, to be
-// scrolled sideways (a phone is narrower than most diagrams), else not at all.
+// Lay out a ```mermaid block on the terminal's grid. Try the page width
+// first, then a wider drawing the browser can scroll sideways.
 void Client::diagram(const std::string& id, std::string_view src, int cols) {
   constexpr size_t kMaxSource = 64u << 10;
   constexpr int kNarrowest = 20, kWidest = 160;
@@ -447,7 +446,16 @@ void Client::diagram(const std::string& id, std::string_view src, int cols) {
     w.key("rows").begin_array();
     for (const auto& row : rows) {
       w.begin_array();
-      for (const DiagramRun& run : row) w.begin_array().str(run.text).str(std::string_view(&run.ink, 1)).end_array();
+      for (const DiagramRun& run : row) {
+        w.begin_array().str(run.text).str(std::string_view(&run.ink, 1));
+        // A browser can't infer the cell count of wide or joined glyphs
+        // from the string length. Lines and boxes are one cell per symbol.
+        if (run.ink == 't' || run.ink == 'h') {
+          const int cells = text::str_width(run.text);
+          if (cells != int(run.text.size())) w.num(cells);
+        }
+        w.end_array();
+      }
       w.end_array();
     }
     w.end_array().end_object();
