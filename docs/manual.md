@@ -309,6 +309,14 @@ was.
 
 - **Sub-projects** are listed under their folder, each with its own chats and a
   **+** to start an agent in it, and the sub-projects nested in it inside it.
+- **Todos** of a folder ([Notes](#notes)) are on its screen on a phone, and a
+  line in the list on a desk, folded until you click it; a sub-project has its
+  own. Tick one, or write one in the box: the **+** of a section puts it there,
+  and a folder's **+** starts the list of a folder without one. The page changes
+  the same `notes/TODO.md`, a line at a time, and shows within about a second
+  what you, an editor or an agent changed in it. A tick is refused if that line
+  changed meanwhile. Only the folders and sub-projects mico lists can be
+  read or written this way.
 - **Minimal, Normal, Full** (beside the chat's title; in its **⋯** on a phone): minimal keeps the
   conversation and folds every run of steps to its line, normal opens short
   runs, full opens every step with its output and the thinking. The choice is
@@ -2228,6 +2236,9 @@ before that. mico keeps no link between the two; tick the todo when it is done.
 to the end of one of the folder's notes, or of a new one if you type a name.
 It goes in as the markdown the agent wrote, under a line saying which chat it
 is from and the day.
+
+**From a phone.** The [web view](#web-view) lists the todos too, to tick and
+to add to. The notes and guides are the terminal's alone for now.
 
 **Shared with agents.** The files are read again as they are shown, so what an
 agent writes is on screen within a second. mico reads a file again before each

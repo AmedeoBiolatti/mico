@@ -226,6 +226,43 @@ h2 {
   border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 5px 12px; font-size: 13px;
 }
 .newrow button:hover { border-color: var(--accent); color: var(--accent); }
+.newrow .add-todo { border-style: dashed; color: var(--dim); }
+
+/* A folder's todos: a line, and the list under it once it is unfolded. */
+.todos { margin: 0 0 4px 12px; }
+.todos .folder-toggle { width: 100%; font-size: 13px; }
+.folder .todos .chev { transform: none; }
+.folder .todos.open .chev, .todos.open .chev { transform: rotate(90deg); }
+.todo { display: flex; align-items: flex-start; gap: 10px; padding: 5px 8px; border-radius: 8px; cursor: pointer; }
+.todo:hover { background: color-mix(in srgb, var(--line) 55%, transparent); }
+.todo input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
+.todo .t { min-width: 0; overflow-wrap: anywhere; }
+.todo .t code { font: .92em var(--mono); }
+.todo .t a { color: var(--accent); }
+.todo.done .t { color: var(--faint); text-decoration: line-through; }
+.todo.in1 { padding-left: 26px; }
+.todo.in2 { padding-left: 44px; }
+.todo.in3 { padding-left: 62px; }
+.todo-section { display: flex; align-items: center; padding: 4px 0 0 8px; color: var(--dim); font-size: 12px; font-weight: 600; }
+.todo-section .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.todos .more { padding-left: 34px; }
+.todo-add { display: flex; gap: 8px; padding: 4px 8px 6px; }
+.todo-add input {
+  flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--surface); border-radius: 8px;
+  padding: 6px 10px; font-size: 13px;
+}
+.todo-add button {
+  border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 0 12px; font-size: 13px;
+}
+.todo-add button:hover { border-color: var(--accent); color: var(--accent); }
+@media (max-width: 859px) {
+  /* Rows to hit with a thumb; 16px stops iOS zooming the page on the box. */
+  .todos { margin-left: 0; }
+  .todo { padding-top: 10px; padding-bottom: 10px; font-size: 15px; }
+  .todo input { width: 20px; height: 20px; margin-top: 1px; }
+  .todo-add input { font-size: 16px; padding: 9px 12px; }
+  .todo-add button { min-height: 40px; }
+}
 .more {
   background: none; border: 0; color: var(--accent); padding: 6px 8px 6px 30px; font-size: 13px; text-align: left; width: 100%;
 }
