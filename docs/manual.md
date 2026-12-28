@@ -405,6 +405,23 @@ was.
   same goes for a connection lost and found again, as a phone's is each time it
   sleeps. The page's script and styles are kept by the browser too, which asks
   only whether they changed (an `ETag`).
+- **A bad connection** does not lose what you send. A message leaves the box at
+  once and stays under the chat until mico says its agent has it; if the
+  connection drops first, it goes again when it is back, up to six times within
+  ten minutes, several in the order you wrote them. The agent gets it once even
+  when only the answer was lost: each message has an id, and the daemon knows
+  the ones an agent has had (not across an update of the daemon). It waits, too,
+  while the agent has a permission dialog up. After that it says why it was not
+  sent and offers **Try again** and **Edit**. Unsent messages are kept in the
+  browser's storage, so a phone that drops the page does not lose them; of
+  pictures too large for that, only the text is.
+  - The page tries again after half a second, then less and less often: every
+    10 seconds at most, 30 in the background; and at once when you come back to
+    it or the phone finds a network. It asks a quiet connection for an answer
+    every half a minute or so, and gives a slow one more time.
+  - In the background it does the same for as long as the browser lets it run. A
+    **locked phone** soon stops it: an iPhone within seconds, Android within
+    minutes. No page can go on from there; it catches up when you unlock.
 - **What a transcript says is never markup.** The page builds nodes with
   `createElement` and `textContent`; a message containing `<img onerror>`,
   `<script>` or a `javascript:` link shows them as text, and only http, https

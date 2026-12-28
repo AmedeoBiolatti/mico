@@ -25,7 +25,9 @@
 // the daemon sends {"type":"challenge","nonce":hex}, and the client answers
 // {"type":"auth","proof":hex} with web_auth_proof(token, nonce); nothing else
 // is read or sent until it has. The page always does this, so the token never
-// leaves the browser. `:web lan` listens on every address and answers to this
+// leaves the browser. The answer may also name the page, {"client":string}: a
+// phone that lost its network never closes the socket it had, so the next one
+// of that name takes its place rather than one more of kMaxConns. `:web lan` listens on every address and answers to this
 // machine's own: what the page shows still crosses the network in the clear.
 namespace mico {
 

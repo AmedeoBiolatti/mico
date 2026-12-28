@@ -1,7 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -168,6 +171,17 @@ class LiveSession {
   // `first`, when given, goes before the message and is given time to land:
   // an Esc that closes a panel which would otherwise take the typing.
   bool send_parts(const std::vector<MessagePart>& parts, std::string_view first = {});
+  // The ids clients gave the messages it has taken, the latest of them: one
+  // whose answer was lost on the way is sent again, and must not be typed
+  // twice. Not handed to an updated daemon.
+  bool took(std::string_view id) const {
+    return !id.empty() && std::find(taken_ids_.begin(), taken_ids_.end(), id) != taken_ids_.end();
+  }
+  void take(std::string id) {
+    if (id.empty()) return;
+    if (taken_ids_.size() >= 64) taken_ids_.pop_front();
+    taken_ids_.push_back(std::move(id));
+  }
   // What was sent before the agent's transcript was found, oldest first: omp
   // and pi write theirs only once the first reply is complete, so until then
   // the chat has nothing else to show of the conversation. Cleared when the
@@ -332,6 +346,7 @@ class LiveSession {
   std::vector<std::vector<MessagePart>> queue_;
   bool queue_waiting_ = false;  // the last one sent has not visibly started a turn yet
   std::vector<std::string> sent_unlinked_;
+  std::deque<std::string> taken_ids_;
   uint64_t queue_gen_ = 0;
   int64_t queue_sent_ms_ = 0;
   std::vector<Step> msg_steps_;

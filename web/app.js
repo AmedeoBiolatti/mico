@@ -47,6 +47,11 @@ const st = {
   rid: 0,
   pending: new Map(),  // rid -> what to do with the result
   backoff: 500,
+  patience: 10000,      // ms given to an attempt to connect: more on a slow link
+  began: 0,             // when the last attempt did
+  heard: 0,             // when the daemon last said anything
+  run: "",              // the daemon process the agents' keys are from
+  listed: false,        // the agents listed on this connection
   filter: "",
   collapsed: new Set(store.get("collapsed", [])),
   showAll: new Set(),   // folders listed in full
@@ -104,8 +109,12 @@ function taskNote(a) {
 
 // ------------------------------------------------------------------ connection
 
-const CONNECTION_TIMEOUT = 10000;
-const REPLY_TIMEOUT = 4000;  // for an answer on a connection that was up
+const CONNECTION_TIMEOUT = 10000;  // for the listing to come, at the least (st.patience)
+const LONGEST_TIMEOUT = 40000;
+const QUIET = 25000;  // after this long without a word from the daemon, it is asked for one
+// The page's name to the daemon: a socket this page lost is let go when the
+// next one opens, rather than kept beside it.
+const pageId = randomId();
 let connectionTimer = 0;
 let retryTimer = 0;
 let connected = false;
@@ -126,12 +135,16 @@ function connect() {
   // they could connect with.
   const ws = new WebSocket(`${scheme}://${location.host}/ws`, ["mico"]);
   st.ws = ws;
-  connectionTimer = setTimeout(() => disconnected(ws), CONNECTION_TIMEOUT);
+  st.began = st.heard = Date.now();
+  expectWord(ws, st.patience);
   ws.onmessage = (e) => {
     if (st.ws !== ws) return;
+    st.heard = Date.now();
+    // Slow, but it is coming.
+    if (connectionTimer) expectWord(ws, connected ? replyTimeout() : st.patience);
     const m = JSON.parse(e.data);
     if (m.type === "challenge") {
-      ws.send(JSON.stringify({ type: "auth", proof: hmacSha256(token, "mico-auth " + m.nonce) }));
+      ws.send(JSON.stringify({ type: "auth", proof: hmacSha256(token, "mico-auth " + m.nonce), client: pageId }));
       return;
     }
     if (m.type === "pong" && connected) {
@@ -145,11 +158,28 @@ function connect() {
   ws.onclose = (e) => disconnected(ws, e.code);
 }
 
+// Gives the connection up unless something comes within `ms`. A message still
+// going out holds the reply back: a picture on a slow link takes a while.
+function expectWord(ws, ms) {
+  clearTimeout(connectionTimer);
+  const unsent = ws.bufferedAmount;
+  connectionTimer = setTimeout(() => {
+    if (ws.bufferedAmount < unsent) return expectWord(ws, ms);
+    if (!connected) st.patience = Math.min(st.patience * 2, LONGEST_TIMEOUT);
+    disconnected(ws);
+  }, ms);
+}
+
+// For an answer on a connection that was up.
+function replyTimeout() { return st.patience * 0.4; }
+
 function disconnected(ws, code) {
   if (st.ws !== ws) return;
   st.ws = null;
+  st.listed = false;
   clearTimeout(connectionTimer);
   connectionTimer = 0;
+  if (st.pending.size) toast("The connection dropped before mico answered: check that it went through.", true);
   st.pending.clear();
   todos.asked.clear();
   todos.ticking.clear();
@@ -160,25 +190,36 @@ function disconnected(ws, code) {
     return;
   }
   setConn(false, "Disconnected from mico. Reconnecting…");
+  outboxLost(code);
   retryTimer = setTimeout(connect, st.backoff);
-  st.backoff = Math.min(st.backoff * 2, CONNECTION_TIMEOUT);
+  // A page nobody looks at tries on, less often.
+  st.backoff = Math.min(st.backoff * 2, document.hidden ? 30000 : 10000);
 }
 
+// A socket can look open long after the network under it went. It is asked
+// for a word when it has been quiet, on screen or not: a page in the
+// background stays up to date for as long as the browser lets it run.
 function checkConnection() {
-  if (document.hidden || needsLink) return;
+  if (needsLink || !connected || connectionTimer || Date.now() - st.heard < QUIET) return;
+  if (send({ type: "ping" })) expectWord(st.ws, st.patience);
+}
+
+// Back on screen, awake, or on another network: what was under way before may
+// never end, and there is no waiting for the next try.
+function comeBack() {
+  if (needsLink) return;
+  st.backoff = 500;
+  if (st.ws && !connected && Date.now() - st.heard > replyTimeout()) disconnected(st.ws);
   if (!st.ws) return connect();
-  // A phone can return with a socket that still looks open. Check for a
-  // reply from the daemon before trusting it to keep delivering updates.
-  if (!connectionTimer && send({ type: "ping" })) {
-    const ws = st.ws;
-    connectionTimer = setTimeout(() => disconnected(ws), REPLY_TIMEOUT);
-  }
+  if (!connectionTimer && send({ type: "ping" })) expectWord(st.ws, replyTimeout());
 }
 
 function opened() {
   clearTimeout(connectionTimer);
   connectionTimer = 0;
   st.backoff = 500;
+  // A link this slow to open is as slow the next time.
+  st.patience = Math.min(Math.max(2 * (Date.now() - st.began), CONNECTION_TIMEOUT), LONGEST_TIMEOUT);
   setConn(true);
   followTodos();
   if (st.chat && st.chat.path) {
@@ -189,6 +230,12 @@ function opened() {
   // Diagrams asked for while the connection was down, or lost with it.
   for (const w of st.diagramWait.values()) send(w.msg);
   for (const a of st.mathAsks.values()) send(a.msg);
+  flushOutbox();
+}
+
+// Not crypto.randomUUID, which plain http from another machine does not get.
+function randomId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
 // SHA-256 and HMAC (RFC 2104) over the bytes of strings, as hex. Here rather
@@ -287,14 +334,24 @@ function toast(text, bad) {
 
 function receive(m) {
   switch (m.type) {
-    case "hello": st.adapters = m.adapters || []; break;
+    case "hello":
+      st.adapters = m.adapters || [];
+      // Another daemon process gives its agents other keys: the open chat is
+      // found by its transcript, never by a key that may now be another's.
+      if (st.run && st.run !== m.run) {
+        st.openKey = null;
+        if (st.chat && st.chat.key) { st.chat.key = null; st.chat.rekey = true; }
+      }
+      st.run = m.run || "";
+      break;
     case "folders": st.folders = m.folders; renderSide(); renderHead(); break;
-    case "agents": st.agents = m.agents; agentsChanged(); break;
+    case "agents": st.agents = m.agents; st.listed = true; agentsChanged(); flushOutbox(); break;
     case "chat": if (st.chat && m.path === st.chat.path) addEvents(m); break;
     case "chat_state": if (st.chat && m.path === st.chat.path) applyState(m); break;
     case "todos": gotTodos(m); break;
     case "work_state": if (st.chat && m.path === st.chat.path) applyWork(m); break;
     case "result": {
+      if (outboxAnswered(m)) break;
       const then = st.pending.get(m.rid);
       st.pending.delete(m.rid);
       todoSettled(m.rid, m.ok);
@@ -454,6 +511,7 @@ function agentsChanged() {
     const a = st.agents.find((x) => x.key === st.openKey);
     if (a) { st.openKey = null; openAgent(a); }
   }
+  if (st.chat && st.chat.rekey && liveAgent()) { st.chat.key = liveAgent().key; st.chat.rekey = false; }
   // Follow the first transcript, and a replacement when /clear or /new
   // starts another chat in the same running agent.
   if (st.chat && st.chat.key) {
@@ -1472,6 +1530,7 @@ function renderHead() {
   if (a && wasHidden && !st.chat.path && !coarse.matches) $("prompt-text").focus();
   renderSend();
   renderHint(a);
+  renderOutbox();
   renderActivity(a);
   setTitle();
 }
@@ -3395,6 +3454,7 @@ function addEvents(m) {
     }
     applyView(frag);
     list.append(frag);
+    if (m.events.some((ev) => ev.k === "user" || ev.k === "queue_add")) outboxShown();
     if (m.where === "tail" || wasBottom) { scrollToBottom(); st.atBottom = true; }
     else if (visible) { st.unread += visible; showLatest(); }
   }
@@ -3508,22 +3568,248 @@ $("prompt").onsubmit = (e) => {
   const sent = st.attached;
   if (!a || (!text && !sent.length)) return;
   if (sent.some((p) => p.busy)) { toast("Still preparing an image…"); return; }
-  $("send").disabled = true;
-  const msg = { type: "send", key: a.key, text };
-  if (sent.length) msg.images = sent.map((p) => p.data);
-  command(msg, () => {
-    $("prompt-text").value = "";
-    st.drafts.delete(chatId());
-    if (st.attached === sent) st.attached = [];
-    for (const p of sent) URL.revokeObjectURL(p.url);
-    renderTray();
-    sizePrompt();
-    st.atBottom = true;
-    scrollToBottom();
-  });
-  // A refused message leaves the text where it was.
-  setTimeout(sizePrompt, 600);
+  if (needsLink) { toast("This link no longer connects to mico.", true); return; }
+  $("prompt-text").value = "";
+  st.drafts.delete(chatId());
+  st.attached = [];
+  for (const p of sent) URL.revokeObjectURL(p.url);
+  renderTray();
+  sizePrompt();
+  st.atBottom = true;
+  sendMessage(a, text, sent.map((p) => p.data));
+  scrollToBottom();
 };
+
+// -------------------------------------------------------------------- outbox
+
+// A message stays here, under the chat, until mico says its agent has it. On a
+// bad connection the message or the answer to it gets lost: it goes again when
+// the connection is back, under the same id, which the daemon knows it by if
+// it did arrive (api/client.h), so the agent never gets it twice. After a few
+// tries, or too long a wait, it stops and asks: what was right to say then may
+// not be now. A copy is in the browser's storage, for a phone that drops the
+// page meanwhile.
+const SEND_TRIES = 6;
+const SEND_FOR = 10 * 60 * 1000;
+const KEEP_FAILED = 7 * 24 * 3600 * 1000;
+const OUT = "mico.out.";
+// {id, text, images, at, title; key, run, agent, session, path: whom it is for;
+//  state: wait | going | sent | failed, tries, next: not before, why, rid;
+//  unsure: it went out, and whether it arrived was never heard}
+const outbox = { list: [], timer: 0, sig: "" };
+
+function keepMessage(m) {
+  const { rid, next, ...copy } = m;
+  try { localStorage.setItem(OUT + m.id, JSON.stringify(copy)); } catch (_) {
+    // Pictures can be more than a browser stores: the text at least.
+    try { localStorage.setItem(OUT + m.id, JSON.stringify({ ...copy, images: [], lost: m.images.length })); } catch (_) { /* private mode */ }
+  }
+}
+
+function dropMessage(m) {
+  outbox.list = outbox.list.filter((o) => o !== m);
+  try { localStorage.removeItem(OUT + m.id); } catch (_) { /* private mode */ }
+}
+
+// What an earlier visit left unsent.
+function loadOutbox() {
+  let keys = [];
+  try { keys = Object.keys(localStorage).filter((k) => k.startsWith(OUT)); } catch (_) { /* private mode */ }
+  for (const k of keys) {
+    try {
+      const m = JSON.parse(localStorage.getItem(k));
+      if (!(Date.now() - m.at < KEEP_FAILED)) { localStorage.removeItem(k); continue; }
+      m.next = 0;
+      if (m.state === "going") { m.state = "wait"; m.unsure = true; }
+      if (m.lost) { m.state = "failed"; m.why = `attach its ${m.lost === 1 ? "picture" : m.lost + " pictures"} again.`; }
+      outbox.list.push(m);
+    } catch (_) { /* not one of ours */ }
+  }
+  outbox.list.sort((a, b) => a.at - b.at);
+}
+
+// Its agent, among those listed. A key is good only for the daemon process
+// that gave it; a session's id is good for ever.
+function targetOf(m) {
+  return st.agents.find((a) => (m.run === st.run ? a.key === m.key : !!m.session && a.session_id === m.session));
+}
+
+function sendMessage(a, text, images) {
+  const m = { id: randomId(), text, images, at: Date.now(), title: a.title || a.agent, tries: 0, next: 0, state: "wait", why: "" };
+  aimMessage(m, a);
+  outbox.list.push(m);
+  keepMessage(m);
+  flushOutbox();
+}
+
+function aimMessage(m, a) {
+  Object.assign(m, { key: a.key, run: st.run, agent: a.agent, session: a.session_id || "", path: a.transcript || "" });
+}
+
+// Sends what can go now: to each agent one at a time, in the order written.
+function flushOutbox() {
+  clearTimeout(outbox.timer);
+  const now = Date.now(), ahead = new Set();
+  let wake = Infinity;
+  for (const m of [...outbox.list]) {
+    if (m.state !== "wait" && m.state !== "going") continue;
+    const a = connected && st.listed ? targetOf(m) : null;
+    const whom = a ? a.key : `${m.run} ${m.key}`;
+    if (m.state === "going" || ahead.has(whom)) { ahead.add(whom); continue; }
+    if (now - m.at > SEND_FOR) { failMessage(m, m.why || (m.hold ? "its agent was not free to take it." : "mico could not be reached.")); continue; }
+    wake = Math.min(wake, m.at + SEND_FOR + 1000);
+    ahead.add(whom);
+    m.hold = "";
+    if (!connected || !st.listed) continue;
+    if (!a || (a.status === "exited" && !a.sleeping)) { ahead.delete(whom); failMessage(m, "its agent is not running."); continue; }
+    // A new agent gets its session, then its transcript, a little later.
+    if (m.session !== a.session_id || m.path !== a.transcript || m.run !== st.run) { aimMessage(m, a); keepMessage(m); }
+    if (a.status === "exited") { m.hold = "Waiting for its agent to wake…"; continue; }
+    // Typed now, it would go into the dialog.
+    if (a.permission) { m.hold = "Waiting for your answer to the agent first."; continue; }
+    if (m.next > now) { wake = Math.min(wake, m.next); continue; }
+    const msg = { type: "send", rid: String(++st.rid), key: a.key, id: m.id, text: m.text };
+    if (m.images.length) msg.images = m.images;
+    if (!send(msg)) continue;
+    m.rid = msg.rid;
+    m.state = "going";
+    m.tries++;
+    keepMessage(m);
+  }
+  if (wake < Infinity) outbox.timer = setTimeout(flushOutbox, Math.max(wake - now, 100));
+  renderOutbox();
+}
+
+function failMessage(m, why) {
+  m.state = "failed";
+  m.why = why;
+  keepMessage(m);
+  if (!inOpenChat(m)) toast(`${m.title}: ${outboxNote(m)}`, true);
+}
+
+// The answer to a message sent; false when it answers something else.
+function outboxAnswered(r) {
+  const m = outbox.list.find((o) => o.state === "going" && o.rid === r.rid);
+  if (!m) return false;
+  m.unsure = false;
+  if (r.ok) {
+    dropMessage(m);
+    // Shown until the transcript has it, a moment later.
+    if (inOpenChat(m)) {
+      m.state = "sent";
+      outbox.list.push(m);
+      setTimeout(() => { dropMessage(m); renderOutbox(); }, 4000);
+    }
+  } else if (r.retry && m.tries < SEND_TRIES) {
+    m.state = "wait";
+    m.why = r.error || "";
+    m.next = Date.now() + 1000 * 2 ** (m.tries - 1);
+  } else {
+    failMessage(m, r.error || "that did not work");
+  }
+  flushOutbox();
+  return true;
+}
+
+function outboxShown() {
+  outbox.list = outbox.list.filter((m) => m.state !== "sent");
+  renderOutbox();
+}
+
+// The connection went with messages under way: each may have arrived or not.
+function outboxLost(code) {
+  for (const m of outbox.list) {
+    if (m.state !== "going") continue;
+    m.state = "wait";
+    m.unsure = code !== 1009;
+    if (code === 1009) failMessage(m, "it is too large.");
+    else if (m.tries >= SEND_TRIES) failMessage(m, "the connection keeps dropping.");
+  }
+  flushOutbox();
+}
+
+function inOpenChat(m) {
+  if (!st.chat) return false;
+  const a = liveAgent();
+  return (!!m.path && m.path === st.chat.path) || (!!a && targetOf(m) === a);
+}
+
+function outboxNote(m) {
+  if (m.state === "going") return m.tries > 1 ? "Sending again…" : "Sending…";
+  if (m.state === "failed") return `${m.unsure ? "It may not have arrived" : "Not sent"}: ${m.why}`;
+  if (m.state === "sent") return "";
+  if (!connected) return m.tries ? "The connection dropped. It goes again when it is back." : "Goes when the connection is back.";
+  return m.hold || (m.why ? `Trying again: ${m.why}` : "Waiting…");
+}
+
+function renderOutbox() {
+  const box = $("outbox"), a = liveAgent();
+  const mine = outbox.list.filter(inOpenChat);
+  const editable = !!a && !a.permission;
+  const sig = JSON.stringify([mine.map((m) => [m.id, m.state, outboxNote(m)]), editable]);
+  if (sig === outbox.sig) return;
+  outbox.sig = sig;
+  box.replaceChildren(...mine.map((m) => {
+    const n = el("div", `ev user unsent ${m.state}`);
+    const bubble = el("div", "bubble", m.text);
+    if (m.images.length) {
+      const row = el("div", "out-pics");
+      for (const data of m.images) {
+        const img = el("img");
+        img.src = "data:image/png;base64," + data;  // the browser goes by the bytes
+        img.alt = "Attached image";
+        row.append(img);
+      }
+      bubble.append(row);
+    }
+    n.append(bubble);
+    const foot = el("div", "out-foot");
+    foot.append(el("span", "out-note", outboxNote(m)));
+    const button = (label, run) => {
+      const b = el("button", "", label);
+      b.type = "button";
+      b.onclick = run;
+      foot.append(b);
+    };
+    if (m.state === "failed" && !m.lost) button("Try again", () => retryMessage(m));
+    // Not once it has gone out and may have arrived, until it is given up.
+    if (editable && (m.state === "failed" || (m.state === "wait" && !m.tries))) button("Edit", () => takeBack(m));
+    else if (m.state === "failed") button("Discard", () => { dropMessage(m); renderOutbox(); });
+    n.append(foot);
+    return n;
+  }));
+  if (st.atBottom) scrollToBottom();
+}
+
+function retryMessage(m) {
+  const a = liveAgent();
+  if (a && targetOf(m) !== a) aimMessage(m, a);
+  // Under the id it had: if it did arrive, it is not typed twice.
+  Object.assign(m, { state: "wait", at: Date.now(), tries: 0, next: 0, why: "" });
+  keepMessage(m);
+  if (!st.ws) comeBack();
+  flushOutbox();
+}
+
+// Back into the message box, before anything typed there since.
+function takeBack(m) {
+  dropMessage(m);
+  const t = $("prompt-text");
+  t.value = [m.text, t.value].filter((s) => s.trim()).join("\n\n");
+  const pics = m.images.map((data) => ({ url: "data:image/png;base64," + data, data, busy: false }));
+  st.attached = [...pics, ...st.attached].slice(0, MAX_IMAGES);
+  renderTray();
+  sizePrompt();
+  renderOutbox();
+  t.focus();
+}
+
+// Sent, or given up, from another tab.
+window.addEventListener("storage", (e) => {
+  if (!e.key || !e.key.startsWith(OUT) || e.newValue !== null) return;
+  outbox.list = outbox.list.filter((m) => OUT + m.id !== e.key || m.state === "going");
+  renderOutbox();
+});
 
 // ------------------------------------------------------------ attached images
 
@@ -3703,11 +3989,13 @@ if (window.visualViewport) {
 narrow.addEventListener("change", () => { renderSide(); renderHead(); });
 
 setInterval(renderSide, 60000);  // "3m" moves on its own
-setInterval(checkConnection, 25000);
-document.addEventListener("visibilitychange", checkConnection);
-window.addEventListener("online", checkConnection);
-window.addEventListener("pageshow", (e) => { if (e.persisted) checkConnection(); });
+setInterval(checkConnection, 10000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) comeBack(); });
+document.addEventListener("resume", comeBack);  // a page the browser had frozen
+window.addEventListener("online", comeBack);
+window.addEventListener("pageshow", (e) => { if (e.persisted) comeBack(); });
 window.addEventListener("hashchange", () => {
   if ((new URLSearchParams(location.hash.slice(1)).get("token") || "") !== token) location.reload();
 });
+loadOutbox();
 connect();

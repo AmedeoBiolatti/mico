@@ -18,8 +18,11 @@
 // feeds receive() and sends what poll() returns, one JSON object each.
 //
 // Server to client:
-//   hello      {protocol, adapters: [{id, name,                first, once
+//   hello      {protocol, run, adapters: [{id, name,           first, once
 //               chips: [{key, label}]}]}
+//               run: this daemon process, so that a client back after a
+//               while knows whether the keys it holds still name the same
+//               agents: they are given out anew by each
 //               chips: the state fields the agent reports (model,
 //               effort…), there before its first turn has said any
 //   pong                                                     answers ping
@@ -52,7 +55,9 @@
 //               rest is on its way
 //   chat_state {path, state: {key: value}, waiting: [id],      when it changed
 //               optional: [id], running: [id], held: [text]}
-//   result     {rid, ok, error?, key?}                         answers a command
+//   result     {rid, ok, error?, key?, retry?: true}           answers a command
+//               retry: refused only for now (the agent is still taking the
+//               last message, or has not started), so worth sending again
 //   chip_choices {rid, key, field, title, choices: [{label,     answers
 //               detail?, hint?, id, checked}]}                 chip_choices
 //               the values a client can set the field to; empty when
@@ -120,9 +125,13 @@
 //   archive {rid, agent, id, on}       put a chat away (on) or bring it back.
 //                                      Archiving stops the chat's agent when
 //                                      it is idle; mid-turn it is refused
-//   send   {rid, key, text, images?}   a message to a running agent; images:
-//                                      base64 PNG, JPEG, GIF or WebP, at most
-//                                      kMaxImages, attached ahead of the text
+//   send   {rid, key, text, images?,   a message to a running agent; images:
+//           id?}                       base64 PNG, JPEG, GIF or WebP, at most
+//                                      kMaxImages, attached ahead of the text.
+//                                      id: the client's own name for the message.
+//                                      One the agent already has is answered ok
+//                                      and not sent again, so a client that lost
+//                                      the answer can repeat it
 //   answer_permission {rid, key, index, note?}
 //                                      choice `index` of the dialog the agent
 //                                      shows; `note` goes where it has room
@@ -256,7 +265,7 @@ class Client {
   void rename(std::string_view rid, const std::string& agent, const std::string& id, const std::string& title);
   void archive(std::string_view rid, const std::string& agent, const std::string& id, bool on);
   void send(std::string_view rid, uint64_t key, const std::string& text,
-            const std::vector<std::string_view>& images);
+            const std::vector<std::string_view>& images, const std::string& id);
   void answer_permission(std::string_view rid, uint64_t key, int index, const std::string& note);
   void answer_question(std::string_view rid, uint64_t key, const std::string& tool, std::string_view chosen);
   void interrupt(std::string_view rid, uint64_t key);
@@ -265,7 +274,7 @@ class Client {
   // What a running agent's chips show: its open chat's state, else the fields
   // its adapter declares before the first turn.
   SessionState state_of(const LiveSession& s) const;
-  void result(std::string_view rid, bool ok, std::string_view error = {}, uint64_t key = 0);
+  void result(std::string_view rid, bool ok, std::string_view error = {}, uint64_t key = 0, bool retry = false);
   void error(std::string_view message);
 
   // The adapter a chat at `path` is read with, or null when the path is no
