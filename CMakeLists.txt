@@ -311,6 +311,8 @@ if(Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/web_answers.py $<TARGET_FILE:mico>)
   add_test(NAME web-ui
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/web_ui.py $<TARGET_FILE:mico>)
+  add_test(NAME web-offline
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/web_offline.py $<TARGET_FILE:mico>)
   add_test(NAME work-btw
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/work_btw.py $<TARGET_FILE:mico>)
   add_test(NAME daemon-reset

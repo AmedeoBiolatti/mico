@@ -1,5 +1,7 @@
 #include "api/client.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -83,6 +85,15 @@ bool remote_choice(const ChipChoice& c) {
 int64_t now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// This daemon process, for `hello`. One updated in place keeps its pid but
+// gives its agents new keys, so the time it began is part of the name.
+const std::string& run_name() {
+  static const std::string name =
+      std::to_string(getpid()) + "-" +
+      std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+  return name;
 }
 
 // How often the todos a client follows are read again, for what others wrote.
@@ -189,7 +200,7 @@ void Client::receive(std::string_view message) {
   if (type == "stop") return stop(rid, key);
   if (type == "rename") return rename(rid, agent, id, title);
   if (type == "archive") return archive(rid, agent, id, on);
-  if (type == "send") return send(rid, key, text, images);
+  if (type == "send") return send(rid, key, text, images, id);
   if (type == "answer_permission") return answer_permission(rid, key, index, note);
   if (type == "answer") return answer_question(rid, key, tool, chosen);
   if (type == "interrupt") return interrupt(rid, key);
@@ -215,7 +226,7 @@ void Client::poll(std::vector<std::string>& out) {
     hello_ = true;
     std::string m;
     jw::Writer w(m);
-    w.begin_object().field("type", "hello").field("protocol", kProtocol);
+    w.begin_object().field("type", "hello").field("protocol", kProtocol).field("run", run_name());
     // The agents a client can start, as menus name them.
     w.key("adapters").begin_array();
     for (const Adapter* a : all_adapters()) {
@@ -893,13 +904,14 @@ void Client::archive(std::string_view rid, const std::string& agent, const std::
 }
 
 void Client::send(std::string_view rid, uint64_t key, const std::string& text,
-                  const std::vector<std::string_view>& images) {
+                  const std::vector<std::string_view>& images, const std::string& id) {
   LiveSession* s = session(key);
+  if (s && s->took(id)) return result(rid, true, {}, key);
   if (!s || s->exited()) return result(rid, false, "no running agent " + std::to_string(key));
-  if (s->launch_held()) return result(rid, false, "Waiting for RAM before launching this agent");
+  if (s->launch_held()) return result(rid, false, "Waiting for RAM before launching this agent", 0, true);
   if (text.empty() && images.empty()) return result(rid, false, "nothing to send");
   if (images.size() > kMaxImages) return result(rid, false, "at most " + std::to_string(kMaxImages) + " images a message");
-  if (s->message_sending()) return result(rid, false, "the agent is not ready");
+  if (s->message_sending()) return result(rid, false, "the agent is not ready", 0, true);
   // Each picture is saved where a pasted one is, and goes to the agent the way
   // the terminal sends one: its path pasted on its own, ahead of the text.
   std::vector<MessagePart> parts;
@@ -913,7 +925,8 @@ void Client::send(std::string_view rid, uint64_t key, const std::string& text,
   if (!text.empty()) parts.push_back(MessagePart{false, text});
   BtwPanel panel;
   const bool side = s->driver().side_panel(s->vt(), panel);
-  if (!s->send_parts(parts, side ? "\x1b" : "")) return result(rid, false, "the agent is not ready");
+  if (!s->send_parts(parts, side ? "\x1b" : "")) return result(rid, false, "the agent is not ready", 0, true);
+  s->take(id);
   result(rid, true, {}, key);
 }
 
@@ -1055,12 +1068,13 @@ void Client::set_chip(std::string_view rid, uint64_t key, const std::string& fie
   result(rid, true, {}, key);
 }
 
-void Client::result(std::string_view rid, bool ok, std::string_view error, uint64_t key) {
+void Client::result(std::string_view rid, bool ok, std::string_view error, uint64_t key, bool retry) {
   std::string m;
   jw::Writer w(m);
   w.begin_object().field("type", "result").field("rid", rid).field("ok", ok);
   if (!error.empty()) w.field("error", error);
   if (key) w.field("key", key);
+  if (retry) w.field("retry", true);
   w.end_object();
   queued_.push_back(std::move(m));
 }

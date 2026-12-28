@@ -287,6 +287,7 @@ struct WebServer::Conn {
   std::string host;      // the Host it asked for, once read
   std::string token;     // the one it was let in with; another made since lets it go
   std::string nonce;     // the challenge it has yet to answer
+  std::string client;    // the page it said it is, if it did
   std::string message;   // a fragmented message, so far
   bool deflate = false;     // permessage-deflate was agreed
   std::string etag;         // of the page's file being answered with
@@ -670,10 +671,11 @@ void WebServer::read_ws(Conn& c) {
 // The answer to the challenge, and the first message read: the right proof
 // lets the client in, anything else closes the socket.
 void WebServer::authenticate(Conn& c, std::string_view message) {
-  std::string type, proof;
+  std::string type, proof, client;
   js::scan_object(message, [&](std::string_view k, const js::Value& v) {
     if (k == "type" && v.literal()) type = v.body();
     else if (k == "proof" && v.literal()) proof = v.body();
+    else if (k == "client" && v.literal()) client = v.body();
     return true;
   });
   const std::string token = web_token();
@@ -685,6 +687,10 @@ void WebServer::authenticate(Conn& c, std::string_view message) {
     return;
   }
   c.nonce.clear();
+  if (!client.empty())
+    for (auto& old : conns_)
+      if (old.get() != &c && old->client == client) old->dead = true;
+  c.client = std::move(client);
   admit(c, token);
   MLOG("web: a browser connected%s", lan_host(c.host) ? " from the local network" : "");
 }
