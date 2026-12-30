@@ -181,7 +181,7 @@ void Client::receive(std::string_view message) {
   });
   if (!object) return error("a message is a JSON object");
   if (type == "ping") {
-    queued_.emplace_back(R"({"type":"pong"})");
+    emit(queued_, R"({"type":"pong"})");
     return;
   }
   if (type == "open") return open_chat(path);
@@ -238,7 +238,7 @@ void Client::poll(std::vector<std::string>& out) {
       w.end_array().end_object();
     }
     w.end_array().end_object();
-    out.push_back(std::move(m));
+    emit(out, std::move(m));
   }
   if (ws_.store().version() != store_seen_) send_folders(out);
   std::erase_if(pending_choices_, [&](const auto& entry) {
@@ -372,7 +372,7 @@ void Client::send_work(const std::string& path, Chat& chat, std::vector<std::str
   w.end_object();
   if (m == chat.work_sent) return;
   chat.work_sent = m;
-  out.push_back(std::move(m));
+  emit(out, std::move(m));
 }
 
 void Client::btw(std::string_view rid, uint64_t key, const std::string& text, const std::string& action) {
@@ -408,7 +408,7 @@ void Client::send_picture(const Picture& p, std::string_view media, std::string_
   if (preview) w.field("preview", true);
   w.field("media", preview ? std::string_view(made->media) : media);
   w.field("data", preview ? std::string_view(made->data) : data).end_object();
-  queued_.push_back(std::move(m));
+  emit(queued_, std::move(m));
 }
 
 // A picture a chat holds, sent when the page asks: found in the line at byte
@@ -478,7 +478,7 @@ void Client::diagram(const std::string& id, std::string_view src, int cols) {
     }
     w.end_array().end_object();
   }
-  queued_.push_back(std::move(m));
+  emit(queued_, std::move(m));
 }
 
 // Equations, set as the terminal sets them: answered once they are all drawn.
@@ -513,7 +513,7 @@ void Client::send_math(const std::string& id, const MathSheet& sheet) {
     w.end_object();
   }
   w.end_array().end_object();
-  queued_.push_back(std::move(m));
+  emit(queued_, std::move(m));
 }
 
 // A picture file an assistant's markdown points at: only a real image of a
@@ -525,7 +525,7 @@ void Client::file_image(const Picture& p, const Preview* made) {
     jw::Writer w(m);
     w.begin_object().field("type", "file_image").field("path", p.path).field("file", file);
     w.field("error", why).end_object();
-    queued_.push_back(std::move(m));
+    emit(queued_, std::move(m));
   };
   if (!chats_.count(p.path)) return error("not open: " + p.path);
   if (file.empty() || file[0] != '/' || file.find("/../") != std::string::npos || file.ends_with("/..")) return fail("not a path");
@@ -587,7 +587,7 @@ void Client::send_events(const std::string& path, Chat& chat, size_t from, size_
     w.end_object();
   }
   w.end_array().end_object();
-  out.push_back(std::move(m));
+  emit(out, std::move(m));
 }
 
 void Client::send_facts(const std::string& path, Chat& chat, std::vector<std::string>& out) {
@@ -619,7 +619,7 @@ void Client::send_facts(const std::string& path, Chat& chat, std::vector<std::st
   m += ',';
   m += f;
   m += '}';
-  out.push_back(std::move(m));
+  emit(out, std::move(m));
 }
 
 // ------------------------------------------------------------ the listings
@@ -655,7 +655,7 @@ void Client::send_folders(std::vector<std::string>& out) {
     w.end_array().end_object();
   }
   w.end_array().end_object();
-  out.push_back(std::move(m));
+  emit(out, std::move(m));
 }
 
 void Client::send_agents(std::vector<std::string>& out) {
@@ -751,7 +751,7 @@ void Client::send_agents(std::vector<std::string>& out) {
   w.end_array().end_object();
   if (m == agents_sent_) return;
   agents_sent_ = m;
-  out.push_back(std::move(m));
+  emit(out, std::move(m));
 }
 
 // ---------------------------------------------------------------- commands
@@ -814,7 +814,7 @@ void Client::send_todos(std::vector<std::string>& out) {
     w.end_array().end_object();
     if (m == sent) continue;
     sent = m;
-    out.push_back(std::move(m));
+    emit(out, std::move(m));
   }
 }
 
@@ -1040,7 +1040,7 @@ void Client::send_chip_choices(std::string_view rid, uint64_t key, const std::st
     w.field("id", c.action).field("checked", c.checked).end_object();
   }
   w.end_array().end_object();
-  queued_.push_back(std::move(m));
+  emit(queued_, std::move(m));
 }
 
 void Client::set_chip(std::string_view rid, uint64_t key, const std::string& field, const std::string& id) {
@@ -1076,13 +1076,13 @@ void Client::result(std::string_view rid, bool ok, std::string_view error, uint6
   if (key) w.field("key", key);
   if (retry) w.field("retry", true);
   w.end_object();
-  queued_.push_back(std::move(m));
+  emit(queued_, std::move(m));
 }
 
 void Client::error(std::string_view message) {
   std::string m;
   jw::Writer(m).begin_object().field("type", "error").field("message", message).end_object();
-  queued_.push_back(std::move(m));
+  emit(queued_, std::move(m));
 }
 
 }  // namespace mico::api

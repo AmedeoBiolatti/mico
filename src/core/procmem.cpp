@@ -4,9 +4,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "core/scope.h"
 
 namespace mico::proc {
 namespace {
@@ -109,9 +112,38 @@ Usage Table::tree(pid_t root) const {
   return u;
 }
 
+int parse_full_stall(std::string_view psi) {
+  constexpr std::string_view prefix = "full avg10=";
+  const size_t at = psi.find(prefix);
+  if (at == psi.npos || (at && psi[at - 1] != '\n')) return -1;
+  psi.remove_prefix(at + prefix.size());
+  const auto token = psi.substr(0, psi.find_first_of(" \n"));
+  double percent = 0;
+  const auto end = token.data() + token.size();
+  const auto r = std::from_chars(token.data(), end, percent, std::chars_format::fixed);
+  return r.ec == std::errc{} && r.ptr == end && percent >= 0 && percent <= 100 ? int(percent) : -1;
+}
+
 Memory system_memory() {
   Memory m;
   std::string buf;
+  // A busy user service or a throttled agent slice may be thrashing while
+  // the rest of the machine is healthy. Their PSI is independent of RAM.
+  const auto stalls = [&](const std::string& path) {
+    return slurp(path.c_str(), buf) ? parse_full_stall(buf) : -1;
+  };
+  m.full_stall = stalls("/proc/pressure/memory");
+  static const std::string user = [] {
+    const std::string group = scope::current_group();
+    const std::string service = "/user@" + std::to_string(getuid()) + ".service";
+    const size_t pos = group.find(service + "/");
+    if (pos != group.npos) return group.substr(0, pos + service.size());
+    // A login session outside the user manager can still start user scopes.
+    return "/sys/fs/cgroup/user.slice/user-" + std::to_string(getuid()) + ".slice" + service;
+  }();
+  m.user_stall = stalls(user + "/memory.pressure");
+  m.agent_stall = stalls(user + "/app.slice/" + scope::agent_slice() + "/memory.pressure");
+
   if (!slurp("/proc/meminfo", buf)) return m;
   const auto field = [&](const char* key) -> int64_t {
     const size_t at = buf.find(key);
@@ -123,9 +155,29 @@ Memory system_memory() {
   m.swap_total = field("SwapTotal:");
   m.swap_free = field("SwapFree:");
   if (buf.find("MemAvailable:") == std::string::npos) m.total = 0;
-  if (slurp("/proc/pressure/memory", buf)) {
-    const size_t at = buf.find("full avg10=");
-    if (at != std::string::npos) m.full_stall = std::atoi(buf.c_str() + at + 11);
+  return m;
+}
+
+GroupMemory group_memory(const std::string& dir) {
+  GroupMemory m;
+  if (dir.empty()) return m;
+  std::string buf;
+  auto counter = [](std::string_view s) -> int64_t {
+    int64_t value;
+    const auto end = s.data() + s.size();
+    const auto r = std::from_chars(s.data(), end, value);
+    return r.ec == std::errc{} && (r.ptr == end || *r.ptr == '\n') && value >= 0 ? value : -1;
+  };
+  if (slurp((dir + "/memory.current").c_str(), buf)) m.current = counter(buf);
+  if (slurp((dir + "/memory.swap.current").c_str(), buf)) m.swap = counter(buf);
+  if (slurp((dir + "/memory.stat").c_str(), buf)) {
+    std::string_view lines = buf;
+    while (!lines.empty()) {
+      if (lines.starts_with("file ")) { m.file = counter(lines.substr(5)); break; }
+      const auto end = lines.find('\n');
+      if (end == lines.npos) break;
+      lines.remove_prefix(end + 1);
+    }
   }
   return m;
 }

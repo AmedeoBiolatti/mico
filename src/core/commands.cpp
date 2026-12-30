@@ -16,6 +16,7 @@ extern char** environ;
 #include "base/log.h"
 #include "base/pipe.h"
 #include "core/pty.h"
+#include "core/scope.h"
 
 namespace mico {
 
@@ -47,7 +48,13 @@ std::vector<SlashCommand> file_commands(std::string_view agent, const std::strin
 // ------------------------------------------------------------------ catalog
 
 CommandCatalog::~CommandCatalog() {
-  for (auto& [key, e] : entries_) end_probe(e);
+  for (auto& [key, e] : entries_) {
+    end_probe(e);
+    if (e.probe.pid > 0) {
+      kill(e.probe.pid, SIGKILL);
+      waitpid(e.probe.pid, nullptr, 0);
+    }
+  }
 }
 
 bool CommandCatalog::probing() const {
@@ -94,9 +101,11 @@ void CommandCatalog::warm(const std::string& agent, const std::string& cwd) {
 }
 
 void CommandCatalog::start_probe(Entry& e, const Adapter& agent, const std::string& cwd) {
+  if (held_) return;  // A slash menu can request a probe outside the warm-up pass.
   e.probed_ms = now_ms();  // an attempt, successful or not, waits its turn
   // Built before the fork: the child only execs.
-  const std::vector<std::string> probe_argv = agent.command_probe_argv();
+  const auto probe_argv = scope::wrap(agent.command_probe_argv(), scope::helper_unit("commands"),
+                                      "mico command discovery", scope::Role::Agent);
   const std::string ask = agent.command_probe_request();
   std::vector<std::string> env = agent_env();
   std::vector<char*> envp = env_pointers(env);
@@ -142,28 +151,53 @@ void CommandCatalog::start_probe(Entry& e, const Adapter& agent, const std::stri
 }
 
 void CommandCatalog::end_probe(Entry& e) {
-  if (e.probe.pid <= 0) return;
-  kill(-e.probe.pid, SIGTERM);
-  kill(e.probe.pid, SIGTERM);
-  waitpid(e.probe.pid, nullptr, 0);
-  if (e.probe.in >= 0) close(e.probe.in);
-  if (e.probe.out >= 0) close(e.probe.out);
-  e.probe = Probe{};
+  auto& p = e.probe;
+  if (p.pid <= 0) return;
+  if (p.out >= 0) {
+    kill(-p.pid, SIGTERM);
+    kill(p.pid, SIGTERM);
+    close(p.in);
+    close(p.out);
+    p.in = p.out = -1;
+    p.started_ms = now_ms();
+    std::string().swap(p.buf);
+  } else if (now_ms() - p.started_ms >= 2000) {
+    // This is the unreaped child we created just to list commands.
+    kill(p.pid, SIGKILL);
+  }
+  // Never wait on a stalled discovery process in the daemon's event loop.
+  const pid_t reaped = waitpid(p.pid, nullptr, WNOHANG);
+  if (reaped == p.pid || (reaped < 0 && errno == ECHILD)) p = Probe{};
 }
 
-bool CommandCatalog::pump() {
+bool CommandCatalog::pump(bool cancel) {
   bool finished = false;
   for (auto& [key, e] : entries_) {
     Probe& p = e.probe;
     if (p.pid <= 0) continue;
+    if (cancel || p.out < 0) {
+      if (p.out >= 0) e.probed_ms = -1;  // warm again after recovery
+      end_probe(e);
+      continue;
+    }
     char buf[65536];
     bool eof = false;
-    for (;;) {
+    for (int i = 0; i < 4; ++i) {
       const ssize_t n = read(p.out, buf, sizeof buf);
-      if (n > 0) { p.buf.append(buf, size_t(n)); continue; }
+      if (n > 0) {
+        if (p.buf.size() + size_t(n) > (4u << 20)) {
+          MLOG("commands: discarding oversized probe response");
+          end_probe(e);
+          break;
+        }
+        try { p.buf.append(buf, size_t(n)); }
+        catch (const std::bad_alloc&) { end_probe(e); break; }
+        continue;
+      }
       if (n == 0) eof = true;
       break;
     }
+    if (p.out < 0) continue;
     const size_t nl = key.find('\n');
     const std::string agent = key.substr(0, nl), cwd = key.substr(nl + 1);
     const Adapter* adapter = adapter_for(agent);

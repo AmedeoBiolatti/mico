@@ -36,6 +36,16 @@ class Handoff {
   }
 
   template<class... T> void fields(T&... v) { (field(v), ...); }
+  // Inspect a serialized string before allocating space to restore it.
+  std::string_view read_string() {
+    if (!reading_) { fail(); return {}; }
+    uint64_t n = 0;
+    field(n);
+    if (!ok_ || n > input_.size() - at_) { fail(); return {}; }
+    const auto bytes = input_.substr(at_, size_t(n));
+    at_ += size_t(n);
+    return bytes;
+  }
   template<class C, class F> void items(C& c, F f) {
     uint64_t n = c.size();
     field(n);
@@ -75,14 +85,15 @@ class Handoff {
     if (reading_) v = std::bit_cast<double>(n);
   }
   void field(std::string& v) {
+    if (reading_) {
+      const auto bytes = read_string();
+      if (ok_) v.assign(bytes);
+      return;
+    }
     uint64_t n = v.size();
     field(n);
     if (!ok_) return;
-    if (reading_) {
-      if (n > input_.size() - at_) { fail(); return; }
-      v.assign(input_.substr(at_, size_t(n)));
-      at_ += size_t(n);
-    } else if (fd_ >= 0 && n >= kChunk) {
+    if (fd_ >= 0 && n >= kChunk) {
       if (flush()) send_bytes(v);
     } else output_ += v;
   }

@@ -16,6 +16,7 @@
 #include "base/path.h"
 #include "base/pipe.h"
 #include "core/pty.h"
+#include "core/scope.h"
 
 extern char** environ;
 
@@ -133,7 +134,8 @@ void SideThreads::clear(const std::string& agent, const std::string& session) {
 bool SideThreads::start(Thread& t, SideTurn& turn) {
   std::vector<SideTurn> earlier(t.turns.begin(), t.turns.begin() + (&turn - t.turns.data()));
   const std::string ask = prompt(earlier, turn.question);
-  const std::vector<std::string> argv = t.adapter->side_question_argv(t.session);
+  const auto argv = scope::wrap(t.adapter->side_question_argv(t.session), scope::helper_unit("side"),
+                                "mico side question", scope::Role::Agent);
   // Built before the fork: the daemon has threads, so the child only execs.
   std::vector<std::string> env = agent_env();
   std::vector<char*> envp = env_pointers(env);
@@ -265,7 +267,7 @@ bool SideThreads::pump() {
     }
     auto next = std::find_if(t.turns.begin(), t.turns.end(),
                              [](const SideTurn& s) { return s.state == SideTurn::State::Queued; });
-    if (next == t.turns.end() || !t.adapter) continue;
+    if (held_ || next == t.turns.end() || !t.adapter) continue;
     if (!start(t, *next)) {
       next->state = SideTurn::State::Failed;
       next->error = "could not start " + t.agent;

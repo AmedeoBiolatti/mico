@@ -39,6 +39,7 @@ class SideThreads {
   void clear(const std::string& agent, const std::string& session);
   // Reads answers and starts queued questions. True when a thread changed.
   bool pump();
+  void hold_launches(bool hold) { held_ = hold; }
   bool running() const;
   void collect_fds(std::vector<int>& out) const;
   void stop_all();
@@ -64,6 +65,7 @@ class SideThreads {
   void finish(Thread& t, SideTurn& turn, bool ended);
   void save(const Thread& t) const;
   mutable std::map<std::string, Thread> threads_;  // loaded as asked for
+  bool held_ = false;
 };
 
 }  // namespace mico

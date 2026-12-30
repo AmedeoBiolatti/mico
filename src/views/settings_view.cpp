@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct Row {
   std::vector<std::string> details;  // what each way does
   std::function<int()> get;
   std::function<void(int)> set;
+  std::optional<scope::Ceiling> ceiling;
 };
 
 struct Section {
@@ -58,6 +60,22 @@ Row switch_row(const char* label, const char* off, const char* on, bool (*get)()
   r.get = [get] { return get() ? 1 : 0; };
   r.set = [set](int i) { set(i == 1); };
   return r;
+}
+
+Row ceiling_row(scope::Ceiling kind) {
+  const bool ram = kind == scope::Ceiling::Ram;
+  Row row;
+  row.ceiling = kind;
+  row.label = ram ? "Agent RAM max" : "Agent swap max";
+  for (int n : scope::ceiling_values(kind)) {
+    row.names.push_back(n ? std::to_string(n) + (ram ? "%" : " GiB") : "off");
+    row.details.emplace_back(n ? "shared hard limit · jobs may be killed" : "no hard limit for the agent slice");
+  }
+  row.get = [kind] {
+    const auto values = scope::ceiling_values(kind);
+    return int(std::find(values.begin(), values.end(), scope::ceiling(kind)) - values.begin());
+  };
+  return row;
 }
 
 std::vector<Section> sections() {
@@ -131,6 +149,8 @@ std::vector<Section> sections() {
   s.back().rows.push_back(switch_row("Small builds", "inherit build parallelism",
       "default to two build jobs for Cargo, CMake and Make in new agents",
       [] { return setting_on("build-jobs", true); }, [](bool on) { set_setting_on("build-jobs", on); }));
+  s.back().rows.push_back(ceiling_row(scope::Ceiling::Swap));
+  s.back().rows.push_back(ceiling_row(scope::Ceiling::Ram));
   Row ram;
   ram.label = "Agent RAM";
   ram.names = {"off", "45%", "60%", "75%"};
@@ -235,6 +255,19 @@ class SettingsView final : public Pane {
     return false;
   }
 
+  void on_action(const std::string& action) override {
+    if (!pending_) return;
+    const auto kind = *pending_;
+    pending_.reset();
+    const auto row = ceiling_row(kind);
+    const auto values = scope::ceiling_values(kind);
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (action != "limit-" + std::to_string(i)) continue;
+      const auto error = scope::set_ceiling(kind, values[i]);
+      app_->set_status(error.empty() ? row.label + " · " + row.names[i] : error);
+    }
+  }
+
   bool on_mouse(const MouseEvent& m, Point local) override {
     if (m.kind == MouseKind::WheelUp) { scroll_ = std::max(0, scroll_ - 3); return true; }
     if (m.kind == MouseKind::WheelDown) { scroll_ = std::min(std::max(0, content_h_ - view_h_), scroll_ + 3); return true; }
@@ -277,6 +310,21 @@ class SettingsView final : public Pane {
   void choose(int index, int way) {
     Row* r = row_at(index);
     if (!r || way < 0 || way >= int(r->names.size())) return;
+    if (r->ceiling) {
+      pending_ = r->ceiling;
+      std::vector<PickItem> items(1);
+      items.front().id = "cancel";
+      items.front().label = "Cancel";
+      for (size_t i = 0; i < r->names.size(); ++i) {
+        auto& item = items.emplace_back();
+        item.id = "limit-" + std::to_string(i);
+        item.label = r->label + " · " + r->names[i];
+        item.checked = int(i) == r->get();
+      }
+      app_->open_picker(this, "Hard limit · jobs may be killed", std::move(items), 0,
+                        "Applies immediately to all agents together · esc cancel");
+      return;
+    }
     r->set(way);
     app_->set_status(r->label + ": " + r->names[size_t(way)] + " \xE2\x80\x94 " + r->details[size_t(way)]);
   }
@@ -285,6 +333,7 @@ class SettingsView final : public Pane {
     int y, x0, x1, row, way;
   };
   std::vector<Section> sections_;
+  std::optional<scope::Ceiling> pending_;
   int sel_ = 0, count_ = 0, scroll_ = 0, view_h_ = 0, content_h_ = 0;
   std::vector<std::pair<int, int>> rows_;  // screen row, setting index
   std::vector<Hit> hits_;                  // where each way was drawn

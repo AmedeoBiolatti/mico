@@ -218,6 +218,9 @@ class Client {
   // Appends a message for each thing that changed since the last call, and
   // the answers to what was received, in order.
   void poll(std::vector<std::string>& out);
+  // Optional transport backpressure. Called once per new outgoing message,
+  // including replies waiting for poll(). False means the connection is lost.
+  void set_output_check(std::function<bool(size_t)> check) { output_check_ = std::move(check); }
   // How `diagram` asks are drawn; without it they are answered as not drawn.
   void set_diagram_drawer(DrawDiagram draw) { draw_diagram_ = std::move(draw); }
   // How `math` is drawn; without it every equation is answered as not drawn.
@@ -300,6 +303,10 @@ class Client {
   void btw(std::string_view rid, uint64_t key, const std::string& text, const std::string& action);
 
   Workspace& ws_;
+  std::function<bool(size_t)> output_check_;
+  void emit(std::vector<std::string>& out, std::string message) {
+    if (!output_check_ || output_check_(message.size())) out.push_back(std::move(message));
+  }
   std::vector<std::string> queued_;  // answers and chats opened, for the next poll
   struct PendingChoice { std::string rid, field, value; };
   std::map<uint64_t, PendingChoice> pending_choices_;

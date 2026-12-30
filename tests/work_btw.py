@@ -26,6 +26,8 @@ with open(root + '/launches', 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\n')
 if sys.argv[1:2] == ['exec']:
     # A side question: the prompt on stdin, the answer as --json events.
+    with open(root + '/side-groups', 'a') as f:
+        f.write(open('/proc/self/cgroup').read())
     asked = sys.stdin.read()
     with open(root + '/asked', 'a') as f:
         f.write(asked + '\x1e')
@@ -75,6 +77,10 @@ with tempfile.TemporaryDirectory(prefix='mico-work-fork-') as directory:
                XDG_RUNTIME_DIR=directory, PATH=f'{root / "bin"}:{os.environ.get("PATH", "")}',
                FIXTURE_ROOT=directory)
     env.pop('CODEX_HOME', None)
+    private = Path(f'/run/user/{os.getuid()}/systemd/private')
+    if private.is_socket():
+        (root / 'systemd').mkdir()
+        (root / 'systemd/private').symlink_to(private)
     daemon = subprocess.Popen([binary, '--daemon'], cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     ws = None
     try:
@@ -143,6 +149,10 @@ with tempfile.TemporaryDirectory(prefix='mico-work-fork-') as directory:
         assert len(side) == 2 and all(l[l.index('fork') + 1] == PARENT and '--ephemeral' in l and
                                       'sandbox_mode="read-only"' in l and l[-1] == '-' for l in side), launches
         assert not any(l[:1] == ['fork'] for l in launches), f'a side question forked a live chat: {launches}'
+        if 'spawn: in scope mico-codex-' in (state / 'mico.log').read_text() and Path('/sys/fs/cgroup/cgroup.controllers').exists():
+            groups = (root / 'side-groups').read_text().splitlines()
+            assert len(set(groups)) == 2 and all(f'/mico-side-{daemon.pid}-' in g for g in groups), groups
+            print('work btw: side questions isolated before and after reload')
         assert transcript.read_bytes() == original, 'a side question changed the parent transcript'
         assert not (root / 'parent-input').exists(), 'a side question was typed into the parent'
         asked = (root / 'asked').read_text().split('\x1e')

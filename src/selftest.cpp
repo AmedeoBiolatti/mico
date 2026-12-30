@@ -36,6 +36,7 @@
 #include "core/activity.h"
 #include "core/edits.h"
 #include "core/search.h"
+#include "core/scope.h"
 #include "views/chart.h"
 #include "views/markdown.h"
 #include "core/store.h"
@@ -70,6 +71,7 @@
 #include "base/pipe.h"
 #include <sys/wait.h>
 #include "net/proto.h"
+#include "net/output.h"
 #include "net/web.h"
 #include "term/links.h"
 #include "core/images.h"
@@ -5147,7 +5149,12 @@ int run_selftest() {
         SideThreads threads;
         check(threads.ask(c, "", dir, "q").find("first chat message") != std::string::npos,
               "btw: a chat with no id yet cannot be asked about");
+        threads.hold_launches(true);
         check(threads.ask(c, "sess-1", dir, "what is it?").empty(), "btw: a question is taken");
+        threads.pump();
+        check(!threads.running() && threads.thread("claude", "sess-1").front().state == SideTurn::State::Queued,
+              "btw: new questions wait while launches are held");
+        threads.hold_launches(false);
         wait(threads, 1);
         const auto& turns = threads.thread("claude", "sess-1");
         check(turns.size() == 1 && turns[0].state == SideTurn::State::Done && turns[0].answer == "ANSWER_ONE",
@@ -5982,6 +5989,10 @@ int run_selftest() {
     GfxCaps got;
     check(proto::decode(wire, &t, &payload) && proto::decode_caps(payload, &got) && got == sent,
           "Hello carries the notification escape");
+    int width = 0, height = 0;
+    check(proto::decode_size(payload, &width, &height) &&
+          !proto::decode_size("\xff\xff\xff\xff", &width, &height) && width == 80 && height == 24,
+          "an oversized terminal cannot force a huge surface allocation");
 
     // The web view's challenge (RFC 4231 cases 2 and 6: a short key, and one
     // longer than a block, which is hashed first). web/app.js does the same.
@@ -6148,20 +6159,55 @@ int run_selftest() {
           sample(1800, 2000) == Stage::Low && sample(800, 3000) == Stage::Critical &&
           sample(400, 4000) == Stage::Emergency, "RAM guard escalates immediately");
     check(sample(6000, 5000) == Stage::Emergency && sample(400, 13000) == Stage::Emergency &&
-          sample(6000, 14000) == Stage::Emergency && sample(6000, 23999) == Stage::Emergency &&
-          sample(6000, 24000) == Stage::Normal, "a ten second recovery window restarts on a relapse");
-    check(sample(2700, 25000, 0, 10) == Stage::Low &&
-          sample(1700, 26000, 8) == Stage::Critical, "low swap and actual memory stalls advance the guard");
+          sample(6000, 14000) == Stage::Emergency && sample(6000, 43999) == Stage::Emergency &&
+          sample(6000, 44000) == Stage::Normal, "a thirty second recovery window restarts on a relapse");
+    check(sample(2700, 45000, 0, 10) == Stage::Low &&
+          sample(1700, 46000, 8) == Stage::Critical, "low swap and actual memory stalls advance the guard");
+    check(proc::parse_full_stall("some avg10=91.21 avg60=2.00\nfull avg10=31.98 avg60=5.00\n") == 31 &&
+          proc::parse_full_stall("full avg10=0.00 avg60=0.00") == 0 &&
+          proc::parse_full_stall("some avg10=88.99") == -1 &&
+          proc::parse_full_stall("full avg10=20x") == -1 &&
+          proc::parse_full_stall("full avg10=101.2") == -1, "read only valid PSI full averages");
+    p = {};
+    check(sample(8200, 0, 4) == Stage::Normal && sample(8200, 1000, 5) == Stage::Watch &&
+          sample(8200, 2000, 10) == Stage::Low && sample(8200, 3000, 20) == Stage::Critical &&
+          sample(8200, 4000, 35) == Stage::Emergency, "stalls alone advance every RAM guard stage");
+    check(sample(8200, 5000, 12) == Stage::Emergency && sample(8200, 34000, 0) == Stage::Emergency &&
+          sample(8200, 35000, 0) == Stage::Low && sample(8200, 63999, 0) == Stage::Low &&
+          sample(8200, 64000, 0) == Stage::Normal, "each restriction needs its own sustained recovery");
+    // Available RAM rebounded during a real incident while reclaim continued.
+    p = {};
+    check(sample(2800, 0, 21, 0) == Stage::Critical && sample(8200, 26000, 31) == Stage::Critical &&
+          sample(8200, 57000, 31) == Stage::Critical && sample(2600, 64000, 52, 0) == Stage::Emergency,
+          "the guard does not release throttles during a rebound with continued stalls");
+    p = {};
+    p.sample(proc::Memory{total, 8200 * MiB, 0, 0, 1, 21, 0}, 0);
+    check(p.stage == Stage::Critical, "pressure on the user service alone is sufficient");
+    p.sample(proc::Memory{total, 8200 * MiB, 0, 0, -1, -1, 36}, 1000);
+    check(p.stage == Stage::Emergency, "agent slice pressure works without global PSI");
+    p = {};
+    check(sample(8200, 0, -1) == Stage::Normal && sample(400, 1000, -1) == Stage::Emergency,
+          "missing PSI leaves the original RAM thresholds in effect");
     check(budget(Stage::Low, total, true, true, false) == 0 &&
           budget(Stage::Low, total, false, false, false) < budget(Stage::Low, total, false, true, false) &&
           budget(Stage::Normal, total, false, true, false) == 0 &&
           budget(Stage::Normal, total, true, true, true) > 0, "automatic memory budgets favor the foreground");
+    check(!budget(Stage::Normal, total, false, true, false, true) &&
+          !budget(Stage::Watch, total, false, true, false) &&
+          budget(Stage::Watch, total, false, true, false, true) > 0 &&
+          budget(Stage::Low, total, false, true, false, true) < budget(Stage::Low, total, false, true, false) &&
+          !budget(Stage::Critical, total, true, true, false, true) &&
+          !budget(Stage::Emergency, total, true, true, false) &&
+          budget(Stage::Emergency, total, true, true, false, true) > 0,
+          "fast growth advances background throttling and reaches foreground only at emergency");
     check(Video::parse("8192, 3040\n24576, 80\n").tight() &&
           !Video::parse("0, 0\n[N/A], [N/A]\n").tight() &&
           !Video::parse("8192, 900\n").tight(), "low GPU memory and unsupported devices");
     Record r;
     check(r.growth(512 * MiB, 1000) == 0 && r.growth(1024 * MiB, 3000) == 256 * MiB &&
           r.growth(2048 * MiB, 3100) == 0, "process growth is based on elapsed time and ignores quick refreshes");
+    check(r.growing_until == 18000 && !r.growth(1024 * MiB, 5000) && r.growing_until == 18000,
+          "brief pauses after a growth burst do not immediately release the limit");
     bool early = false;
     for (int t = 1000; t <= 1800000; t += 5000) early |= r.idle_for_half_hour(t, 1, t);
     check(!early && r.idle_for_half_hour(1801000, 1, 1801000) &&
@@ -6177,16 +6223,117 @@ int run_selftest() {
     check(copy == "before pasted[image] /tmp/test.png", "draft rescue expands pastes and records image paths");
   }
   {
+    Batch<int> batch;
+    std::atomic<int> ran = 0;
+    batch.conserve(true, true);
+    batch.start({1, 2, 3}, [&](int& v) {
+      ++ran;
+      if (v == 2) throw std::bad_alloc();
+    }, 3);
+    batch.wait(10);
+    check(!ran && batch.pending() == 3, "paused workers hold pending files");
+    batch.conserve(false);
+    int total = 0, failed = 0;
+    for (int i = 0; i < 50 && batch.running(); ++i) {
+      batch.wait(20);
+      batch.collect([&](int& n, bool ok) { (ok ? total : failed) += n; });
+    }
+    check(!batch.running() && ran == 3 && total == 4 && failed == 2,
+          "allocation failure affects only one file and does not strand a worker");
+    batch.conserve(true, true);
+    batch.start({1}, [&](int&) { ++ran; }, 1);
+    batch.stop();
+    check(ran == 3 && !batch.running(), "stopping a paused batch wakes its workers without starting work");
+  }
+  {
+    OutputBudget budget;
+    budget.limits(10, 14);
+    bool a = false, b = false;
+    OutputQueue term(budget, a);
+    term.append(8, [](auto& buf) { buf += "terminal"; });
+    {
+      OutputQueue web(budget, b);
+      web.append(6, [](auto& buf) { buf += "socket"; });
+      bool encoded = false;
+      web.append(3, [&](auto&) { encoded = true; });
+      check(!a && b && !encoded && web.empty() && budget.pending() == 8,
+            "shared output limit checks a whole frame before encoding it");
+    }
+    term.consume(3);
+    Handoff snapshot;
+    snapshot.fields(term);
+    {
+      b = false;
+      OutputQueue restored(budget, b);
+      Handoff input(snapshot.data());
+      input.fields(restored);
+      check(input.finished() && std::string_view(restored.data(), restored.size()) == "minal" &&
+            budget.pending() == 10, "reload preserves pending output accounting and bytes");
+      restored.append(3, [](auto& buf) { buf += "123"; });
+      budget.limits(10, 10);
+      check(!a && b && budget.pending() == 5, "a tighter budget sheds the largest backlog first");
+    }
+    budget.limits(6, 12);
+    term.append(2, [](auto& buf) { buf += "xx"; });
+    check(a && !budget.pending(), "a per-client limit releases the offending queue");
+    {
+      bool dead = false;
+      OutputQueue q(budget, dead);
+      q.append(4, [](auto& buf) { buf += "part"; throw std::bad_alloc(); });
+      check(dead && !budget.pending() && q.empty(), "failed frame allocation releases partial bytes");
+    }
+    {
+      bool dead = false;
+      OutputQueue q(budget, dead);
+      q.append(4, [](auto& buf) { buf += "test"; });
+    }
+    check(!budget.pending(), "disconnect releases the shared output budget");
+    {
+      budget.limits(10, 10);
+      bool slow = false, fast = false;
+      OutputQueue browser(budget, slow), terminal(budget, fast);
+      check(browser.stage(9) && budget.pending() == 9, "unframed API replies count against the budget");
+      browser.unstage(6);
+      browser.append(6, [](auto& buf) { buf += "abcdef"; });
+      terminal.append(2, [](auto& buf) { buf += "ok"; });
+      check(slow && !fast && budget.pending() == 2, "drop a blocked browser before a small terminal update");
+    }
+    {
+      budget.limits(3, 10);
+      bool dead = false;
+      OutputQueue restored(budget, dead);
+      Handoff input(snapshot.data());
+      input.fields(restored);
+      check(input.finished() && dead && !budget.pending(), "skip oversized legacy queues when reloading");
+    }
+  }
+  {
     char dir[] = "/tmp/mico-guard-XXXXXX";
     if (mkdtemp(dir)) {
       const auto env = [](const char* key) { return std::string(getenv(key) ? getenv(key) : ""); };
       const auto home = env("HOME"), state = env("XDG_STATE_HOME"), cfg = env("XDG_CONFIG_HOME");
       for (const char* key : {"HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"}) setenv(key, dir, 1);
+      put_file(std::string(dir) + "/memory.current", "12000\n");
+      put_file(std::string(dir) + "/memory.stat", "anon 7000\nfile_mapped 1234\nfile 5000\n");
+      const auto counts = proc::group_memory(dir);
+      put_file(std::string(dir) + "/memory.swap.current", "8192\n");
+      check(counts.current == 12000 && counts.file == 5000 && counts.swap == -1 &&
+            proc::group_memory(dir).swap == 8192, "cgroup totals, file memory and optional swap stay distinct");
+      check(!scope::ceiling(scope::Ceiling::Ram) && !scope::ceiling(scope::Ceiling::Swap),
+            "hard limits are opt-in");
+      write_setting("agent-ram-max", "1");
+      write_setting("agent-swap-max", "-1");
+      check(!scope::ceiling(scope::Ceiling::Ram) && !scope::ceiling(scope::Ceiling::Swap),
+            "invalid hard limits are ignored");
       {
-        Workspace ws([] { return proc::Memory{16LL << 30, 200LL << 20, 0, 0}; });
+        Workspace ws([] { return proc::Memory{16LL << 30, 8LL << 30, 0, 0, 0, 0, 41}; });
         App app(ws);
         const bool ok = app.spawn_with_draft("codex", dir, "unsent draft");
-        check(ok && ws.memory_status().text_only(), "an emergency switches rendering to text");
+        check(ok && ws.memory_status().text_only(), "agent stalls alone switch rendering to text in an emergency");
+        check(ws.activity().paused() && ws.search().paused() && ws.usage().paused(),
+              "critical pressure suspends background indexes and search");
+        ws.commands().get("claude", dir);
+        check(!ws.commands().probing(), "opening the slash menu cannot bypass the RAM guard");
         if (ok) {
           auto* s = ws.live().front().get();
           s->enqueue({MessagePart{false, "waiting in queue"}});
@@ -6203,6 +6350,8 @@ int run_selftest() {
           set_setting_on("ram-guard", false);
           ws.refresh_memory();
           app.service();
+          check(!ws.activity().paused() && !ws.search().paused() && !ws.usage().paused(),
+                "release resumes indexing and search");
           check(!ws.memory_status().defer() && !ws.memory_status().text_only() && !fs::exists(file),
                 "disabling the guard releases holds and cleans up the rescue copy");
         }
@@ -6211,6 +6360,30 @@ int run_selftest() {
         if (value.empty()) unsetenv(key);
         else setenv(key, value.c_str(), 1);
       };
+      {
+        // Only disposable stand-ins, in this test's own directory.
+        const auto path = env("PATH"), scopes = env("MICO_SCOPES");
+        const auto fake = std::string(dir) + "/claude";
+        put_file(fake, "#!/bin/sh\nexec /bin/sleep 15\n");
+        chmod(fake.c_str(), 0700);
+        setenv("PATH", dir, 1);
+        setenv("MICO_SCOPES", "0", 1);
+        CommandCatalog commands;
+        ModelProbe models;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+          commands.warm("claude", dir);
+          models.start(*adapter_for("claude"), dir);
+          check(commands.probing() && models.running(), "discovery starts or retries after pressure");
+          for (int i = 0; i < 300 && (commands.probing() || models.running()); ++i) {
+            commands.pump(true);
+            models.pump(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          check(!commands.probing() && !models.started(), "critical pressure retires both discovery helpers");
+        }
+        restore("PATH", path);
+        restore("MICO_SCOPES", scopes);
+      }
       restore("HOME", home);
       restore("XDG_CONFIG_HOME", cfg);
       restore("XDG_STATE_HOME", state);

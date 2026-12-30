@@ -1,8 +1,10 @@
 #pragma once
 #include <sys/types.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -45,15 +47,25 @@ class Table {
 struct Memory {
   int64_t total = 0, available = 0;
   int64_t swap_total = 0, swap_free = 0;
-  int full_stall = 0;  // Percent of the last ten seconds stalled on memory (PSI).
+  // PSI full avg10, in whole percent. -1 means the source is unavailable.
+  int full_stall = -1, user_stall = -1, agent_stall = -1;
+  int worst_stall() const { return std::max({full_stall, user_stall, agent_stall}); }
   bool tight() const { return total > 0 && available * 4 < total; }
   bool low() const {
     return tight() && (available * 100 < total * 15 || swap_free * 10 <= swap_total);
   }
 };
+int parse_full_stall(std::string_view psi);
 Memory system_memory();
 // This process's resident bytes.
 int64_t self_rss();
+
+// Bytes charged to a cgroup, including its descendants. File memory is
+// part of current. Missing counters (e.g. swap accounting) stay unknown.
+struct GroupMemory {
+  int64_t current = -1, file = -1, swap = -1;
+};
+GroupMemory group_memory(const std::string& dir);
 
 // "6.8 GB", "412 MB".
 std::string bytes(int64_t n);

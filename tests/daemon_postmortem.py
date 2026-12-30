@@ -37,6 +37,16 @@ with tempfile.TemporaryDirectory(prefix='mico-postmortem-') as directory:
     address = root / 'mico/default.sock'
     log = root / 'state/mico/mico.log'
     pidfile = root / 'state/mico/daemon'
+    # Replay journal messages independently of the host's journal access.
+    journal = root / 'journal'
+    journal_args = root / 'journal-args'
+    journalctl = root / 'journalctl'
+    journalctl.write_text('#!/bin/sh\necho "$@" > "$HOME/journal-args"\ncat "$HOME/journal"\n')
+    journalctl.chmod(0o755)
+    env['PATH'] = directory + os.pathsep + env['PATH']
+    stamp = '2026-12-30T00:30:39+01:00 host '
+    unit = 'mico-daemon-10287.scope'
+    boot = '0123456789abcdef0123456789abcdef'
 
     def start():
         d = subprocess.Popen([binary, '--daemon'], cwd=directory, env=env,
@@ -60,21 +70,45 @@ with tempfile.TemporaryDirectory(prefix='mico-postmortem-') as directory:
         assert 'while:' in t and 'backtrace' in t and '---- end of crash ----' in t, t[-2000:]
         assert pidfile.exists(), 'a crashed daemon cleaned up after itself'
 
-        # The next daemon says the last one did not stop.
+        # A legacy pid file remains readable. Ignore kills of unrelated scopes.
+        pidfile.write_text(' '.join(pidfile.read_text().split()[:3]) + '\n')
+        journal.write_text(stamp + 'systemd-oomd[592]: Killed /app.slice/mico-claude-100.scope due to memory pressure\n')
         before = len(t)
         d = start()
         daemons.append(d)
         wait_for('the note on the last daemon', lambda: 'ended without stopping' in text()[before:])
-        wait_for('the journal lookup', lambda: 'the last daemon' in text()[text().find('ended without stopping', before) + 30:])
+        wait_for('the journal lookup', lambda: 'the journal says nothing' in text()[before:])
+        assert '--boot=' not in journal_args.read_text()
 
         # Killed outright, as the OOM killer does: nothing of its own, but the
         # next daemon notices.
         d.kill()
         d.wait(timeout=10)
+        # The daemon PID is absent. Only its client's scope appears, and
+        # newer messages include a similar unit and a candidate listing.
+        fields = pidfile.read_text().split()
+        pidfile.write_text(' '.join(fields[:3] + [boot, unit]) + '\n')
+        journal.write_text(stamp + f'systemd-oomd[592]: Path: /app.slice/{unit}\n' +
+                           stamp + 'systemd-oomd[592]: Killed /app.slice/mico-daemon-102870.scope due to memory pressure\n' +
+                           stamp + f'systemd-oomd[592]: Killed /app.slice/{unit} due to memory pressure for /user.slice\n')
         before = len(text())
         d = start()
         daemons.append(d)
         wait_for('the note on the killed daemon', lambda: 'ended without stopping' in text()[before:])
+        wait_for('the scope kill', lambda: f'Killed /app.slice/{unit} due to memory pressure' in text()[before:])
+        assert '--boot=' + boot in journal_args.read_text().split()
+        assert 'Path: /app.slice' not in text()[before:] and '102870.scope' not in text()[before:]
+
+        # A candidate or a successful start is never proof of a kill.
+        d.kill()
+        d.wait(timeout=10)
+        pidfile.write_text(' '.join(pidfile.read_text().split()[:3] + [boot, unit]) + '\n')
+        journal.write_text(stamp + f'systemd-oomd[592]: Path: /app.slice/{unit}\n' +
+                           stamp + f'systemd[123]: Started {unit} - mico daemon.\n')
+        before = len(text())
+        d = start()
+        daemons.append(d)
+        wait_for('no false kill report', lambda: 'the journal says nothing' in text()[before:])
 
         # A clean stop says why, and leaves nothing for the next to report.
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

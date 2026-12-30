@@ -1,11 +1,13 @@
 #include "core/models.h"
 
+#include <signal.h>
 #include <time.h>
 
 #include <algorithm>
 #include <map>
 
 #include "base/log.h"
+#include "core/scope.h"
 #include "adapters/screen.h"
 
 namespace mico {
@@ -29,20 +31,19 @@ void ModelProbe::start(const Adapter& agent, const std::string& cwd) {
   // Big enough that the picker is never truncated or scrolled into a shape
   // the parser cannot see.
   vt_.resize(120, 50);
-  if (!pty_.spawn({agent_}, cwd, 120, 50)) done_ = true;
+  if (!pty_.spawn({agent_}, cwd, 120, 50, scope::helper_unit("models"), "mico model discovery")) done_ = true;
 }
 
 void ModelProbe::finish(std::vector<ModelOption> found, const char* why) {
   // The command catalog's probe may read the same list out of the agent's own
   // answer, with descriptions this scrape cannot see; when that landed first,
   // its list stands.
-  if (!found.empty() && !known_models(agent_).empty()) return;
-  if (!found.empty()) {
+  if (!found.empty() && known_models(agent_).empty()) {
     std::string list;
     for (const auto& m : found) list += " " + m.value;
     MLOG("model probe: %s found %zu:%s", agent_.c_str(), found.size(), list.c_str());
     set_known_models(agent_, std::move(found));
-  } else {
+  } else if (found.empty()) {
     // Without the screen there is no telling a restyled picker from one that
     // never opened, so the log gets what the probe saw.
     MLOG("model probe: %s found nothing (%s); screen was:", agent_.c_str(), why);
@@ -53,13 +54,31 @@ void ModelProbe::finish(std::vector<ModelOption> found, const char* why) {
   done_ = true;
 }
 
-bool ModelProbe::pump() {
+bool ModelProbe::pump(bool cancel) {
   if (!started_) return false;
   if (done_) {
     pty_.poll_exit();  // reap the killed probe rather than leave a zombie
     return false;
   }
   pty_.poll_exit();
+  if (cancel || step_ == Step::Stopping) {
+    if (step_ != Step::Stopping) {
+      // Only the throwaway model picker. Keep any previously cached answer.
+      pty_.terminate();
+      step_ = Step::Stopping;
+      began_ms_ = now_ms();
+      std::string().swap(buf_);
+      vt_.trim_history(0);
+    } else if (now_ms() - began_ms_ >= 2000 && !pty_.exited() && pty_.pid() > 0) {
+      kill(pty_.pid(), SIGKILL);
+    }
+    if (pty_.reset_exited()) {
+      step_ = Step::Starting;
+      started_ = false;
+      vt_ = {};
+    }
+    return false;
+  }
   const int64_t now = now_ms();
 
   buf_.clear();
@@ -84,6 +103,7 @@ bool ModelProbe::pump() {
   }
 
   switch (step_) {
+    case Step::Stopping: return false;
     case Step::Starting:
       // An agent paints its banner, its tips and its input box in several
       // bursts; a settled screen is the only honest "ready".

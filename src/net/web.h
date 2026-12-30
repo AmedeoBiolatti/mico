@@ -31,9 +31,11 @@
 // machine's own: what the page shows still crosses the network in the clear.
 namespace mico {
 
+struct OutputBudget;
+
 class WebServer {
  public:
-  explicit WebServer(Workspace& ws);
+  WebServer(Workspace& ws, OutputBudget& outputs);
   ~WebServer();
   WebServer(const WebServer&) = delete;
   WebServer& operator=(const WebServer&) = delete;
@@ -69,6 +71,7 @@ class WebServer {
   void admit(Conn& c, const std::string& token);
 
   Workspace& ws_;
+  OutputBudget& outputs_;
   Previews previews_;
   int lfd_ = -1;
   int port_ = 0;

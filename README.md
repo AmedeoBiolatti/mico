@@ -110,10 +110,15 @@ close the terminal to detach: your agents keep running.
 choose when Linux should slow memory-hungry agent jobs. On systems with
 systemd user memory control, agents share a [soft budget](docs/manual.md#agent-ram)
 of 60% of RAM by default. Choose 45% for more room for other apps.
+**Agent RAM max** and **Agent swap max** set optional hard limits on
+the whole group. Both start off. Hard limits can cause jobs to be killed.
 
-Use `:memory` to see which jobs are growing, throttle one agent or request
-a process stop. **RAM guard** trims caches, queues launches and favors the
-open chat when RAM runs low. New agents default to two parallel build jobs.
+Use `:memory` to see which jobs are growing, inspect daemon memory,
+throttle one agent or request a process stop. **RAM guard** trims caches,
+pauses indexing under critical pressure, queues launches and favors the
+open chat when RAM runs low or work stalls on memory. Where supported,
+mico asks systemd-oomd to spare the daemon while it has other candidates.
+New agents default to two parallel build jobs.
 **Hibernate idle** is optional and starts off.
 
 ## Keys
