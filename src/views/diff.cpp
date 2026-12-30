@@ -112,6 +112,7 @@ class DiffView final : public Pane {
       x += p.text_clipped(x, 0, app_->view_filter().label + " \xC2\xB7 " + kPeriods[span_].label,
                           Style{th.accent, th.panel}, std::max(0, W - x - 1));
       const std::string state =
+          index_.paused() ? "  paused (low RAM)" :
           index_.complete() ? "" : "  reading " + std::to_string(index_.done()) + "/" + std::to_string(index_.total());
       p.text_clipped(x, 0,
                      state + "    t time range \xC2\xB7 g by " + kGroupNames[(group_ + 1) % kGroups] + " \xC2\xB7 a " +

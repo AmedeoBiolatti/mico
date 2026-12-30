@@ -37,28 +37,48 @@ void Pressure::sample(const proc::Memory& mem, int64_t now) {
   // Scale down on small machines. Stalls or almost exhausted swap can
   // advance one stage early, but a full swap alone is no reason to panic.
   const int64_t watch = std::min(4096 * MiB, mem.total / 4);
+  const int psi = mem.worst_stall();
   Stage next = Stage::Normal;
   if (watch && mem.available < watch) {
-    const bool stalls = mem.full_stall >= 5;
+    const bool stalls = psi >= 5;
     const bool scarce = stalls || mem.swap_free * 10 <= mem.swap_total;
-    if (mem.available < watch / 8 || (mem.available < watch / 4 && mem.full_stall >= 15))
+    if (mem.available < watch / 8 || (mem.available < watch / 4 && psi >= 15))
       next = Stage::Emergency;
     else if (mem.available < watch / 4 || (stalls && mem.available < watch / 2))
       next = Stage::Critical;
     else if (mem.available < watch / 2 || (scarce && mem.available < watch * 3 / 4))
       next = Stage::Low;
     else next = Stage::Watch;
-  } else if (watch && mem.full_stall >= 5) next = Stage::Watch;
-  if (next < stage) {
-    if (recovering < 0) recovering = now;
-    if (now - recovering < 10000) return;
   }
-  recovering = -1;
-  stage = next;
+  // MemAvailable can rebound well before reclaim stops. Full avg10 is
+  // already time-averaged, so act on the first high reading.
+  const Stage pressure = psi >= 35 ? Stage::Emergency : psi >= 20 ? Stage::Critical :
+                         psi >= 10 ? Stage::Low : psi >= 5 ? Stage::Watch : Stage::Normal;
+  next = std::max(next, pressure);
+
+  // Time each threshold separately. 29s at Low followed by 1s at Normal
+  // must not release a launch hold that started at Emergency.
+  Stage held = next;
+  for (size_t i = 0; i < recovering.size(); ++i) {
+    const auto level = Stage(i + 1);
+    auto& since = recovering[i];
+    if (next >= level || stage < level) {
+      since = -1;
+    } else {
+      if (since < 0) since = now;
+      if (now - since < 30'000) held = level;
+    }
+  }
+  stage = held;
 }
 
-int64_t budget(Stage stage, int64_t total, bool foreground, bool busy, bool manual) {
-  if (!manual && (stage < Stage::Low || foreground)) return 0;
+int64_t budget(Stage stage, int64_t total, bool foreground, bool busy, bool manual, bool growing) {
+  if (!manual) {
+    if (foreground && !(growing && stage == Stage::Emergency)) return 0;
+    if (growing && stage == Stage::Low) stage = Stage::Critical;
+    else if (growing && stage == Stage::Watch) stage = Stage::Low;
+    if (stage < Stage::Low) return 0;
+  }
   // Absolute, page-aligned targets so promoting a chat can undo a limit
   // even across a live daemon reload.
   const int share = manual ? 4 : stage >= Stage::Critical ? (busy ? 8 : 3) : (busy ? 12 : 6);
@@ -69,6 +89,9 @@ int64_t Record::growth(int64_t bytes, int64_t now) {
   const int64_t dt = now - sampled;
   if (sampled && dt < 500) return 0;
   const int64_t rate = sampled && dt <= 20000 ? (bytes - rss) * 1000 / dt : 0;
+  // Keep the limit through brief pauses in allocation, including pauses
+  // caused by the throttle itself.
+  if (bytes >= 512 * MiB && rate >= 128 * MiB) growing_until = now + 15000;
   rss = bytes;
   sampled = now;
   return rate;
@@ -122,10 +145,19 @@ Video Video::parse(const std::string& csv) {
   return chosen;
 }
 
+std::string Monitor::daemon_detail() const {
+  if (daemon.current < 0) return "Scope counters unavailable";
+  std::string detail = "Scope " + proc::bytes(daemon.current);
+  if (daemon.file >= 0) detail += " · file " + proc::bytes(daemon.file);
+  if (daemon.swap >= 0) detail += " · swap " + proc::bytes(daemon.swap);
+  return detail;
+}
+
 void Monitor::poll_video(int64_t now) {
   if (probe.valid()) {
     if (probe.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
-    video = probe.get();
+    try { video = probe.get(); }
+    catch (const std::bad_alloc&) { return; }
   }
   if (gpu_checked && now - gpu_checked < (video.tight() ? 10000 : 30000)) return;
   gpu_checked = now;
@@ -150,7 +182,7 @@ void Monitor::poll_video(int64_t now) {
     });
   } catch (const std::system_error&) {
     // No thread available under pressure. The next sample can try again.
-  }
+  } catch (const std::bad_alloc&) {}
 }
 
 namespace {
@@ -235,6 +267,8 @@ void reclaim_idle(const std::string& dir) {
     });
   } catch (const std::system_error&) {
     close(fd);
+  } catch (const std::bad_alloc&) {
+    close(fd);
   }
 }
 
@@ -264,11 +298,15 @@ void Workspace::watch_memory(bool force) {
   const auto stage = m.stage();
   const bool conserve = stage >= Stage::Watch;
   if (stage != before) {
-    activity_.conserve(conserve);
-    usage_.conserve(conserve);
-    search_.conserve(conserve);
-    MLOG("memory: %s, %s available, full stalls %d%%", name(stage),
-         proc::bytes(m.ram.available).c_str(), m.ram.full_stall);
+    const bool pause = stage >= Stage::Critical;
+    activity_.conserve(conserve, pause);
+    usage_.conserve(conserve, pause);
+    search_.conserve(conserve, pause);
+    git_.pause(pause);
+    commands_.hold_probes(m.defer());
+    side_threads_.hold_launches(m.defer());
+    MLOG("memory: %s, %s available, full stalls (host/user/agents) %d%%/%d%%/%d%%", name(stage),
+         proc::bytes(m.ram.available).c_str(), m.ram.full_stall, m.ram.user_stall, m.ram.agent_stall);
     if (before >= Stage::Low && stage < Stage::Low) memory_warning_ = "RAM recovered · launches resumed";
   }
   if (!force && stage == before && m.scanned && now - m.scanned < (conserve ? 1000 : 5000)) return;
@@ -281,21 +319,26 @@ void Workspace::watch_memory(bool force) {
       return s->serial() == entry.first && !s->exited() && s->pty().pid() == entry.second.root;
     });
   });
+  m.rss = proc::self_rss();
+  const auto group = scope::current_group();
+  const auto leaf = std::string_view(group).substr(group.rfind('/') + 1);
+  if (leaf.starts_with("mico-daemon-") && leaf.ends_with(".scope")) m.daemon = proc::group_memory(group);
+  else m.daemon = {};
+  const bool log = m.pressure.stage >= Stage::Low && (stage > before || now - m.logged >= 30000);
+  if (log) {
+    m.logged = now;
+    MLOG("memory low: %s of %s available, %s of %s swap free; mico RSS %s · %s",
+         proc::bytes(m.ram.available).c_str(), proc::bytes(m.ram.total).c_str(),
+         proc::bytes(m.ram.swap_free).c_str(), proc::bytes(m.ram.swap_total).c_str(),
+         proc::bytes(m.rss).c_str(), m.daemon_detail().c_str());
+  }
   if (live_.empty()) return;
   proc::Table table;
   table.read();
   const bool auto_limit = scope::agent_ram() && scope::enabled();
   const bool hibernate = setting_on("hibernate", false);
-  const bool log = m.pressure.stage >= Stage::Low && (stage > before || now - m.logged >= 30000);
-  if (log) {
-    m.logged = now;
-    MLOG("memory low: %s of %s available, %s of %s swap free; mico holds %s",
-         proc::bytes(m.ram.available).c_str(), proc::bytes(m.ram.total).c_str(),
-         proc::bytes(m.ram.swap_free).c_str(), proc::bytes(m.ram.swap_total).c_str(),
-         proc::bytes(proc::self_rss()).c_str());
-  }
   const bool reclaim = !force && log && stage >= Stage::Critical && auto_limit &&
-                       m.ram.swap_free >= 512 * MiB && m.ram.full_stall < 15;
+                       m.ram.swap_free >= 512 * MiB && m.ram.worst_stall() < 15;
   std::string reclaim_dir;
   int64_t largest_idle = 128 * MiB;
   for (auto& s : live_) {
@@ -327,7 +370,8 @@ void Workspace::watch_memory(bool force) {
     const std::string dir = group_dir(agent);
     const bool busy = s->busy() || !s->background().empty() || !s->queued().empty();
     adjust(agent, dir, m.ram.total, budget(auto_limit && s->adapter() ? stage : Stage::Normal,
-                                          m.ram.total, agent.foreground, busy, record.manual));
+                                          m.ram.total, agent.foreground, busy, record.manual,
+                                          now < record.growing_until));
     if (conserve && !agent.foreground && s->adapter())
       s->vt().trim_history(stage >= Stage::Critical ? 128 * 1024 : m.defer() ? 512 * 1024 : 2 * MiB);
 
@@ -362,6 +406,7 @@ void Workspace::watch_memory(bool force) {
     m.warned = now;
     const Agent* a = growing ? growing : m.agents.empty() ? nullptr : &m.agents.front();
     memory_warning_ = ":memory · " + proc::bytes(m.ram.available) + " available";
+    if (m.ram.worst_stall() >= 5) memory_warning_ += " · " + std::to_string(m.ram.worst_stall()) + "% stalls";
     if (m.defer()) memory_warning_ += " · launches held";
     if (a && m.records[a->serial].ignored_until <= now) {
       memory_warning_ += " · " + a->usage.top_name;
@@ -395,7 +440,8 @@ std::string Workspace::memory_action(const std::string& key, const std::string& 
         const auto stage = scope::agent_ram() && scope::enabled() && s->adapter() ?
                            memory_.stage() : memory::Stage::Normal;
         memory::adjust(copy, memory::group_dir(a), memory_.ram.total,
-                       memory::budget(stage, memory_.ram.total, s->recently_viewed(), s->busy(), manual));
+                       memory::budget(stage, memory_.ram.total, s->recently_viewed(), s->busy(), manual,
+                                      memory::now_ms() < record.growing_until));
         if (!copy.controllable) return "Cannot change this scope's memory limit";
         record.manual = manual;
         return manual ? "Agent throttled · release in :memory" : "Agent returned to automatic control";

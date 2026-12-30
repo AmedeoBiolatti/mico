@@ -40,9 +40,10 @@ class CommandCatalog {
   // Asks claude once for `cwd` if it never has, so the list is ready by the
   // time someone types "/". Cheap to call every frame.
   void warm(const std::string& agent, const std::string& cwd);
+  void hold_probes(bool hold) { held_ = hold; }
   // Drives running probes. True when one finished, and a menu showing its
   // folder should be rebuilt.
-  bool pump();
+  bool pump(bool cancel = false);
   bool probing() const;
   // Changes whenever any list does; a menu rebuilds its items when it moves.
   uint64_t version() const { return version_; }
@@ -68,6 +69,7 @@ class CommandCatalog {
 
   std::map<std::string, Entry> entries_;  // agent + '\n' + cwd
   uint64_t version_ = 1;
+  bool held_ = false;
 };
 
 }  // namespace mico

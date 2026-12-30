@@ -176,6 +176,7 @@ class GitIndex {
   // Takes in what git has answered, and looks for HEAD or the index having
   // moved. True when anything shown may have changed.
   bool pump();
+  void pause(bool paused);
   // What `git <args>` printed in `dir`, as last read; null until the first
   // answer. Read again whenever the status of `dir` changes, and once it is
   // older than `max_age_ms`. `ok` false when git failed; with `any_exit`,
@@ -194,7 +195,7 @@ class GitIndex {
   uint64_t version() const { return version_; }
   // True while git is still to answer something asked: the loop comes back
   // for it soon rather than at its idle pace.
-  bool waiting() const { return outstanding_ > 0; }
+  bool waiting() const { return !paused_ && outstanding_ > 0; }
 
  private:
   enum class Kind { Status, Commit, Blame, Query, Scan };
@@ -254,7 +255,9 @@ class GitIndex {
   std::condition_variable cv_;
   std::deque<Job> jobs_;
   std::vector<Done> done_;
-  bool stop_ = false;
+  bool stop_ = false, paused_ = false;
+  int64_t retry_ms_ = 0;
+  void start_worker();
 };
 
 }  // namespace mico

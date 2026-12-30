@@ -594,13 +594,14 @@ unsigned Workspace::service(bool usage_wanted) {
   });
   if (git_.pump()) changed |= kGit;
 
+  const bool pause = memory_.stage() >= memory::Stage::Critical;
   if (!model_probe_.started() && !memory_.defer()) {
     for (const auto& s : live_)
       if (s->adapter() && !s->adapter()->model_picker_command().empty() && !s->cwd().empty()) {
         model_probe_.start(*s->adapter(), s->cwd());
         break;
       }
-  } else if (model_probe_.pump()) {
+  } else if (model_probe_.pump(pause)) {
     changed |= kCatalog;  // the model chip menu has entries now
   }
   // New chats started from a sub-project, once their agent names them.
@@ -615,8 +616,9 @@ unsigned Workspace::service(bool usage_wanted) {
   }
   // An agent's "/" menu may be read from the agent; ask ahead of the first "/".
   if (!memory_.defer()) for (const auto& s : live_) commands_.warm(s->agent(), s->cwd());
-  if (commands_.pump()) changed |= kCatalog;
+  if (commands_.pump(pause)) changed |= kCatalog;
   if (side_threads_.pump()) changed |= kSessions;
+  if (pause) return changed;
   // A search across chats advances in slices, so input stays responsive.
   if (!search_.complete()) {
     search_.step(12);
@@ -645,9 +647,10 @@ unsigned Workspace::service(bool usage_wanted) {
 int Workspace::idle_timeout_ms(bool usage_wanted) const {
   int ms = 1000;
   if (!unlaunched_.empty()) ms = 250;  // to launch what nothing sizes, on time
-  if (!search_.complete()) ms = 1;  // a search in progress works between frames
+  if (!search_.paused() && !search_.complete()) ms = 1;
   // An index pass reads on worker threads; the loop merges what they finish.
-  if (!activity_.complete() || (usage_wanted && !usage_.complete())) ms = std::min(ms, 10);
+  if ((!activity_.paused() && !activity_.complete()) ||
+      (usage_wanted && !usage_.paused() && !usage_.complete())) ms = std::min(ms, 10);
   if (model_probe_.running() || commands_.probing()) ms = 30;
   if (git_.waiting()) ms = std::min(ms, 50);
   if (side_threads_.running()) ms = std::min(ms, 250);

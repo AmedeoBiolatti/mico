@@ -25,6 +25,9 @@ SECOND = '7d2c1b0a-9f8e-4d7c-8b6a-5f4e3d2c1b0b'
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import os, signal, subprocess, sys, time
 if '--resume' not in sys.argv:
+    kind = 'commands' if '--input-format' in sys.argv else 'models'
+    with open(os.path.join(os.environ['HOME'], kind + '.group'), 'w') as f:
+        f.write(open('/proc/self/cgroup').read())
     sys.exit(0)
 child = subprocess.Popen(['sleep', '600'])
 path = os.path.join(os.environ['HOME'], sys.argv[sys.argv.index('--resume') + 1] + '.pid')
@@ -103,6 +106,9 @@ with tempfile.TemporaryDirectory(prefix='mico-scopes-') as directory:
     if probe.returncode:
         print('agent scopes: skipped, no systemd user scopes here', probe.stderr)
         sys.exit(0)
+    avoid = subprocess.run(['systemd-run', '--user', '--scope', '--quiet', '--collect',
+                            '--property=ManagedOOMPreference=avoid', '--', 'true'],
+                           env=env, capture_output=True).returncode == 0
     pidfile = root / 'state/mico/daemon'
     log = root / 'state/mico/mico.log'
 
@@ -130,6 +136,13 @@ with tempfile.TemporaryDirectory(prefix='mico-scopes-') as directory:
         daemon = int(pidfile.read_text().split()[0])
         unit = cgroup_of(daemon).name
         assert unit.startswith('mico-daemon-') and unit.endswith('.scope'), (unit, log.read_text())
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip().replace('-', '')
+        assert pidfile.read_text().split()[3:] == [boot, unit]
+        if avoid:
+            preference = subprocess.check_output(['systemctl', '--user', 'show', unit,
+                                                  '-p', 'ManagedOOMPreference', '--value'], env=env, text=True)
+            assert preference.strip() == 'avoid', preference
+            print('agent scopes: daemon requests ManagedOOMPreference=avoid')
 
         # The agent the daemon resumes, in a scope of its own.
         agent_pid = root / f'{SESSION}.pid'
@@ -143,6 +156,13 @@ with tempfile.TemporaryDirectory(prefix='mico-scopes-') as directory:
         agent_unit = group.name
         assert agent_unit.startswith('mico-claude-') and agent_unit.endswith('.scope'), f'the agent runs in {agent_unit}'
         assert cgroup_of(heavy) == group, 'what the agent runs is not in its scope'
+        assert 'user.oomd_avoid' not in os.listxattr(group), 'the daemon preference leaked to an agent'
+        for kind in ('commands', 'models'):
+            record = root / (kind + '.group')
+            wait_for(kind + ' probe', lambda: record.exists() and record.read_text(), drain=drain)
+            helper = Path('/sys/fs/cgroup' + record.read_text().strip().split(':', 2)[2])
+            assert helper.name.startswith(f'mico-{kind}-{daemon}-') and helper.parent == group.parent, helper
+        print('agent scopes: discovery helpers run in their own agent scopes')
         if (group / 'memory.high').exists():
             assert group.parent.name == f'app-mico{daemon}.slice', group
             assert group.parent not in cgroup_of(daemon).parents, 'the daemon shares the throttle'
@@ -163,15 +183,50 @@ with tempfile.TemporaryDirectory(prefix='mico-scopes-') as directory:
             os.write(master, b'\x1b[D')
             wait_for('throttle off', lambda: limit.read_text().strip() == 'max', drain=drain)
 
+            def menu(keys, label):
+                drain()
+                screen.clear()
+                os.write(master, keys)
+                wait_for(label, lambda: label in screen, drain=drain)
+
+            # Hard limits need a second decision, defaulting to cancel. Use
+            # only the tiny stand-ins in our own slice. Never induce an OOM.
+            ram = group.parent / 'memory.max'
+            swap = group.parent / 'memory.swap.max'
+            ram_pref = root / 'config/mico/agent-ram-max'
+            swap_pref = root / 'config/mico/agent-swap-max'
+            menu(b'\x1b[A\x1b[C', b'jobs may be killed')
+            menu(b'\r', b'\x1b[')  # let the cancel repaint before reopening
+            menu(b'\x1b[C', b'jobs may be killed')
+            assert ram.read_text().strip() == 'max' and not ram_pref.exists()
+            os.write(master, b'\x1b[F\r')
+            wait_for('95% RAM ceiling', lambda: ram.read_text().strip() != 'max', drain=drain)
+            wait_for('saved RAM ceiling', lambda: ram_pref.exists() and ram_pref.read_text().strip() == '95', drain=drain)
+            assert abs(int(ram.read_text()) - total * .95) < 1024 * 1024
+            if swap.exists():
+                assert swap.read_text().strip() == 'max'
+                menu(b'\x1b[A\x1b[C', b'jobs may be killed')
+                os.write(master, b'\x1b[F\r')
+                wait_for('4 GiB swap ceiling', lambda: swap.read_text().strip() == str(4 << 30), drain=drain)
+                wait_for('saved swap ceiling', lambda: swap_pref.exists() and swap_pref.read_text().strip() == '4', drain=drain)
+                menu(b'\x1b[D', b'jobs may be killed')
+                os.write(master, b'\x1b[B\r')
+                wait_for('swap ceiling off', lambda: swap.read_text().strip() == 'max', drain=drain)
+                assert swap_pref.read_text().strip() == 'off'
+                assert ram.read_text().strip() != 'max'
+                os.write(master, b'\x1b[B')
+            menu(b'\x1b[D', b'jobs may be killed')
+            os.write(master, b'\x1b[B\r')
+            wait_for('RAM ceiling off', lambda: ram.read_text().strip() == 'max', drain=drain)
+            assert ram_pref.read_text().strip() == 'off'
+            assert limit.read_text().strip() == 'max'
+            assert alive(agent) and alive(other) and alive(heavy)
+            print('agent scopes: hard limits can be confirmed and released independently')
+
             # The picker acts only on this agent. No pressure or large allocations needed.
             if os.access(group / 'memory.high', os.W_OK):
-                def menu(keys, label):
-                    drain()
-                    screen.clear()
-                    os.write(master, keys)
-                    wait_for(label, lambda: label in screen, drain=drain)
-
                 menu(b':memory\r', b'available')
+                assert b'Scope ' in screen and b'file ' in screen, screen[-1024:]
                 menu(str(agent).encode() + b'\r', b'Throttle')
                 os.write(master, b'\r')
                 wait_for('manual throttle', lambda: (group / 'memory.high').read_text().strip() != 'max', drain=drain)

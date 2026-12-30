@@ -1,4 +1,5 @@
 #include "net/web.h"
+#include "net/output.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -60,7 +61,6 @@ bool draw_diagram(std::string_view src, int cols, api::DiagramRows& rows) {
 constexpr size_t kMaxRequest = 16u << 10;   // request line and headers
 constexpr size_t kMaxMessage = 16u << 20;   // one WebSocket message: a send can carry pictures
 constexpr size_t kMaxGreeting = 64u << 10;  // one before the browser has answered the challenge
-constexpr size_t kMaxQueued = 64u << 20;    // unsent output before a client is dropped
 constexpr size_t kMaxConns = 32;            // connections at once; more are turned away
 constexpr int64_t kHttpTimeoutMs = 10'000;  // for a request to arrive whole
 // Messages shorter than this go as they are: deflate saves them little.
@@ -279,9 +279,11 @@ std::string web_auth_proof(std::string_view token, std::string_view nonce) {
 // with a protocol client behind it.
 struct WebServer::Conn {
   int fd = -1;
-  std::string in, out;
+  std::string in;
   bool ws = false;
   bool dead = false;
+  OutputQueue out;
+  explicit Conn(OutputBudget& budget) : out(budget, dead) {}
   bool closing = false;  // close once `out` drains
   int64_t opened_ms = 0;
   std::string host;      // the Host it asked for, once read
@@ -295,7 +297,7 @@ struct WebServer::Conn {
   std::unique_ptr<api::Client> api;
 };
 
-WebServer::WebServer(Workspace& ws) : ws_(ws) {}
+WebServer::WebServer(Workspace& ws, OutputBudget& outputs) : ws_(ws), outputs_(outputs) {}
 
 WebServer::~WebServer() {
   for (auto& c : conns_) close(c->fd);
@@ -367,17 +369,19 @@ void WebServer::handle(const std::vector<pollfd>& fds) {
     const short re = fds[fds_from_ + 1 + i].revents;
     if (re & (POLLHUP | POLLERR | POLLNVAL)) c.dead = true;
     if (re & POLLOUT) flush(c);
-    if (re & POLLIN) {
-      char buf[16384];
-      for (;;) {
-        const ssize_t n = read(c.fd, buf, sizeof buf);
-        if (n > 0) { c.in.append(buf, size_t(n)); continue; }
-        if (n == 0) c.dead = true;
-        else if (errno == EINTR) continue;
-        break;
-      }
-      if (c.ws) read_ws(c);
-      else read_http(c);
+    if (!c.dead && (re & POLLIN)) {
+      try {
+        char buf[16384];
+        for (int j = 0; j < 16; ++j) {
+          const ssize_t n = read(c.fd, buf, sizeof buf);
+          if (n > 0) { c.in.append(buf, size_t(n)); continue; }
+          if (n == 0) c.dead = true;
+          else if (errno == EINTR) continue;
+          break;
+        }
+        if (c.ws) read_ws(c);
+        else read_http(c);
+      } catch (const std::bad_alloc&) { c.dead = true; }
     }
   }
   std::erase_if(conns_, [](const std::unique_ptr<Conn>& c) {
@@ -388,6 +392,7 @@ void WebServer::handle(const std::vector<pollfd>& fds) {
 }
 
 void WebServer::pump() {
+  if (ws_.memory_status().stage() >= memory::Stage::Watch) previews_.clear_cache();
   std::vector<std::string> msgs;
   const int64_t now = now_ms();
   const std::string token = web_token();
@@ -404,9 +409,16 @@ void WebServer::pump() {
       continue;
     }
     if (!c->ws || !c->api || c->dead) continue;
-    msgs.clear();
-    c->api->poll(msgs);
-    for (const auto& m : msgs) send_text(*c, m);
+    try {
+      msgs.clear();
+      c->api->poll(msgs);
+      for (auto& m : msgs) {
+        if (c->dead) break;
+        c->out.unstage(m.size());
+        send_text(*c, m);
+        std::string().swap(m);
+      }
+    } catch (const std::bad_alloc&) { c->dead = true; }
     flush(*c);
   }
 }
@@ -419,10 +431,12 @@ void WebServer::accept_all() {
       close(fd);
       continue;
     }
-    auto c = std::make_unique<Conn>();
-    c->fd = fd;
-    c->opened_ms = now_ms();
-    conns_.push_back(std::move(c));
+    try {
+      auto c = std::make_unique<Conn>(outputs_);
+      c->fd = fd;
+      c->opened_ms = now_ms();
+      conns_.push_back(std::move(c));
+    } catch (const std::bad_alloc&) { close(fd); return; }
   }
 }
 
@@ -519,12 +533,14 @@ void WebServer::read_http(Conn& c) {
     // text, a quarter of its size or so deflated, and a phone may be at the
     // other end of a slow link.
     c.deflate = deflate_offered(extensions);
-    c.out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    std::string header = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
              "Sec-WebSocket-Protocol: mico\r\nSec-WebSocket-Accept: " + websocket_accept(key) + "\r\n";
     if (c.deflate)
-      c.out += "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; "
+      header += "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; "
                "client_no_context_takeover\r\n";
-    c.out += "\r\n";
+    header += "\r\n";
+    c.out.append(header.size(), [&](auto& buf) { buf += header; });
+    if (c.dead) return;
     c.ws = true;
     if (token) {
       admit(c, *token);
@@ -577,7 +593,7 @@ void WebServer::respond(Conn& c, int status, std::string_view type, std::string_
                        : status == 405 ? "Method Not Allowed" : status == 421 ? "Misdirected Request"
                        : status == 431 ? "Request Header Fields Too Large" : "Bad Request";
   const std::string port = std::to_string(port_);
-  c.out += "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Type: " + std::string(type) +
+  const std::string header = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Type: " + std::string(type) +
            "\r\nContent-Length: " + std::to_string(body.size()) +
            (encoding.empty() ? "" : "\r\nContent-Encoding: " + std::string(encoding) + "\r\nVary: Accept-Encoding") +
            (c.etag.empty() ? "\r\nCache-Control: no-store" : "\r\nCache-Control: no-cache\r\nETag: " + c.etag) +
@@ -586,13 +602,13 @@ void WebServer::respond(Conn& c, int status, std::string_view type, std::string_
            " ws://localhost:" + port + (web_host().empty() ? "" : " wss://" + web_host()) +
            (lan_host(c.host) ? " ws://" + c.host : "") +
            "; frame-ancestors 'none'\r\nConnection: close\r\n\r\n";
-  c.out += body;
+  c.out.append(header.size() + body.size(), [&](auto& buf) { buf += header; buf += body; });
   c.closing = true;
   flush(c);
 }
 
 void WebServer::read_ws(Conn& c) {
-  for (;;) {
+  while (!c.dead) {
     if (c.in.size() < 2) return;
     const uint8_t b0 = uint8_t(c.in[0]), b1 = uint8_t(c.in[1]);
     const bool fin = b0 & 0x80;
@@ -698,6 +714,7 @@ void WebServer::authenticate(Conn& c, std::string_view message) {
 void WebServer::admit(Conn& c, const std::string& token) {
   c.token = token;
   c.api = std::make_unique<api::Client>(ws_);
+  c.api->set_output_check([&c](size_t n) { return c.out.stage(n); });
   c.api->set_diagram_drawer(draw_diagram);
   c.api->set_math_drawer([this](std::vector<api::MathSource> items, float em, float scale) {
     return previews_.ask_math(std::move(items), em, scale);
@@ -716,31 +733,23 @@ void WebServer::send_text(Conn& c, std::string_view text) {
 }
 
 void WebServer::send_frame(Conn& c, int opcode, std::string_view payload, bool compressed) {
-  if (c.out.size() > kMaxQueued) {
-    // A browser this far behind is not reading; better to drop it than to
-    // hold the daemon's memory for it.
-    c.dead = true;
-    return;
-  }
-  c.out += char(0x80 | (compressed ? 0x40 : 0) | opcode);
   const size_t n = payload.size();
-  if (n < 126) {
-    c.out += char(n);
-  } else if (n < 65536) {
-    c.out += char(126);
-    c.out += char(n >> 8);
-    c.out += char(n & 0xFF);
-  } else {
-    c.out += char(127);
-    for (int i = 7; i >= 0; i--) c.out += char((uint64_t(n) >> (i * 8)) & 0xFF);
-  }
-  c.out += payload;
+  c.out.append(n + (n < 126 ? 2 : n < 65536 ? 4 : 10), [&](auto& buf) {
+    buf += char(0x80 | (compressed ? 0x40 : 0) | opcode);
+    if (n < 126) {
+      buf += char(n);
+    } else {
+      buf += char(n < 65536 ? 126 : 127);
+      for (int i = n < 65536 ? 1 : 7; i >= 0; i--) buf += char((uint64_t(n) >> (i * 8)) & 0xFF);
+    }
+    buf += payload;
+  });
 }
 
 void WebServer::flush(Conn& c) {
   while (!c.out.empty()) {
     const ssize_t n = write(c.fd, c.out.data(), c.out.size());
-    if (n > 0) { c.out.erase(0, size_t(n)); continue; }
+    if (n > 0) { c.out.consume(size_t(n)); continue; }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
     c.dead = true;

@@ -610,6 +610,7 @@ ChatActivity ActivityIndex::read_file(const std::string& path, const std::string
 }
 
 void ActivityIndex::start(const std::vector<Project>& projects, const Store& store) {
+  if (paused()) return;
   // A pass still reading is abandoned: its entries are read again below.
   batch_.stop();
   jobs_.clear();
@@ -636,6 +637,7 @@ void ActivityIndex::start(const std::vector<Project>& projects, const Store& sto
 // entry up to date; step() merges what has finished, between frames, and
 // once all have, puts the chats back in listing order.
 bool ActivityIndex::step(int budget_ms) {
+  if (paused()) return complete();
   if (!jobs_.empty() && !batch_.running()) {
     std::vector<Work> work;
     work.reserve(jobs_.size());
@@ -672,7 +674,8 @@ bool ActivityIndex::step(int budget_ms) {
   // warm-up (budget 0) only merges what is done.
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
   for (;;) {
-    batch_.collect([&](Work& w) {
+    batch_.collect([&](Work& w, bool ok) {
+      if (!ok) return;  // Leave the file uncached for the next scan.
       Cached& c = cache_[w.job.s.path] = std::move(w.c);
       chats_.push_back(&c.data);
       order_.push_back(w.job.order);

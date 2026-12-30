@@ -169,6 +169,7 @@ class UsageView final : public Pane {
         : "Checking " + std::to_string(index_.done()) + "/" + std::to_string(index_.total());
     if (int(state.size() + key.size()) + 12 > w)
       state = index_.complete() ? ago(index_.last_complete()) : "Checking";
+    if (index_.paused()) state = "Paused (low RAM)";
     refresh_x_ = std::max(1, w - 1 - int(key.size()));
     p.text(refresh_x_, 0, key, Style{th.accent, th.bg});
     const int right = refresh_x_ - int(state.size()) - 2;
@@ -226,7 +227,7 @@ class UsageView final : public Pane {
   // sessions started outside mico. Do not cancel an in-flight read.
   using Clock = std::chrono::steady_clock;
   void poll() {
-    if (!index_.complete()) return;
+    if (index_.paused() || !index_.complete()) return;
     if (Clock::now() < next_pass_ && store_version_ == app_->store().version()) return;
     std::vector<UsageIndex::Source> live;
     for (const auto* s : app_->live_sessions()) {
@@ -242,6 +243,7 @@ class UsageView final : public Pane {
   }
 
   void rescan() {
+    if (index_.paused()) return;
     app_->store().scan();
     next_pass_ = {};
     poll();

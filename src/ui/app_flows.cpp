@@ -227,6 +227,7 @@ void App::open_memory() {
   memory_rows_ = m.agents;  // Freeze the selection while the user is deciding.
   std::string title = "RAM " + std::string(memory::name(m.pressure.stage)) + " · " +
                       proc::bytes(m.ram.available) + " available";
+  if (m.ram.worst_stall() >= 0) title += " · " + std::to_string(m.ram.worst_stall()) + "% stalls";
   if (m.video.total) title += " · GPU " + proc::bytes(m.video.free) + " free";
   std::string footer = "enter actions · " + proc::bytes(m.ram.swap_free) + " swap free";
   if (m.defer()) footer += " · launches held";
@@ -273,6 +274,10 @@ std::vector<PickItem> App::flow_items(const std::string& flow, const std::string
               .enabled = u.top_start != 0;
         }
       }
+    }
+    if (flow == "memory") {
+      const auto& m = ws_.memory_status();
+      add("daemon", "mico · " + proc::bytes(m.rss) + " RSS", m.daemon_detail()).enabled = false;
     }
     return rows;
   }

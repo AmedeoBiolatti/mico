@@ -29,6 +29,7 @@ class Previews {
   // Readable once something is done, until drain(); -1 before the first.
   int fd() const;
   void drain();
+  void clear_cache() { kept_.clear(); }
 
  private:
   struct Shared;

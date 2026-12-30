@@ -138,7 +138,7 @@ int run_client(bool allow_spawn) {
   int silent = 0;
 
   while (!done) {
-    if (g_resized) {
+    if (g_resized && out.empty()) {
       g_resized = 0;
       if (tty::query_size(&w, &h)) {
         tty::cell_pixels(&caps.cell_w, &caps.cell_h);
@@ -154,7 +154,10 @@ int run_client(bool allow_spawn) {
       break;
     }
 
-    pollfd fds[2] = {{STDIN_FILENO, POLLIN, 0},
+    // Let the tty apply backpressure during a large paste instead of
+    // accumulating arbitrary input while the daemon is stalled.
+    if (g_resized && out.empty()) continue;
+    pollfd fds[2] = {{out.empty() ? STDIN_FILENO : -1, POLLIN, 0},
                      {fd, short(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
     // No timeout: stdin and the daemon wake this, and SIGWINCH interrupts it
     // (poll is never restarted after a signal, SA_RESTART or not).
@@ -178,7 +181,7 @@ int run_client(bool allow_spawn) {
     if (fds[1].revents & (POLLIN | POLLHUP)) {
       char buf[65536];
       bool eof = false;
-      for (;;) {
+      for (int i = 0; i < 4; ++i) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n > 0) { in.append(buf, size_t(n)); continue; }
         if (n == 0) eof = true;

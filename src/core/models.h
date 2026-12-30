@@ -24,13 +24,13 @@ class ModelProbe {
   bool started() const { return started_; }
   // Drives one step. True when the probe finished this call, successfully or
   // not — the caller repaints because the menu it feeds has changed.
-  bool pump();
+  bool pump(bool cancel = false);
   bool done() const { return done_; }
   // Running, and paced by time rather than by its pty, whose fd is not polled.
   bool running() const { return started_ && !done_; }
 
  private:
-  enum class Step { Starting, Asking, Reading };
+  enum class Step { Starting, Asking, Reading, Stopping };
   void finish(std::vector<ModelOption> found, const char* why);
 
   Pty pty_;

@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "base/base64.h"
+#include "base/parallel.h"
 #include "math/math.h"
 #include "math/picture.h"
 
@@ -122,13 +123,17 @@ bool Previews::start(size_t bytes, std::function<void()> work) {
     shared_->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     // Never joined: one may be waiting on a picture's decoder.
     const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 3u);
-    for (unsigned i = 0; i < n; i++) std::thread([s = shared_] { s->run(); }).detach();
+    for (unsigned i = 0; i < n; i++) {
+      if (start_detached([s = shared_] { s->run(); })) continue;
+      if (!i) { shared_.reset(); return false; }
+      break;
+    }
   }
   {
     std::lock_guard<std::mutex> lock(shared_->mu);
     if (shared_->waiting + bytes > kMaxWaiting) return false;
-    shared_->waiting += bytes;
     shared_->todo.push_back(Job{bytes, std::move(work)});
+    shared_->waiting += bytes;
   }
   shared_->cv.notify_one();
   return true;
@@ -140,7 +145,9 @@ std::shared_ptr<const api::MathSheet> Previews::ask_math(std::vector<api::MathSo
   size_t bytes = 1024;
   for (const auto& src : items) bytes += sizeof src + src.tex.size();
   const bool started = start(bytes, [out, em, scale, items = std::move(items)] {
-    for (size_t i = 0; i < items.size(); i++) draw(items[i], em, scale, out->items[i]);
+    try {
+      for (size_t i = 0; i < items.size(); i++) draw(items[i], em, scale, out->items[i]);
+    } catch (const std::bad_alloc&) { out->items.clear(); }
     out->done.store(true, std::memory_order_release);
   });
   if (!started) out->done.store(true, std::memory_order_release);
@@ -165,7 +172,8 @@ std::shared_ptr<const api::Preview> Previews::ask(std::string_view data, bool ba
     return out;
   }
   const bool started = start(data.size(), [out, data = std::string(data), base64, max_w, max_h] {
-    make(data, base64, max_w, max_h, *out);
+    try { make(data, base64, max_w, max_h, *out); }
+    catch (const std::bad_alloc&) { out->data.clear(); }
     out->done.store(true, std::memory_order_release);
   });
   if (!started) {

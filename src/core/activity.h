@@ -104,7 +104,8 @@ struct ChatActivity {
 // grew is read only from where the last pass stopped.
 class ActivityIndex {
  public:
-  void conserve(bool on) { batch_.conserve(on); }
+  void conserve(bool on, bool pause = false) { batch_.conserve(on, pause); }
+  bool paused() const { return batch_.paused(); }
   void start(const std::vector<Project>& projects, const Store& store);
   // Reads for up to `budget_ms`. True when the pass is complete.
   bool step(int budget_ms);

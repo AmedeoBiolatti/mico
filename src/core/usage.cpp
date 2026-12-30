@@ -140,7 +140,7 @@ UsageEntry usage_for_file(const std::string& path, const std::string& agent,
 }
 
 void UsageIndex::start(const std::vector<Project>& projects, const std::vector<Source>& live) {
-  if (!complete()) return;
+  if (!complete() || paused()) return;
   std::vector<Work> work;
   std::vector<Cache*> order;
   for (auto* c : order_) c->listed = false;
@@ -202,9 +202,15 @@ void UsageIndex::start(const std::vector<Project>& projects, const std::vector<S
 
 bool UsageIndex::step(int budget_ms) {
   if (complete()) return true;
+  if (paused()) return false;
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
   for (;;) {
-    batch_.collect([&](Work& w) {
+    batch_.collect([&](Work& w, bool ok) {
+      if (!ok) {
+        w.cache->resume = {};
+        w.cache->inode = 0;  // Re-read from the beginning next time.
+        return;
+      }
       changed_ |= w.changed;
       // Only a cold scan needs partial results. A refresh must never briefly
       // subtract active sessions from the totals while their files are read.

@@ -110,6 +110,20 @@ int run_api_test() {
 
   Workspace ws;
   ws.store().add_folder(dir, false);
+  {
+    api::Client browser(ws);
+    size_t reserved = 0, delivered = 0;
+    browser.set_output_check([&](size_t n) { reserved += n; return true; });
+    browser.receive(R"({"type":"ping"})");
+    check(reserved > 0, "queued replies count before poll");
+    std::vector<std::string> messages;
+    browser.poll(messages);
+    for (const auto& m : messages) delivered += m.size();
+    check(reserved == delivered, "answers and unsolicited messages charged exactly once");
+    browser.set_output_check([](size_t) { return false; });
+    browser.receive(R"({"type":"ping"})");
+    check(poll_all(browser).empty(), "a dropped connection queues no more output");
+  }
   api::Client c(ws);
 
   std::string got = poll_all(c);

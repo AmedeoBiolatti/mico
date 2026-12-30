@@ -6,13 +6,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
 
+#include "base/fs.h"
 #include "base/log.h"
 #include "base/process.h"
+#include "base/uuid.h"
 #include "core/store.h"
 
 namespace mico::scope {
@@ -62,26 +65,48 @@ const std::string& systemd_run() {
   return path;
 }
 
-// A slice per daemon (the pid survives :reset). A limit on each agent
-// separately would let several simultaneous builds exhaust the machine.
-// Only touch this user's runtime properties for mico's own slice.
-std::string agent_slice() { return "app-mico" + std::to_string(getpid()) + ".slice"; }
+constexpr auto kAvoid = "--property=ManagedOOMPreference=avoid";
 
-bool configure_slice(int percent) {
+// Probe the property independently. An older user manager rejecting it
+// must not cost us the daemon's separate scope. Set it at scope creation:
+// runtime set-property can report success without writing the oomd xattr.
+bool can_avoid_oomd() {
+  proc::Options opt;
+  opt.timeout_ms = 2000;
+  opt.stop_signal = SIGKILL;
+  const bool supported = proc::capture({systemd_run(), "--user", "--scope", "--quiet",
+                                        "--collect", kAvoid, "--", "true"}, opt).ok();
+  if (!supported) MLOG("memory: ManagedOOMPreference unavailable, using a regular daemon scope");
+  return supported;
+}
+
+bool set_property(const std::string& property) {
   const std::string slice = agent_slice();
-  const std::string high = percent ? std::to_string(percent) + "%" : "infinity";
   proc::Options opt;
   opt.timeout_ms = 2000;
   opt.stop_signal = SIGKILL;
   opt.capture_stderr = true;
-  const auto result = proc::capture({"systemctl", "--user", "--runtime", "set-property", slice,
-                                     "MemoryHigh=" + high}, opt);
+  const auto result = proc::capture({"systemctl", "--user", "--runtime", "set-property", slice, property}, opt);
   if (!result.ok()) {
-    MLOG("memory: could not set MemoryHigh=%s on %s: %s", high.c_str(), slice.c_str(), result.out.c_str());
+    MLOG("memory: could not set %s on %s: %s", property.c_str(), slice.c_str(), result.out.c_str());
     return false;
   }
-  MLOG("memory: agent scopes share %s with MemoryHigh=%s", slice.c_str(), high.c_str());
+  MLOG("memory: agent scopes share %s with %s", slice.c_str(), property.c_str());
   return true;
+}
+
+bool configure_slice(int percent) {
+  return set_property("MemoryHigh=" + (percent ? std::to_string(percent) + "%" : "infinity"));
+}
+
+const char* setting(Ceiling kind) {
+  return kind == Ceiling::Ram ? "agent-ram-max" : "agent-swap-max";
+}
+
+bool apply_ceiling(Ceiling kind, int value) {
+  const bool ram = kind == Ceiling::Ram;
+  const std::string limit = value ? std::to_string(value) + (ram ? "%" : "G") : "infinity";
+  return set_property((ram ? "MemoryMax=" : "MemorySwapMax=") + limit);
 }
 
 bool use_slice() {
@@ -97,12 +122,32 @@ bool use_slice() {
       MLOG("memory: shared agent slice unavailable, using individual scopes");
       return false;
     }
-    return configure_slice(agent_ram());
+    if (!configure_slice(agent_ram())) return false;
+    // An unsupported hard limit must not disable the soft limit or the
+    // individual scopes. Only request hard limits the user opted into.
+    for (auto kind : {Ceiling::Ram, Ceiling::Swap})
+      if (const int value = ceiling(kind)) apply_ceiling(kind, value);
+    return true;
   }();
   return supported;
 }
 
 }  // namespace
+
+// A slice per daemon (the pid survives :reset).
+std::string agent_slice() { return "app-mico" + std::to_string(getpid()) + ".slice"; }
+
+std::string current_group() {
+  std::string buf;
+  auto line = fs::read_prefix("/proc/self/cgroup", 4096, buf);
+  if (!line.starts_with("0::/") || !line.ends_with('\n') || line.find("/../") != line.npos ||
+      line.find('\n') != line.size() - 1) return {};
+  return "/sys/fs/cgroup" + std::string(line.substr(3, line.size() - 4));
+}
+
+std::string helper_unit(const std::string& kind) {
+  return unit_name(kind + "-" + std::to_string(getpid()) + "-" + make_uuid_v4());
+}
 
 int agent_ram() {
   const std::string setting = read_setting("agent-ram");
@@ -116,6 +161,32 @@ void set_agent_ram(int percent) {
   if (!write_setting("agent-ram", percent ? std::to_string(percent) : "off")) return;
   // Also works after a live reload, before the next agent starts.
   if (available()) configure_slice(agent_ram());
+}
+
+int ceiling(Ceiling kind) {
+  const auto saved = read_setting(setting(kind));
+  for (int n : ceiling_values(kind))
+    if (saved == std::to_string(n)) return n;
+  return 0;
+}
+
+std::string set_ceiling(Ceiling kind, int value) {
+  const auto values = ceiling_values(kind);
+  if (std::find(values.begin(), values.end(), value) == values.end()) return "Invalid agent limit";
+  const int old = ceiling(kind);
+  // Allow releasing a limit on existing scopes after Own scopes was turned off.
+  if (!value) {
+    if (!write_setting(setting(kind), "off")) return "Could not save agent limit";
+    if (old && !apply_ceiling(kind, 0)) return "Saved off · could not release live limit · see :log";
+    return {};
+  }
+  if (!available() || !use_slice()) return "Agent limits require Own scopes and systemd memory control";
+  if (!apply_ceiling(kind, value)) return "Agent limit failed · see :log";
+  if (!write_setting(setting(kind), std::to_string(value))) {
+    apply_ceiling(kind, old);
+    return "Could not save agent limit · see :log";
+  }
+  return {};
 }
 
 bool enabled() { return setting_on("scopes", true); }
@@ -145,6 +216,7 @@ std::vector<std::string> wrap(const std::vector<std::string>& argv, const std::s
                                   "--quiet",     "--collect",       "--unit=" + unit,
                                   "--description=" + description};
   if (role == Role::Agent && use_slice()) out.push_back("--slice=" + agent_slice());
+  if (role == Role::Daemon && can_avoid_oomd()) out.push_back(kAvoid);
   out.push_back("--");
   out.insert(out.end(), argv.begin(), argv.end());
   return out;

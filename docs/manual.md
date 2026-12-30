@@ -943,12 +943,13 @@ damaged record cannot be reconstructed by this reader.
   `mico.debug` put beside the binary is what addr2line and gdb then read.
 - **A kill** (SIGKILL, which is what the OOM killer and `systemd-oomd`
   send) leaves nothing: it cannot be caught. So the daemon keeps
-  `$XDG_STATE_HOME/mico/daemon` (pid, start, and a heartbeat each minute) and
+  `$XDG_STATE_HOME/mico/daemon` (pid, start, a heartbeat each minute, boot ID
+  and scope when available) and
   removes it when it stops as it should, logging why (`mico kill`, `:quit`,
   SIGTERM…). A daemon that finds the file left behind logs that its
   predecessor died, when it was last seen alive, and what the journal says of
-  its end — for example `systemd-oomd` killing the terminal window's scope it
-  ran in — and says so in the status bar.
+  its end. It checks the boot and scope recorded in the file so it
+  can report a `systemd-oomd` kill even when the journal omits the daemon PID.
 - **Memory.** Once a second mico checks available RAM, swap and Linux
   [memory stalls](https://docs.kernel.org/accounting/psi.html). It samples
   each agent's process tree every five seconds, or every second under pressure.
@@ -973,6 +974,15 @@ without them (no systemd, a container, Settings → Away → Own scopes off, or
 `MICO_SCOPES=0`) everything runs as before. A daemon started in a scope that
 does not come up within three seconds is started again without one.
 
+On a fresh start the client requests
+[`ManagedOOMPreference=avoid`](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#ManagedOOMPreference=)
+for the daemon alone. Where the user manager supports it and ownership
+permits, `systemd-oomd` prefers other eligible groups under memory pressure.
+The kernel can still kill the daemon. Older managers keep ordinary scope
+isolation. A live `:reset` keeps the existing scope and its preference.
+Command and model discovery and side questions each run in a separate
+scope under the same budget as agents, where available.
+
 ### Agent RAM
 
 Under `:settings` → **Away** → **Agent RAM**, choose **45%**, **60%**
@@ -993,13 +1003,31 @@ Changing the percentage updates the slice for running jobs too. After an
 upgrade via `:reset`, agents launched by an older version stay in their
 original scopes until the next time they start.
 
+Two independent hard limits in **Away** start **off**. **Agent RAM max**
+sets `MemoryMax` to **80%**, **90%** or **95%** of physical RAM.
+**Agent swap max** sets `MemorySwapMax` to **1**, **2** or **4 GiB**.
+Each limit covers the combined agent slice, including jobs and probes.
+Choosing a value in the confirmation picker applies it to running work
+immediately. **Linux may kill a job in the slice if it runs out of memory.**
+That job can belong to a different chat. See the
+[systemd memory controls](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#MemoryMax=).
+Esc cancels. Choose **off** in the picker to release that ceiling.
+Changing **Agent RAM** or **RAM guard** leaves both hard limits alone.
+Mico saves the choices in `agent-ram-max` and `agent-swap-max` in the
+configuration directory. Check `:log` for failures on hosts without
+the necessary memory controllers.
+
 #### Inspecting a workload
 
-Open `:memory` for a snapshot of available RAM, free swap, NVIDIA memory
+Open `:memory` for a snapshot of available RAM, memory stalls, free swap, NVIDIA memory
 when available, and agents sorted by total resident memory (RSS). Shared
 pages may count more than once. Each row shows the largest process and
 the tree's recent growth. A tree growing by at least 128 MB/s once it
 holds 512 MB can trigger a status warning without interrupting typing.
+The mico row shows process RSS and, for a dedicated daemon scope, its
+current memory charge, file memory and swap. File memory includes cached
+files and is part of the scope charge. These figures overlap. The
+low-memory log records them even when no agent is running.
 
 Select a row to **Throttle agent** (a soft limit of 4% of RAM, at least
 256 MB), **Release throttle**, mute growth alerts for ten minutes, or
@@ -1011,17 +1039,36 @@ There is no automatic stop of a growing job.
 
 #### RAM guard
 
-The guard is on by default in `:settings` → **Away**. These thresholds
-apply to a 16 GiB or larger machine and scale down on smaller ones. Low
-swap or sustained stalls can bring protections on earlier. Restrictions
-ease after ten seconds of better readings.
+The guard is on by default in `:settings` → **Away**. Either low RAM or
+stalls can trigger each stage. The RAM thresholds scale down on machines
+with less than 16 GiB. Low swap or a combination of stalls and low RAM
+can trigger protections earlier.
 
-| Available RAM | What mico does |
-|---|---|
-| Under 4 GiB | Drops cached graphics, reduces image budgets and background scrollback, and uses one worker per transcript index. |
-| Under 2 GiB | Holds new agent launches and applies lower soft limits to background agents. The open chat retains access to the shared budget. |
-| Under 1 GiB | Tightens those limits, trims background raw history to 128 KiB per agent and saves terminal drafts. |
-| Under 512 MiB | Switches terminal graphics to text and offers workload controls through `:memory`. |
+| Stage | Available RAM | Full stalls | What mico does |
+|---|---|---|---|
+| Watch | Under 4 GiB | ≥ 5% | Drops cached graphics, reduces image budgets and background scrollback, uses one worker per transcript index and throttles fast-growing background agents. |
+| Low | Under 2 GiB | ≥ 10% | Holds new launches, probes and side questions. Throttles background agents, with tighter limits for fast growth. |
+| Critical | Under 1 GiB | ≥ 20% | Pauses indexing, transcript search and Git queries between jobs. Stops temporary command and model discovery processes so they can retry after recovery. Tightens background limits, trims raw history to 128 KiB per background agent and saves terminal drafts. |
+| Emergency | Under 512 MiB | ≥ 35% | Switches terminal graphics to text and can throttle even a foreground agent if it is growing rapidly. |
+
+Fast growth means at least 128 MiB/s for an agent tree holding at least
+512 MiB. The guard remembers each burst for 15 seconds. Automatic limits
+are soft and require **Agent RAM** and a writable scope.
+
+Terminal and web connections share a budget for unsent output. It starts
+at 128 MiB total and 64 MiB per client, halves at Watch and halves again at
+Critical. These limits measure message bytes. When space runs out, mico
+disconnects clients with the largest backlogs first. It also rejects
+terminal sizes above 1,048,576 cells to bound frame buffer allocations.
+Agents continue running. Reattach the terminal or reconnect the browser
+to get a fresh view.
+
+Mico takes the highest ten-second average of full memory stalls (PSI
+`full avg10`) across the host, your systemd user service and the agent
+slice. The log shows those readings in that order, with `-1` for unavailable
+sources. With no PSI readings, the RAM and swap checks still work. Each
+restriction lifts after 30 seconds in which both the RAM and stall readings
+indicate a less severe stage.
 
 At critical pressure with swap space and limited stalls, mico can ask
 [Linux to reclaim](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory)
@@ -1031,7 +1078,7 @@ also staggers restores after the first two agents. Agent RAM **off** disables au
 **off** keeps warnings and leaves the shared Agent RAM budget in place.
 Trimming raw scrollback leaves saved conversations intact.
 
-Below the critical threshold, mico saves a private plain-text copy of
+At Critical or Emergency, mico saves a private plain-text copy of
 unsent terminal drafts and queued messages every two seconds when changed.
 After a crash look for `recovery-<pid>.txt` under `$XDG_STATE_HOME/mico`
 (default `~/.local/state/mico`). The copy is limited to about 1 MiB and

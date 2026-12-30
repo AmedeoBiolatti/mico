@@ -11,6 +11,20 @@
 
 namespace mico {
 
+// Optional work must have a synchronous failure path when the process
+// cannot allocate a thread stack or the thread limit has been reached.
+template<class F>
+bool start_detached(F work) {
+  try {
+    std::thread(std::move(work)).detach();
+    return true;
+  } catch (const std::system_error&) {
+    return false;
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+}
+
 // Runs independent jobs on worker threads while the calling thread goes on
 // with its own work, handing back each result as it finishes. For index
 // passes over every transcript: each file is read on its own, and the UI
@@ -27,8 +41,17 @@ class Batch {
   Batch& operator=(const Batch&) = delete;
   ~Batch() { stop(); }
 
-  // Retire excess workers between files. Worker zero always drains the batch.
-  void conserve(bool on) { conserve_ = on; }
+  // Retire excess workers between files. The last worker can sleep until
+  // recovery without abandoning the pass or blocking the UI on a join.
+  void conserve(bool on, bool pause = false) {
+    {
+      std::lock_guard lock(mu_);
+      conserve_ = on;
+      paused_ = pause;
+    }
+    cv_.notify_all();
+  }
+  bool paused() const { return paused_; }
 
   // Starts work(slot) for every slot, on up to `threads` threads (at least
   // one). A batch still running is stopped first.
@@ -36,37 +59,33 @@ class Batch {
     stop();
     slots_ = std::move(slots);
     work_ = std::move(work);
-    done_ = std::make_unique<std::atomic<bool>[]>(slots_.size());
-    taken_.assign(slots_.size(), false);
+    done_.reset();
     left_ = slots_.size();
     finished_ = 0;
     next_ = 0;
     stopping_ = false;
     threads = std::max(1u, std::min<unsigned>(threads, unsigned(slots_.size())));
     if (conserve_) threads = 1;
-    for (unsigned t = 0; t < threads && !slots_.empty(); t++)
-      threads_.emplace_back([this, t] {
-        while (t == 0 || !conserve_) {
-          const size_t i = next_.fetch_add(1);
-          if (i >= slots_.size() || stopping_.load()) return;
-          work_(slots_[i]);
-          done_[i].store(true, std::memory_order_release);
-          {
-            std::lock_guard<std::mutex> lock(mu_);
-            finished_++;
-          }
-          cv_.notify_all();
-        }
-      });
+    if (slots_.empty()) return;
+    try {
+      done_ = std::make_unique<std::atomic<State>[]>(slots_.size());
+      for (unsigned t = 0; t < threads; t++)
+        threads_.emplace_back([this, t] { run(t); });
+    } catch (const std::system_error&) {
+      // Fewer workers will finish the pass. With none, collect reports
+      // failure for every slot so a caller never waits for a missing worker.
+    } catch (const std::bad_alloc&) {}
+    if (threads_.empty()) done_.reset();
   }
 
-  // Hands each slot finished since the last call to take(slot).
+  // Failed slots must not publish partial results or advance cached offsets.
   template <class F>
   void collect(F&& take) {
     for (size_t i = 0; i < slots_.size() && left_ > 0; i++) {
-      if (taken_[i] || !done_[i].load(std::memory_order_acquire)) continue;
-      take(slots_[i]);
-      taken_[i] = true;
+      const State result = done_ ? done_[i].load(std::memory_order_acquire) : State::Failed;
+      if (result == State::Waiting || result == State::Taken) continue;
+      take(slots_[i], result == State::Ready);
+      if (done_) done_[i] = State::Taken;
       left_--;
     }
     if (left_ == 0 && !threads_.empty()) join();
@@ -86,10 +105,14 @@ class Batch {
   // Abandons what has not started and waits for what has; results not yet
   // collected are dropped.
   void stop() {
-    stopping_ = true;
+    {
+      std::lock_guard lock(mu_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
     join();
     slots_.clear();
-    taken_.clear();
+    done_.reset();
     left_ = 0;
   }
 
@@ -101,6 +124,31 @@ class Batch {
   }
 
  private:
+  enum class State { Waiting, Ready, Failed, Taken };
+  void run(unsigned worker) {
+    for (;;) {
+      size_t i;
+      {
+        std::unique_lock lock(mu_);
+        cv_.wait(lock, [&] { return stopping_ || !paused_ || (worker && conserve_) || next_ >= slots_.size(); });
+        if (stopping_ || (worker && conserve_) || next_ >= slots_.size()) return;
+        i = next_++;
+      }
+      State state = State::Ready;
+      try {
+        work_(slots_[i]);
+      } catch (const std::bad_alloc&) {
+        state = State::Failed;
+      }
+      done_[i].store(state, std::memory_order_release);
+      {
+        std::lock_guard lock(mu_);
+        ++finished_;
+      }
+      cv_.notify_all();
+    }
+  }
+
   void join() {
     for (auto& t : threads_) t.join();
     threads_.clear();
@@ -108,11 +156,10 @@ class Batch {
 
   std::vector<Slot> slots_;
   std::function<void(Slot&)> work_;
-  std::unique_ptr<std::atomic<bool>[]> done_;
-  std::vector<bool> taken_;
+  std::unique_ptr<std::atomic<State>[]> done_;
   size_t left_ = 0;
-  std::atomic<size_t> next_{0};
-  std::atomic<bool> stopping_{false}, conserve_{false};
+  size_t next_ = 0;
+  bool stopping_ = false, conserve_ = false, paused_ = false;
   std::mutex mu_;
   std::condition_variable cv_;
   size_t finished_ = 0;  // under mu_

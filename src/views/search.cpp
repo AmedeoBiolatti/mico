@@ -28,7 +28,8 @@ class SearchView final : public Pane {
       run();
     }
     // A different folder or chat picked on the left: the same query, there.
-    if (app_->filter_version() != searched_version_ && search_.started()) run();
+    if ((deferred_ && !search_.paused()) ||
+        (app_->filter_version() != searched_version_ && search_.started())) run();
     p.clear(Style{th.text, th.panel});
     rows_.clear();
 
@@ -43,14 +44,18 @@ class SearchView final : public Pane {
 
     // What the search is doing.
     std::string status;
-    if (!search_.started()) {
+    if (deferred_) {
+      status = "Search paused (low RAM)";
+    } else if (!search_.started()) {
       status = "matches show as you type · \xE2\x86\x91/\xE2\x86\x93 choose · enter open · esc back";
     } else {
       status = std::to_string(search_.total_hits()) +
                (search_.total_hits() == 1 ? " match in " : " matches in ") +
                std::to_string(search_.chats_with_hits()) +
                (search_.chats_with_hits() == 1 ? " chat" : " chats") + " \xC2\xB7 " + scope;
-      if (!search_.complete())
+      if (search_.paused() && !search_.complete())
+        status += " · paused (low RAM)";
+      else if (!search_.complete())
         status += " \xC2\xB7 searching " + std::to_string(search_.files_done()) + "/" +
                   std::to_string(search_.files_total());
       else
@@ -109,7 +114,7 @@ class SearchView final : public Pane {
       case Key::Escape:
         if (!query_.empty()) {
           query_.clear();
-          search_.start({}, app_->store(), {});
+          run();
         } else {
           app_->open_tab(0);
         }
@@ -165,7 +170,12 @@ class SearchView final : public Pane {
     const Filters& f = app_->filters();
     // Only the chats the sidebar has selected: a folder, one chat, or all.
     searched_version_ = app_->filter_version();
-    search_.start(app_->filtered_projects(), app_->store(), query_.size() >= 2 ? query_ : std::string(),
+    deferred_ = search_.paused() && query_.size() >= 2;
+    if (deferred_ || query_.size() < 2) {
+      search_.start({}, app_->store(), {});
+      return;
+    }
+    search_.start(app_->filtered_projects(), app_->store(), query_,
                   SearchScope{f.density != Density::Minimal, f.show_tools(), f.show_meta()});
   }
   void open_selected() {
@@ -180,6 +190,7 @@ class SearchView final : public Pane {
 
   ChatSearch& search_;
   std::string query_;
+  bool deferred_ = false;
   int sel_ = 0, top_ = 0;
   uint64_t searched_version_ = 0;  // the filter the running search was for
   std::vector<std::pair<int, int>> rows_;  // (screen row, hit) of the last frame

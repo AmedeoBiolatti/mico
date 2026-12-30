@@ -458,8 +458,27 @@ void GitIndex::enqueue(Job job) {
     std::lock_guard<std::mutex> lock(mu_);
     jobs_.push_back(std::move(job));
   }
-  if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
+  start_worker();
   cv_.notify_one();
+}
+
+void GitIndex::pause(bool paused) {
+  {
+    std::lock_guard lock(mu_);
+    paused_ = paused;
+  }
+  cv_.notify_all();
+}
+
+void GitIndex::start_worker() {
+  if (paused_ || worker_.joinable() || !outstanding_ || now_ms() < retry_ms_) return;
+  try {
+    worker_ = std::thread([this] { work(); });
+  } catch (const std::system_error&) {
+    retry_ms_ = now_ms() + 2000;
+  } catch (const std::bad_alloc&) {
+    retry_ms_ = now_ms() + 2000;
+  }
 }
 
 void GitIndex::work() {
@@ -467,19 +486,29 @@ void GitIndex::work() {
     Job job;
     {
       std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+      cv_.wait(lock, [&] { return stop_ || (!paused_ && !jobs_.empty()); });
       if (stop_) return;
       job = std::move(jobs_.front());
       jobs_.pop_front();
     }
-    Done d;
-    {
-      logs::Doing doing("running git in", job.dir.c_str());
-      run(job, d);
+    // Keep ownership of the request until the result is queued. A failed
+    // allocation must neither publish a clean tree nor lose a queued flag.
+    for (;;) {
+      try {
+        Done d;
+        logs::Doing doing("running git in", job.dir.c_str());
+        run(job, d);
+        std::lock_guard lock(mu_);
+        done_.push_back(std::move(d));
+        done_.back().job = std::move(job);
+        break;
+      } catch (const std::bad_alloc&) {
+        std::unique_lock lock(mu_);
+        cv_.wait_for(lock, std::chrono::seconds(2), [&] { return stop_; });
+        cv_.wait(lock, [&] { return stop_ || !paused_; });
+        if (stop_) return;
+      }
     }
-    d.job = std::move(job);
-    std::lock_guard<std::mutex> lock(mu_);
-    done_.push_back(std::move(d));
   }
 }
 
@@ -650,6 +679,8 @@ bool GitIndex::take_blame(Blame& out) {
 }
 
 bool GitIndex::pump() {
+  if (paused_) return false;
+  start_worker();
   bool changed = false;
   std::vector<Done> done;
   {

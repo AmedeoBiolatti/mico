@@ -62,6 +62,7 @@ void ChatSearch::cancel() {
 
 bool ChatSearch::step(int budget_ms) {
   if (complete()) return true;
+  if (paused()) return false;
   if (!batch_.running() && ready_.empty()) {
     std::vector<Work> work(jobs_.size());
     for (size_t i = 0; i < jobs_.size(); i++) {
@@ -75,9 +76,9 @@ bool ChatSearch::step(int budget_ms) {
   }
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
   for (;;) {
-    batch_.collect([&](Work& w) {
+    batch_.collect([&](Work& w, bool ok) {
       const size_t i = size_t(w.job - jobs_.data());
-      done_[i] = std::move(w);
+      if (ok) done_[i] = std::move(w);
       ready_[i] = true;
     });
     // Newest first, as a single thread found them: a file waits for those
@@ -132,6 +133,11 @@ void ChatSearch::search_file(Work& w) {
   }
   ::close(fd);
   if (!map) return;
+  struct Mapping {
+    const char* data;
+    size_t size;
+    ~Mapping() { munmap(const_cast<char*>(data), size); }
+  } mapping{map, size};
   const std::string& fold = w.fold;
   const std::string_view all(map, size);
   Arena tmp;
@@ -217,7 +223,6 @@ void ChatSearch::search_file(Work& w) {
     });
     pos = b + 1;
   }
-  munmap(const_cast<char*>(map), size);
 }
 
 }  // namespace mico

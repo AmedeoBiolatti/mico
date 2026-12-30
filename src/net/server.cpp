@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,6 +23,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "base/parallel.h"
+#include "net/output.h"
 #include "net/proto.h"
 #include "term/encoder.h"
 #include "term/input.h"
@@ -36,6 +39,7 @@
 #include "net/web.h"
 #include "core/away.h"
 #include "core/opener.h"
+#include "core/scope.h"
 #include "ui/app.h"
 #include "ui/theme.h"
 
@@ -54,7 +58,6 @@ void on_term(int sig) { g_stop = sig; }
 struct Client {
   int fd = -1;
   std::string in;   // undecoded protocol bytes
-  std::string out;  // pending bytes to write
   InputDecoder dec;
   std::chrono::steady_clock::time_point escape_since{};
   Surface front;
@@ -63,6 +66,16 @@ struct Client {
   bool needs_full = true;
   bool set_background = true;  // tell the terminal the theme's background
   bool dead = false;
+  OutputQueue out;
+  explicit Client(OutputBudget& budget) : out(budget, dead) {}
+  void send(proto::Type type, std::string_view payload) {
+    while (!dead && type == proto::Type::Frame && payload.size() > proto::kMaxPayload) {
+      send(type, payload.substr(0, proto::kMaxPayload));
+      payload.remove_prefix(proto::kMaxPayload);
+    }
+    if (payload.size() > proto::kMaxPayload) { dead = true; return; }
+    out.append(5 + payload.size(), [&](auto& buf) { proto::encode(type, payload, buf); });
+  }
   bool mouse_on = true;   // what this terminal was last told
   bool mouse_any = false; // 1003 (any-event) vs 1002 (button-event) tracking
   // The window's focus, once the terminal has reported it (mode 1004).
@@ -115,14 +128,25 @@ int listen_socket(const std::string& path) {
   return fd;
 }
 
-// $XDG_STATE_HOME/mico/daemon: "pid started last_alive", unix seconds. There
-// while a daemon runs; removed when it stops as it should.
+// Keep the original three fields first for older versions. The scope is
+// named by the spawning client, whose pid differs from the daemon's.
 std::string pidfile_path() { return state_dir() + "/daemon"; }
 
 void write_pidfile(int64_t started) {
-  char b[96];
-  const int n = snprintf(b, sizeof b, "%d %lld %lld\n", int(getpid()), (long long)started, (long long)time(nullptr));
-  if (n > 0) write_file_atomic(pidfile_path(), std::string_view(b, size_t(n)));
+  static const std::string identity = [] {
+    std::string buf;
+    std::string boot(fs::read_prefix("/proc/sys/kernel/random/boot_id", 36, buf));
+    std::erase(boot, '-');
+    const std::string group = scope::current_group();
+    const std::string unit = group.ends_with(".scope") ? group.substr(group.rfind('/') + 1) : "-";
+    if (unit.starts_with("mico-daemon-")) {
+      const bool avoid = getxattr(group.c_str(), "user.oomd_avoid", nullptr, 0) >= 0;
+      MLOG("memory: %s ManagedOOMPreference=avoid %s", unit.c_str(), avoid ? "active" : "unverified");
+    }
+    return (boot.size() == 32 ? boot : "-") + " " + unit + "\n";
+  }();
+  write_file_atomic(pidfile_path(), std::to_string(getpid()) + " " + std::to_string(started) + " " +
+                    std::to_string(time(nullptr)) + " " + identity);
 }
 
 std::string clock_of(int64_t t) {
@@ -134,14 +158,6 @@ std::string clock_of(int64_t t) {
   return b;
 }
 
-// What a command prints, up to `cap` bytes and ten seconds; empty when it
-// cannot run.
-std::string capture(const std::vector<std::string>& argv, size_t cap) {
-  proc::Options opt;
-  opt.cap = cap;
-  return proc::capture(argv, opt).out;
-}
-
 // What became of the last daemon, found on a thread of its own: the
 // journal can take a moment, and the new daemon has agents to start.
 struct Postmortem {
@@ -151,11 +167,11 @@ struct Postmortem {
 };
 
 std::shared_ptr<Postmortem> check_last_daemon() {
-  std::string buf;
+  char boot[33]{}, scope_name[256]{};
   int pid = 0;
   long long started = 0, alive = 0;
   if (FILE* f = fopen(pidfile_path().c_str(), "r")) {
-    if (fscanf(f, "%d %lld %lld", &pid, &started, &alive) < 2) pid = 0;
+    if (fscanf(f, "%d %lld %lld %32s %255s", &pid, &started, &alive, boot, scope_name) < 2) pid = 0;
     fclose(f);
   }
   if (pid <= 0) return nullptr;
@@ -164,18 +180,25 @@ std::shared_ptr<Postmortem> check_last_daemon() {
   MLOG("the last daemon (pid %d, started %s, last seen %s) ended without stopping: killed, or crashed",
        pid, clock_of(started).c_str(), clock_of(alive ? alive : started).c_str());
   auto pm = std::make_shared<Postmortem>();
-  std::thread([pm, pid, started] {
-    const std::string since = "@" + std::to_string(started);
-    std::string journal = capture({"journalctl", "--no-pager", "-q", "-o", "short-iso", "--since", since,
-                                   "-g", "mico|oom|Killed"},
-                                  8u << 20);
-    // A journalctl without pattern matching (-g) prints nothing: read it all.
-    if (journal.empty())
-      journal = capture({"journalctl", "--no-pager", "-q", "-o", "short-iso", "--since", since}, 64u << 20);
+  auto inspect = [pm, pid, started, boot = std::string(boot), scope_name = std::string(scope_name)] {
+    // Newest first, so a noisy journal cannot push the kill past our cap.
+    std::vector<std::string> args{"journalctl", "--no-pager", "-q", "-r", "-o", "short-iso",
+                                  "--since", "@" + std::to_string(started)};
+    if (boot.size() == 32 && boot.find_first_not_of("0123456789abcdef") == boot.npos)
+      args.push_back("--boot=" + boot);
+    proc::Options opt;
+    opt.cap = 2u << 20;
+    args.push_back("--grep=mico|oom|Killed");
+    auto result = proc::capture(args, opt);
+    if (result.ran && result.exit_code > 0 && result.out.empty()) {
+      args.pop_back();  // Older journalctl without --grep.
+      result = proc::capture(args, opt);
+    }
+    const auto& journal = result.out;
     const std::string me = " " + std::to_string(pid) + " (mico)";
     const std::string killed = "Killed process " + std::to_string(pid) + " ";
     // The lines about it, then the lines about the unit it was killed with.
-    std::string unit, when, how;
+    std::string unit = scope_name.ends_with(".scope") ? scope_name : "", when, how;
     std::vector<std::string> lines;
     size_t at = 0;
     while (at < journal.size()) {
@@ -184,7 +207,7 @@ std::shared_ptr<Postmortem> check_last_daemon() {
       const std::string l = journal.substr(at, e - at);
       at = e + 1;
       if (l.find(me) == std::string::npos && l.find(killed) == std::string::npos) continue;
-      lines.push_back(l);
+      if (lines.size() < 16) lines.push_back(l);
       if (when.empty()) when = l.substr(0, l.find(' '));
       // "…systemd[3166]: app-gnome-kitty-55828.scope: Killing process …"
       const size_t k = l.find(": Killing process");
@@ -201,10 +224,16 @@ std::shared_ptr<Postmortem> check_last_daemon() {
         if (e == std::string::npos) e = journal.size();
         const std::string l = journal.substr(at, e - at);
         at = e + 1;
-        if (l.find(unit) == std::string::npos || std::find(lines.begin(), lines.end(), l) != lines.end()) continue;
+        // Candidate listings, other scopes and ordinary start/stop messages
+        // are not evidence of a kill. oomd often logs only the cgroup path.
+        const bool killed_scope = l.find("systemd-oomd[") != l.npos && l.find("]: Killed /") != l.npos &&
+                                  l.find("/" + unit + " due to ") != l.npos;
+        const bool reported = l.find(" " + unit + ": systemd-oomd killed ") != l.npos;
+        if (!killed_scope && !reported) continue;
         lines.push_back(l);
-        if (l.find("systemd-oomd") != std::string::npos || l.find("oom-kill") != std::string::npos)
-          how = "systemd-oomd, for memory pressure, with everything in " + unit;
+        when = l.substr(0, l.find(' '));
+        how = "systemd-oomd, for memory pressure, with everything in " + unit;
+        break;
       }
     }
     for (size_t i = 0; i < lines.size() && i < 16; i++) MLOG("the last daemon, from the journal: %s", lines[i].c_str());
@@ -219,14 +248,21 @@ std::shared_ptr<Postmortem> check_last_daemon() {
     std::lock_guard<std::mutex> lock(pm->mu);
     pm->status = std::move(status);
     pm->done = true;
-  }).detach();
+  };
+  if (!start_detached([inspect = std::move(inspect), pm] {
+        try { inspect(); }
+        catch (const std::bad_alloc&) {
+          std::lock_guard lock(pm->mu);
+          pm->done = true;
+        }
+      })) return nullptr;
   return pm;
 }
 
 void flush_client(Client& c) {
   while (!c.out.empty()) {
     ssize_t n = write(c.fd, c.out.data(), c.out.size());
-    if (n > 0) { c.out.erase(0, size_t(n)); continue; }
+    if (n > 0) { c.out.consume(size_t(n)); continue; }
     if (n < 0 && errno == EINTR) continue;
     break;  // EAGAIN: the rest goes out on the next POLLOUT
   }
@@ -241,18 +277,20 @@ std::string installed_exe() {
   return path;
 }
 
-void carry_clients(Handoff& h, std::vector<std::unique_ptr<Client>>& clients) {
+void carry_clients(Handoff& h, std::vector<std::unique_ptr<Client>>& clients, OutputBudget& outputs) {
   h.items(clients, [&](std::unique_ptr<Client>& c) {
-    if (h.reading()) c = std::make_unique<Client>();
-    h.fields(c->fd, c->in, c->out, c->dec, c->w, c->h, c->hello, c->dead,
+    if (h.reading()) c = std::make_unique<Client>(outputs);
+    bool dead = c->dead;
+    h.fields(c->fd, c->in, c->out, c->dec, c->w, c->h, c->hello, dead,
              c->mouse_on, c->mouse_any, c->focused, c->focus_known,
              c->caps.kitty, c->caps.sixel, c->caps.tmux, c->caps.cell_w, c->caps.cell_h,
              c->caps.notify, c->reset_requested);
     if (h.reading()) {
+      c->dead |= dead;  // A queue over budget was dropped during handoff.
       if (fcntl(c->fd, F_SETFD, FD_CLOEXEC) < 0) h.fail();
       c->escape_since = std::chrono::steady_clock::now();
       if (c->reset_requested) {
-        proto::encode(proto::Type::ResetResult, {}, c->out);
+        c->send(proto::Type::ResetResult, {});
         c->reset_requested = false;
       }
     }
@@ -272,9 +310,9 @@ struct MaintenanceJob {
 std::shared_ptr<MaintenanceJob> start_maintenance(App::Maintenance request) {
   auto job = std::make_shared<MaintenanceJob>();
   const std::string self = installed_exe();
-  std::thread([job, self, request] {
+  job->status = "Could not run maintenance · insufficient resources";
+  auto work = [job, self, request](int& executable) {
     std::string status;
-    int executable = -1;
     bool ready = true;
     if (request != App::Maintenance::Reset) {
       proc::Options opt;
@@ -309,14 +347,24 @@ std::shared_ptr<MaintenanceJob> start_maintenance(App::Maintenance request) {
     job->executable = executable;
     job->status = std::move(status);
     job->done = true;
-  }).detach();
+  };
+  if (!start_detached([job, work = std::move(work)] {
+        int fd = -1;
+        try { work(fd); }
+        catch (const std::bad_alloc&) {
+          if (fd >= 0) close(fd);
+          std::lock_guard lock(job->mu);
+          job->done = true;
+        }
+      })) job->done = true;
   return job;
 }
 
 // Success never returns: exec keeps this pid, its children and the open ptys.
 // On any failure, restore CLOEXEC and keep serving the existing workspace.
 std::string reload_daemon(int executable, int listener, int64_t started,
-                          Workspace& ws, App& app, std::vector<std::unique_ptr<Client>>& clients) {
+                          Workspace& ws, App& app, std::vector<std::unique_ptr<Client>>& clients,
+                          OutputBudget& outputs) {
   app.save_view_if_changed();
   // The next renderer starts its image ids afresh. Drop the old placements
   // after any queued image chunks, then let the full repaint send new ones.
@@ -325,7 +373,7 @@ std::string reload_daemon(int executable, int listener, int64_t started,
     for (const auto& im : c->images.images) ids.push_back(im.first);
     std::string pictures;
     math::free_images(ids, c->images, pictures, c->caps.tmux);
-    if (!pictures.empty()) proto::encode(proto::Type::Frame, pictures, c->out);
+    if (!pictures.empty()) c->send(proto::Type::Frame, pictures);
     c->needs_full = true;
   }
   app.force_redraw();
@@ -337,7 +385,7 @@ std::string reload_daemon(int executable, int listener, int64_t started,
   text::handoff(state);
   ws.handoff(state);
   app.handoff(state);
-  carry_clients(state, clients);
+  carry_clients(state, clients, outputs);
   if (!state.flush() || lseek(fd, 0, SEEK_SET) < 0) {
     close(fd);
     return "could not write reload state; agents are still running";
@@ -410,7 +458,7 @@ void deliver_notices(App& app, std::vector<std::unique_ptr<Client>>& clients) {
     if (watched) continue;
     for (auto& c : clients) {
       if (!c->hello || !App::announce(n, c->focus_known, c->focused)) continue;
-      proto::encode(proto::Type::Frame, App::notice_seq(n, c->caps.notify), c->out);
+      c->send(proto::Type::Frame, App::notice_seq(n, c->caps.notify));
       flush_client(*c);
     }
   }
@@ -483,9 +531,9 @@ void send_frame(App& app, const Surface& back, Client& c, const std::string& cli
   }
   constexpr size_t kPart = 4u << 20;
   for (size_t off = 0; off < pictures.size(); off += kPart)
-    proto::encode(proto::Type::Frame, std::string_view(pictures).substr(off, kPart), c.out);
+    c.send(proto::Type::Frame, std::string_view(pictures).substr(off, kPart));
 
-  if (!frame.empty()) proto::encode(proto::Type::Frame, frame, c.out);
+  if (!frame.empty()) c.send(proto::Type::Frame, frame);
   c.needs_full = false;
   flush_client(c);
 }
@@ -494,9 +542,13 @@ void send_frame(App& app, const Surface& back, Client& c, const std::string& cli
 // as if typed here.
 void read_client(App& app, Client& c) {
   char buf[16384];
-  for (;;) {
+  for (int i = 0; i < 16; ++i) {
     ssize_t n = read(c.fd, buf, sizeof buf);
-    if (n > 0) { c.in.append(buf, size_t(n)); continue; }
+    if (n > 0) {
+      try { c.in.append(buf, size_t(n)); }
+      catch (const std::bad_alloc&) { c.dead = true; return; }
+      continue;
+    }
     if (n == 0) c.dead = true;
     else if (errno == EINTR) continue;
     break;
@@ -505,19 +557,15 @@ void read_client(App& app, Client& c) {
   proto::Type t;
   std::string payload;
   while (proto::decode(c.in, &t, &payload)) {
+    if ((t == proto::Type::Hello || t == proto::Type::Resize) &&
+        !proto::decode_size(payload, &c.w, &c.h)) { c.dead = true; return; }
     switch (t) {
       case proto::Type::Hello:
-        if (proto::decode_size(payload, &c.w, &c.h)) {
-          c.hello = true;
-          c.needs_full = true;
-          proto::decode_caps(payload, &c.caps);
-        }
-        break;
+        c.hello = true;
+        [[fallthrough]];
       case proto::Type::Resize:
-        if (proto::decode_size(payload, &c.w, &c.h)) {
-          c.needs_full = true;
-          proto::decode_caps(payload, &c.caps);
-        }
+        c.needs_full = true;
+        proto::decode_caps(payload, &c.caps);
         break;
       case proto::Type::Input:
         // The client never decodes; it forwards what its terminal
@@ -540,7 +588,7 @@ void read_client(App& app, Client& c) {
           // A link this client's user clicked opens on their machine,
           // which is where the client runs, not necessarily the daemon.
           if (std::string url = app.take_open_url(); !url.empty())
-            proto::encode(proto::Type::OpenUrl, url, c.out);
+            c.send(proto::Type::OpenUrl, url);
         }
         c.escape_since = std::chrono::steady_clock::now();
         break;
@@ -641,12 +689,13 @@ int run_daemon(int handoff_fd) {
                    " that " + (restored == 1 ? "was" : "were") + " running when mico stopped");
   // The web view, when it is turned on (:web on): a second kind of client,
   // given state rather than frames.
-  WebServer web(workspace);
+  OutputBudget outputs;
+  WebServer web(workspace, outputs);
   Surface back;
   std::vector<std::unique_ptr<Client>> clients;
   if (handoff_fd >= 0) {
     app.handoff(state);
-    carry_clients(state, clients);
+    carry_clients(state, clients, outputs);
     if (!state.finished()) {
       MLOG("incomplete reload state");
       return 1;
@@ -686,11 +735,11 @@ int run_daemon(int handoff_fd) {
       if (maintenance->done) {
         std::string status = maintenance->status;
         if (maintenance->executable >= 0)
-          status = reload_daemon(maintenance->executable, lfd, started, workspace, app, clients);
+          status = reload_daemon(maintenance->executable, lfd, started, workspace, app, clients, outputs);
         app.set_status(status);
         MLOG("maintenance: %s", status.c_str());
         for (auto& c : clients) if (c->reset_requested) {
-          proto::encode(proto::Type::ResetResult, status, c->out);
+          c->send(proto::Type::ResetResult, status);
           c->reset_requested = false;
         }
         dirty = true;
@@ -717,6 +766,10 @@ int run_daemon(int handoff_fd) {
     }
     app.save_view_if_changed();
 
+    const auto stage = workspace.memory_status().stage();
+    const size_t per_client = stage >= memory::Stage::Critical ? 16u << 20 :
+                              stage >= memory::Stage::Watch ? 32u << 20 : 64u << 20;
+    outputs.limits(per_client, 2 * per_client);
     deliver_notices(app, clients);
     web.sync();
     web.pump();
@@ -762,7 +815,10 @@ int run_daemon(int handoff_fd) {
       if (app.take_redraw())
         for (auto& c : clients) c->needs_full = true;
       for (auto& c : clients)
-        if (c->hello) send_frame(app, back, *c, clip, evicted, images, theme_bg);
+        if (c->hello && !c->dead) {
+          try { send_frame(app, back, *c, clip, evicted, images, theme_bg); }
+          catch (const std::bad_alloc&) { c->dead = true; }
+        }
     }
 
     fds.clear();
@@ -795,9 +851,11 @@ int run_daemon(int handoff_fd) {
         int cfd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
         if (cfd < 0) break;
         set_nonblock(cfd);
-        auto c = std::make_unique<Client>();
-        c->fd = cfd;
-        clients.push_back(std::move(c));
+        try {
+          auto c = std::make_unique<Client>(outputs);
+          c->fd = cfd;
+          clients.push_back(std::move(c));
+        } catch (const std::bad_alloc&) { close(cfd); break; }
         MLOG("client connected (fd %d), %zu attached", cfd, clients.size());
       }
     }
@@ -809,7 +867,7 @@ int run_daemon(int handoff_fd) {
 
       if (re & POLLOUT) flush_client(c);
 
-      if (re & POLLIN) read_client(app, c);
+      if (!c.dead && (re & POLLIN)) read_client(app, c);
     }
 
     flush_escapes(app, clients);
@@ -840,7 +898,7 @@ int run_daemon(int handoff_fd) {
   close(lfd);
   unlink(path.c_str());
   for (auto& c : clients) {
-    proto::encode(proto::Type::Detach, {}, c->out);
+    c->send(proto::Type::Detach, {});
     flush_client(*c);
     close(c->fd);
   }

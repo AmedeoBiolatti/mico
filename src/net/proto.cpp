@@ -67,8 +67,12 @@ bool decode_caps(std::string_view p, GfxCaps* caps) {
 
 bool decode_size(std::string_view p, int* w, int* h) {
   if (p.size() < 4) return false;
-  *w = int(uint8_t(p[0])) | int(uint8_t(p[1])) << 8;
-  *h = int(uint8_t(p[2])) | int(uint8_t(p[3])) << 8;
+  const int width = int(uint8_t(p[0])) | int(uint8_t(p[1])) << 8;
+  const int height = int(uint8_t(p[2])) | int(uint8_t(p[3])) << 8;
+  // Bound the frame buffers before a bogus window size reaches resize().
+  if (size_t(width) * size_t(height) > (1u << 20)) return false;
+  *w = width;
+  *h = height;
   return true;
 }
 

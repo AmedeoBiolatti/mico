@@ -86,6 +86,7 @@ class ToolsView final : public Pane {
       x += p.text_clipped(x, r, scope + " \xC2\xB7 " + kPeriods[span_].label, Style{th.accent, th.panel},
                           std::max(0, W - x - 1));
       std::string state = index_.complete() ? "" : "  reading " + std::to_string(index_.done()) + "/" + std::to_string(index_.total());
+      if (index_.paused()) state = "  paused (low RAM)";
       p.text_clipped(x, r, state + "    t time range \xC2\xB7 a " + (app_->all_folders() ? "this folder" : "all folders"),
                      Style{th.dim, th.panel}, std::max(0, W - x - 1));
     });
@@ -307,6 +308,7 @@ int64_t period_start_ms(int i) {
 }
 
 void poll_activity(App& app, ActivityIndex& index, int64_t& next_pass) {
+  if (index.paused()) return;
   const int64_t now = int64_t(time(nullptr));
   if (index.complete()) {
     if (now < next_pass) return;

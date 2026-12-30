@@ -14,12 +14,13 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
 
 #include "base/base64.h"
+#include "base/parallel.h"
 #include "math/deflate.h"
 
 #define STBI_ONLY_PNG
@@ -513,54 +514,64 @@ struct Job {
 struct Workers {
   std::mutex mu;
   std::condition_variable cv;
-  std::deque<Job> todo;
-  std::vector<Job> done;
+  // Move nodes between lists without allocating on the worker, even
+  // when the result is an allocation failure.
+  std::list<Job> todo, done;
   size_t busy = 0;
   // The UI thread's own: ids queued or under way, and ids that failed.
   std::unordered_set<uint32_t> asked, failed;
 
   void run() {
     for (;;) {
-      Job j;
+      std::list<Job> current;
       {
         std::unique_lock<std::mutex> lock(mu);
         cv.wait(lock, [&] { return !todo.empty(); });
-        j = std::move(todo.back());
-        todo.pop_back();
+        current.splice(current.end(), todo, std::prev(todo.end()));
         busy++;
       }
-      if (j.rgba.empty()) {
-        Decoded d;
-        if (decode_shared(*j.encoded, d)) {
-          Image shape;
-          shape.w = j.w, shape.h = j.h, shape.fit_w = j.fit_w, shape.fit_h = j.fit_h;
-          j.rgba = fit(shape, d);
+      Job& j = current.front();
+      try {
+        if (j.rgba.empty()) {
+          Decoded d;
+          if (decode_shared(*j.encoded, d)) {
+            Image shape;
+            shape.w = j.w, shape.h = j.h, shape.fit_w = j.fit_w, shape.fit_h = j.fit_h;
+            j.rgba = fit(shape, d);
+          }
         }
-      }
-      if (!j.rgba.empty()) {
-        const std::string z = zlib_compress(j.rgba.data(), j.rgba.size());
-        base64_encode(reinterpret_cast<const uint8_t*>(z.data()), z.size(), j.wire);
-        j.ok = true;
+        if (!j.rgba.empty()) {
+          const std::string z = zlib_compress(j.rgba.data(), j.rgba.size());
+          base64_encode(reinterpret_cast<const uint8_t*>(z.data()), z.size(), j.wire);
+          j.ok = true;
+        }
+      } catch (const std::bad_alloc&) {
+        j.ok = false;
       }
       std::lock_guard<std::mutex> lock(mu);
       busy--;
-      done.push_back(std::move(j));
+      done.splice(done.end(), current);
     }
   }
 };
 
 Workers* active_workers = nullptr;
 
-Workers& workers() {
-  // Never torn down: the threads sleep until the process ends.
-  static Workers* w = [] {
-    auto* p = new Workers;
-    active_workers = p;
+Workers* workers() {
+  // Never torn down: the threads sleep until the process ends. A failed
+  // first attempt can be retried on a later frame.
+  if (active_workers) return active_workers;
+  try {
+    auto p = std::make_unique<Workers>();
     const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 3u);
-    for (unsigned i = 0; i < n; i++) std::thread([p] { p->run(); }).detach();
-    return p;
-  }();
-  return *w;
+    for (unsigned i = 0; i < n; i++) {
+      if (start_detached([pool = p.get()] { pool->run(); })) continue;
+      if (!i) return nullptr;
+      break;
+    }
+    active_workers = p.release();
+  } catch (const std::bad_alloc&) {}
+  return active_workers;
 }
 
 // Pictures waiting longer than this many newer ones have scrolled past: not
@@ -600,7 +611,8 @@ bool kitty_wire(const Image& im) {
     remember(im);
     return true;
   }
-  Workers& wk = workers();
+  if (!workers()) return false;
+  Workers& wk = *active_workers;
   if (wk.failed.count(im.id) || wk.asked.count(im.id)) return false;
   Job j;
   j.id = im.id;
@@ -630,8 +642,8 @@ void cancel_picture_queue() {
 
 bool collect_prepared() {
   if (!active_workers) return false;
-  Workers& wk = workers();
-  std::vector<Job> got;
+  Workers& wk = *active_workers;
+  std::list<Job> got;
   {
     std::lock_guard<std::mutex> lock(wk.mu);
     if (wk.done.empty()) return false;
@@ -664,7 +676,7 @@ void prefetch(uint32_t id) {
 
 bool preparing() {
   if (!active_workers) return false;
-  Workers& wk = workers();
+  Workers& wk = *active_workers;
   if (wk.asked.empty()) return false;
   std::lock_guard<std::mutex> lock(wk.mu);
   return !wk.todo.empty() || wk.busy > 0 || !wk.done.empty();
