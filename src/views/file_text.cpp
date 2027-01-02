@@ -152,6 +152,7 @@ void FileText::render(Painter& p, const Theme& th) {
       if (seg.attr & md::kAttrItalic) style.a |= attr::kItalic;
       if (seg.attr & md::kAttrDim) style.a |= attr::kDim;
       if (seg.attr & md::kAttrStrike) style.a |= attr::kStrike;
+      apply_paint(style, seg.paint, th);
       // To be read, not clicked: its links never join the chat's hit map.
       x += p.text_clipped(x, y, text, style, std::max(0, p.width() - x));
     }

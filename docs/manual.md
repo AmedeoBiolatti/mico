@@ -1885,6 +1885,26 @@ Without images it is drawn in cells (braille by default). A histogram
 series as a one-line sparkline with its last value; a heatmap (`"z"` rows,
 `"labels"`, `"ylabels"`) colours its cells on viridis.
 
+A heatmap writes each value in its cell when they all fit, as text on the
+cell's colour, so it copies as numbers and needs no images. When they do not
+fit, or with `"show_values": false`, it is colours alone with the range under
+them: a picture where there are images, coloured cells elsewhere. One with
+more columns than the chat is wide shows the mean of a few in each cell.
+
+`"log_x": true` and `"log_y": true` make an axis logarithmic, and leave out
+what is zero or below. The x axis is marked in powers of ten, or of two when
+every x is one (batch sizes, thread counts). A histogram with `"log_x"` has
+bins that are equally wide on that axis.
+
+`"x"` may be text instead of numbers, inline or as a column of a file: it names
+the bars, or the points along a line (dates, versions), which are then evenly
+spaced and labelled as often as there is room. Bars given numbers for `"x"`,
+such as years, are named by them. A column that mixes the two names bars with
+all of it; along a line its text is a gap. CSV cells in quotes may hold commas.
+A heatmap reads a file as a table: a row for each of its rows, named by the
+`"x"` column, and a column for each of `"y"`, or for every other column of
+numbers.
+
 Bars with values below zero grow left from the axis, which moves in to make
 room, each with its value at its end. A line or scatter chart whose values
 change sign has a line across it at zero. `"color"` on a series picks one of

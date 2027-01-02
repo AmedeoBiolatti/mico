@@ -46,4 +46,15 @@ Style ink_style(Style base, md::Ink ink, const Theme& th) {
   return base;
 }
 
+void apply_paint(Style& st, uint16_t paint, const Theme& th) {
+  if (!paint) return;
+  const md::Paint pt = md::paint(paint);
+  const auto colour = [&](Color c) {
+    const int n = md::palette_index(c);
+    return n >= 0 ? th.ansi[n] : c;
+  };
+  if (pt.fg != kDefaultColor) st.fg = colour(pt.fg);
+  if (pt.bg != kDefaultColor) st.bg = colour(pt.bg);
+}
+
 }  // namespace mico

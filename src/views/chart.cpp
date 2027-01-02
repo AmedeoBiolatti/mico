@@ -42,6 +42,14 @@ std::string str(const js::Value& v) {
   return s;
 }
 
+// Whether all of `s` is a number, and not only its start: "3" but not "3-layer"
+// or "2024-01-05".
+bool is_number(std::string_view s) {
+  double d;
+  const auto r = std::from_chars(s.data(), s.data() + s.size(), d);
+  return r.ec == std::errc() && r.ptr == s.data() + s.size();
+}
+
 // Numbers into `nums`; strings, when every entry is one, into `labels`.
 void values(const js::Value& arr, std::vector<double>& nums, std::vector<std::string>* labels) {
   bool all_strings = labels != nullptr;
@@ -52,7 +60,7 @@ void values(const js::Value& arr, std::vector<double>& nums, std::vector<std::st
     else all_strings = false;
     return nums.size() < 1000000;
   });
-  if (all_strings && !strs.empty() && std::isnan(nums.front())) {
+  if (all_strings && !std::all_of(strs.begin(), strs.end(), is_number)) {
     *labels = std::move(strs);
     nums.clear();
   }
@@ -65,6 +73,13 @@ std::vector<Role> colors(const js::Value& v) {
   else if (v.is_array())
     js::scan_array(v.raw, [&](const js::Value& e) { out.push_back(role_of(str(e))); return out.size() < 1000; });
   return out;
+}
+
+// Bars given numbers for x are named by them.
+void name_bars(Spec& s) {
+  if (s.kind != Spec::Kind::Bar || !s.labels.empty() || s.series.empty()) return;
+  const auto& x = s.series.front().x;
+  for (size_t i = 0; i < x.size() && i < 200; i++) s.labels.push_back(value_label(x[i]));
 }
 
 // The chart's own colours to its series: a lone one takes them all (a bar
@@ -96,6 +111,49 @@ BarRange bar_range(const Spec& s, size_t n) {
   return r;
 }
 
+double XAxis::at(double v) const {
+  if (!log) return v;
+  return v > 0 ? base == 2 ? std::log2(v) : std::log10(v) : kNaN;
+}
+
+double XAxis::value(double at) const { return log ? std::pow(double(base), at) : at; }
+
+std::string XAxis::label(double at) const {
+  if (names) {
+    const long i = std::lround(at);
+    return i >= 0 && size_t(i) < names->size() ? text::ellipsize((*names)[size_t(i)], 16) : std::string();
+  }
+  // Decades too small or large for a plain number: 1e-5.
+  if (log && base == 10 && at == std::round(at) && (at < -3 || at >= 12)) return "1e" + std::to_string(int(at));
+  return format_number(value(at));
+}
+
+XAxis x_axis(const Spec& s) {
+  XAxis a;
+  a.log = s.log_x;
+  if (s.kind == Spec::Kind::Hist) return a;
+  const bool numbered = std::any_of(s.series.begin(), s.series.end(), [](const Series& ser) { return !ser.x.empty(); });
+  if (!numbered && !s.labels.empty()) {
+    a.log = false;
+    a.names = &s.labels;
+  }
+  if (!a.log || !numbered) return a;
+  bool twos = true, several = false;
+  double first = 0;
+  for (const auto& ser : s.series) {
+    twos &= !ser.x.empty();
+    for (double x : ser.x) {
+      if (!(x > 0) || !std::isfinite(x)) continue;
+      int e;
+      twos &= std::frexp(x, &e) == 0.5;
+      several |= first > 0 && x != first;
+      first = x;
+    }
+  }
+  if (twos && several) a.base = 2;
+  return a;
+}
+
 bool parse(std::string_view json, Spec& out, std::string* error) {
   out = Spec{};
   size_t a = json.find_first_not_of(" \t\r\n");
@@ -116,7 +174,9 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
     } else if (k == "title") out.title = str(v);
     else if (k == "xlabel") out.xlabel = str(v);
     else if (k == "ylabel") out.ylabel = str(v);
+    else if (k == "log_x" || k == "logx") out.log_x = v.is_true();
     else if (k == "log_y" || k == "logy") out.log_y = v.is_true();
+    else if (k == "show_values") out.show_values = v.is_true();
     else if (k == "height") out.height = int(number(v));
     else if (k == "marker") {
       const std::string m = str(v);
@@ -192,7 +252,7 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
     if (y.is_string()) out.ycols.push_back(str(y));
     else if (y.is_array())
       js::scan_array(y.raw, [&](const js::Value& v) { out.ycols.push_back(str(v)); return true; });
-    if (out.ycols.empty()) {
+    if (out.ycols.empty() && out.kind != Spec::Kind::Heatmap) {  // a heatmap takes every column
       if (error) *error = "a chart from a file needs \"y\": the column(s) to plot";
       return false;
     }
@@ -229,6 +289,7 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
     if (!s.y.empty()) out.series.push_back(std::move(s));
   }
   share_colors(out);
+  name_bars(out);
   if (out.kind == Spec::Kind::Heatmap) {
     if (out.z.empty() || out.z.front().empty()) {
       if (error) *error = "a heatmap needs \"z\": rows of values";
@@ -246,10 +307,12 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
 Spec binned(const Spec& s) {
   if (s.kind != Spec::Kind::Hist || s.series.empty()) return s;
   Spec out = s;
+  // Along the axis, so bins on a log one are as wide as each other.
+  const XAxis axis = x_axis(s);
   std::vector<double> v;
   for (const auto& ser : s.series)
-    for (double x : ser.y)
-      if (std::isfinite(x)) v.push_back(x);
+    for (double y : ser.y)
+      if (const double x = axis.at(y); std::isfinite(x)) v.push_back(x);
   out.series.assign(1, Series{});
   out.series[0].name = s.series[0].name;
   out.series[0].colors = s.series[0].colors;
@@ -285,10 +348,17 @@ struct Table {
   int64_t size = -1;
   std::vector<std::string> names;
   std::vector<std::vector<double>> cols;
+  std::vector<char> numbers;  // whether a column has any
+  // The x column's cells as written, once one of them is not a number. Only
+  // that column's: a log's messages are not worth keeping.
+  std::string xcol;
+  int x = -1;
+  std::vector<std::string> text;
 };
 
 // A few recently read files. A chat redraws its charts on every relayout
-// (a resize, a density change), and a metrics file can be large.
+// (a resize, a density change), and a metrics file can be large. One each for
+// the x columns it is read with.
 struct Cache {
   std::string path;
   Table table;
@@ -301,14 +371,67 @@ std::vector<Cache>& cache() {
 int column(Table& t, const std::string& name) {
   for (size_t i = 0; i < t.names.size(); i++)
     if (t.names[i] == name) return int(i);
+  if (name == t.xcol) t.x = int(t.names.size());
   t.names.push_back(name);
   t.cols.emplace_back();
+  t.numbers.push_back(0);
   return int(t.names.size() - 1);
 }
 
+// Puts a cell, as written, at `row` of column `c`; rows it missed are gaps.
+// "12ms" still plots as 12.
+void set_cell(Table& t, int c, size_t row, std::string_view cell) {
+  double d = kNaN;
+  const auto r = std::from_chars(cell.data(), cell.data() + cell.size(), d);
+  if (r.ec != std::errc()) d = kNaN;
+  const bool number = is_number(cell);
+  auto& col = t.cols[size_t(c)];
+  col.resize(row, kNaN);
+  col.push_back(d);
+  if (number && std::isfinite(d)) t.numbers[size_t(c)] = 1;
+  if (c != t.x) return;
+  if (t.text.empty()) {
+    if (number || cell.empty()) return;
+    for (size_t i = 0; i < row; i++) t.text.push_back(value_label(col[i]));
+  }
+  t.text.resize(row);
+  std::string& s = t.text.emplace_back();
+  for (size_t i = 0; i < cell.size() && s.size() < 200; i++) {
+    s += uint8_t(cell[i]) < 0x20 ? ' ' : cell[i];
+    if (cell.substr(i, 2) == "\"\"") i++;  // a quote in a quoted cell
+  }
+}
+
+// One line's cells. Those in quotes may hold the separator.
+void split(std::string_view line, char sep, std::vector<std::string_view>& cells) {
+  const auto trim = [](std::string_view s) {
+    while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+    while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
+    return s;
+  };
+  cells.clear();
+  for (size_t a = 0;;) {
+    while (a < line.size() && line[a] == ' ') a++;
+    size_t end = a;
+    if (a < line.size() && line[a] == '"') {
+      end = ++a;
+      while (end < line.size() && (line[end] != '"' || line.substr(end + 1, 1) == "\""))
+        end += line[end] == '"' ? 2 : 1;  // "" is a quote within
+      cells.push_back(trim(line.substr(a, end - a)));
+      end = line.find(sep, std::min(end, line.size()));
+    } else {
+      end = line.find(sep, a);
+      cells.push_back(trim(line.substr(a, end == std::string_view::npos ? end : end - a)));
+    }
+    if (end == std::string_view::npos) break;
+    a = end + 1;
+  }
+}
+
 void read_csv(std::string_view data, Table& t) {
-  bool header = true;
+  char sep = 0;  // as the header has it
   std::vector<int> idx;
+  std::vector<std::string_view> cells;
   size_t row = 0;
   for (size_t pos = 0; pos < data.size();) {
     size_t nl = data.find('\n', pos);
@@ -317,32 +440,14 @@ void read_csv(std::string_view data, Table& t) {
     pos = nl + 1;
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     if (line.empty()) continue;
-    const char sep = line.find('\t') != std::string_view::npos && line.find(',') == std::string_view::npos ? '\t' : ',';
-    std::vector<std::string_view> cells;
-    for (size_t a = 0;;) {
-      const size_t b = line.find(sep, a);
-      std::string_view c = line.substr(a, b == std::string_view::npos ? std::string_view::npos : b - a);
-      while (!c.empty() && (c.front() == ' ' || c.front() == '"')) c.remove_prefix(1);
-      while (!c.empty() && (c.back() == ' ' || c.back() == '"')) c.remove_suffix(1);
-      cells.push_back(c);
-      if (b == std::string_view::npos) break;
-      a = b + 1;
-    }
-    if (header) {
-      header = false;
+    if (!sep) {
+      sep = line.find('\t') != std::string_view::npos && line.find(',') == std::string_view::npos ? '\t' : ',';
+      split(line, sep, cells);
       for (auto c : cells) idx.push_back(column(t, std::string(c)));
       continue;
     }
-    for (size_t i = 0; i < idx.size(); i++) {
-      double d = kNaN;
-      if (i < cells.size() && !cells[i].empty()) {
-        const auto r = std::from_chars(cells[i].data(), cells[i].data() + cells[i].size(), d);
-        if (r.ec != std::errc()) d = kNaN;
-      }
-      auto& col = t.cols[size_t(idx[i])];
-      col.resize(row, kNaN);
-      col.push_back(d);
-    }
+    split(line, sep, cells);
+    for (size_t i = 0; i < idx.size(); i++) set_cell(t, idx[i], row, i < cells.size() ? cells[i] : std::string_view());
     row++;
   }
   for (auto& c : t.cols) c.resize(row, kNaN);
@@ -350,6 +455,7 @@ void read_csv(std::string_view data, Table& t) {
 
 void read_jsonl(std::string_view data, Table& t) {
   size_t row = 0;
+  std::string s;
   for (size_t pos = 0; pos < data.size();) {
     size_t nl = data.find('\n', pos);
     if (nl == std::string_view::npos) nl = data.size();
@@ -358,16 +464,19 @@ void read_jsonl(std::string_view data, Table& t) {
     if (line.find('{') == std::string_view::npos) continue;
     bool any = false;
     js::scan_object(line, [&](std::string_view k, const js::Value& v) {
-      if (v.type != js::Type::Number && v.type != js::Type::Null) return true;
-      auto& col = t.cols[size_t(column(t, std::string(k)))];
-      col.resize(row, kNaN);
-      col.push_back(number(v));
-      any = true;
+      const bool number = v.type == js::Type::Number || v.type == js::Type::Null;
+      if (!number && !v.is_string()) return true;
+      any |= number;
+      if (!number && k != t.xcol) return true;  // text is only for naming x
+      s = v.is_string() ? str(v) : v.type == js::Type::Null ? std::string() : std::string(v.raw);
+      set_cell(t, column(t, std::string(k)), row, s);
       return true;
     });
     if (any) row++;
+    else if (t.text.size() > row) t.text.resize(row);  // a line with nothing to plot has no name either
   }
   for (auto& c : t.cols) c.resize(row, kNaN);
+  if (!t.text.empty()) t.text.resize(row);
 }
 
 }  // namespace
@@ -397,7 +506,7 @@ bool load_file(Spec& s, const std::string& base_dir, std::string* error, int64_t
   auto& c = cache();
   Table* t = nullptr;
   for (auto& e : c)
-    if (e.path == path) t = &e.table;
+    if (e.path == path && e.table.xcol == s.xcol) t = &e.table;
   if (!t || t->mtime != mtime || t->size != int64_t(st.st_size)) {
     std::ifstream f(path, std::ios::binary);
     std::stringstream ss;
@@ -406,6 +515,7 @@ bool load_file(Spec& s, const std::string& base_dir, std::string* error, int64_t
     Table fresh;
     fresh.mtime = mtime;
     fresh.size = int64_t(st.st_size);
+    fresh.xcol = s.xcol;
     const size_t first = data.find_first_not_of(" \t\r\n");
     if (first != std::string::npos && data[first] == '{') read_jsonl(data, fresh);
     else read_csv(data, fresh);
@@ -420,20 +530,44 @@ bool load_file(Spec& s, const std::string& base_dir, std::string* error, int64_t
   const auto find = [&](const std::string& name) -> const std::vector<double>* {
     for (size_t i = 0; i < t->names.size(); i++)
       if (t->names[i] == name) return &t->cols[i];
+    if (error) *error = "no column \"" + name + "\" in " + s.file;
     return nullptr;
   };
   const std::vector<double>* xs = s.xcol.empty() ? nullptr : find(s.xcol);
-  if (!s.xcol.empty() && !xs) {
-    if (error) *error = "no column \"" + s.xcol + "\" in " + s.file;
-    return false;
-  }
+  if (!s.xcol.empty() && !xs) return false;
   s.series.clear();
+  s.labels.clear();
+
+  if (s.kind == Spec::Kind::Heatmap) {
+    // A row for each of the file's, named by x; a column for each of y, or
+    // for every other column of numbers.
+    if (s.ycols.empty())
+      for (size_t i = 0; i < t->names.size(); i++)
+        if (int(i) != t->x && t->numbers[i]) s.ycols.push_back(t->names[i]);
+    s.z.clear();
+    s.ylabels.clear();
+    for (const auto& name : s.ycols) {
+      const std::vector<double>* ys = find(name);
+      if (!ys) return false;
+      s.z.resize(std::min<size_t>(ys->size(), 200));
+      for (size_t i = 0; i < s.z.size(); i++) s.z[i].push_back((*ys)[i]);
+    }
+    for (size_t i = 0; xs && i < s.z.size(); i++)
+      s.ylabels.push_back(t->text.empty() ? value_label((*xs)[i]) : t->text[i]);
+    s.labels = s.ycols;
+    if (s.ylabel.empty()) s.ylabel = s.xcol;
+    return true;
+  }
+
+  // Text names the bars, or the points of a line. One with numbers in it too
+  // names bars all the same, but along a line is numbers with gaps.
+  if (xs && !t->text.empty() && (s.kind == Spec::Kind::Bar || !t->numbers[size_t(t->x)])) {
+    s.labels = t->text;
+    xs = nullptr;
+  }
   for (const auto& name : s.ycols) {
     const std::vector<double>* ys = find(name);
-    if (!ys) {
-      if (error) *error = "no column \"" + name + "\" in " + s.file;
-      return false;
-    }
+    if (!ys) return false;
     Series ser;
     ser.name = name;
     ser.y = *ys;
@@ -441,6 +575,7 @@ bool load_file(Spec& s, const std::string& base_dir, std::string* error, int64_t
     s.series.push_back(std::move(ser));
   }
   share_colors(s);
+  name_bars(s);
   if (s.xlabel.empty()) s.xlabel = s.xcol;
   return true;
 }
@@ -479,16 +614,23 @@ std::string format_number(double v) {
   return b;
 }
 
+std::string value_label(double v) {
+  if (v != std::trunc(v) || std::fabs(v) >= 1e6) return format_number(v);
+  return std::to_string(long(v));
+}
+
 namespace {
 
 void put(Canvas& c, int x, int y, std::string_view s, uint8_t ink) {
   for (size_t i = 0; i < s.size() && x < c.w;) {
     const char32_t cp = text::decode(s, i);
-    if (x >= 0 && y >= 0 && y < c.h) {
-      c.at(x, y) = cp;
-      c.ink_at(x, y) = ink;
-    }
-    x += std::max(1, text::cp_width(cp));
+    const int w = std::max(1, text::cp_width(cp));
+    for (int k = 0; k < w && x + w <= c.w; k++)
+      if (x >= 0 && y >= 0 && y < c.h) {
+        c.at(x + k, y) = k ? 0 : cp;  // 0: covered by the wide one before it
+        c.ink_at(x + k, y) = ink;
+      }
+    x += w;
   }
 }
 
@@ -592,7 +734,7 @@ void draw_bars(const Spec& s, int cols, Canvas& c) {
 // Several points in one column are averaged; columns between points are
 // interpolated; a gap in the data stays a gap.
 template <class F>
-void draw_line(const Spec& s, F ty, double xmin, double xmax, double ymin, double ymax, int x0, int top,
+void draw_line(const Spec& s, const XAxis& axis, F ty, double xmin, double xmax, double ymin, double ymax, int x0, int top,
                int W, int H, Canvas& c) {
   const auto col_of = [&](double x) {
     return std::clamp(int(std::lround((x - xmin) / (xmax - xmin) * (W - 1))), 0, W - 1);
@@ -612,7 +754,7 @@ void draw_line(const Spec& s, F ty, double xmin, double xmax, double ymin, doubl
     bool have = false;
     int lc = 0;
     for (size_t i = 0; i < ser.y.size(); i++) {
-      const double x = i < ser.x.size() ? ser.x[i] : double(i);
+      const double x = axis.at(i < ser.x.size() ? ser.x[i] : double(i));
       const double y = ty(ser.y[i]);
       if (!std::isfinite(x) || !std::isfinite(y)) { have = false; continue; }
       const int col = col_of(x);
@@ -668,54 +810,22 @@ void draw(const Spec& s, int cols, Canvas& c) {
   if (s.kind == Spec::Kind::Hist) {
     // Without pictures, a histogram is its bins as labelled bars.
     Spec b = binned(s);
+    const XAxis axis = x_axis(b);
+    const auto edge = [&](size_t i) { return format_number(axis.value(b.bin0 + double(i) * b.binw)); };
     b.kind = Spec::Kind::Bar;
     b.labels.clear();
-    for (size_t i = 0; i < b.series[0].y.size(); i++)
-      b.labels.push_back(format_number(b.bin0 + double(i) * b.binw) + "\xE2\x80\x93" +
-                         format_number(b.bin0 + double(i + 1) * b.binw));
+    for (size_t i = 0; i < b.series[0].y.size(); i++) b.labels.push_back(edge(i) + "\xE2\x80\x93" + edge(i + 1));
     draw_bars(b, cols, c);
     return;
   }
-  if (s.kind == Spec::Kind::Heatmap) {
-    // Shades for values, a row per row of z.
-    static const char32_t kShade[] = {U' ', U'\u2591', U'\u2592', U'\u2593', U'\u2588'};
-    double lo = INFINITY, hi = -INFINITY;
-    size_t nc = 0;
-    for (const auto& r : s.z) {
-      nc = std::max(nc, r.size());
-      for (double v : r)
-        if (std::isfinite(v)) lo = std::min(lo, v), hi = std::max(hi, v);
-    }
-    int lw = 0;
-    for (const auto& l : s.ylabels) lw = std::max(lw, text::str_width(l));
-    const int cw = std::clamp(nc ? (cols - lw - 1) / int(nc) : 1, 1, 4);
-    const int top = s.title.empty() ? 0 : 1;
-    c.w = cols;
-    c.h = top + int(s.z.size()) + 1;
-    c.cp.assign(size_t(c.w) * size_t(c.h), U' ');
-    c.ink.assign(c.cp.size(), kInkText);
-    if (top) put(c, 0, 0, s.title, kInkTitle);
-    for (size_t y = 0; y < s.z.size(); y++) {
-      if (y < s.ylabels.size()) put(c, lw - text::str_width(s.ylabels[y]), top + int(y), s.ylabels[y], kInkAxis);
-      for (size_t x = 0; x < s.z[y].size(); x++) {
-        const double v = s.z[y][x];
-        const int lvl = std::isfinite(v) && hi > lo ? std::clamp(int((v - lo) / (hi - lo) * 4 + 0.5), 0, 4) : 0;
-        for (int k = 0; k < cw; k++) {
-          const int px = lw + 1 + int(x) * cw + k;
-          if (px < c.w) { c.at(px, top + int(y)) = kShade[lvl]; c.ink_at(px, top + int(y)) = kInkSeries; }
-        }
-      }
-    }
-    put(c, lw + 1, top + int(s.z.size()), format_number(lo) + " \xE2\x96\x91\xE2\x96\x92\xE2\x96\x93\xE2\x96\x88 " + format_number(hi), kInkAxis);
-    return;
-  }
 
-  // The data's extent. A log axis plots log10, and skips what it cannot.
+  // The data's extent. A log axis plots logarithms, and skips what has none.
+  const XAxis axis = x_axis(s);
   const auto ty = [&](double v) { return s.log_y ? (v > 0 ? std::log10(v) : kNaN) : v; };
   double xmin = INFINITY, xmax = -INFINITY, ymin = INFINITY, ymax = -INFINITY;
   for (const auto& ser : s.series)
     for (size_t i = 0; i < ser.y.size(); i++) {
-      const double x = i < ser.x.size() ? ser.x[i] : double(i);
+      const double x = axis.at(i < ser.x.size() ? ser.x[i] : double(i));
       const double y = ty(ser.y[i]);
       if (!std::isfinite(x) || !std::isfinite(y)) continue;
       xmin = std::min(xmin, x), xmax = std::max(xmax, x);
@@ -762,10 +872,10 @@ void draw(const Spec& s, int cols, Canvas& c) {
   put(c, lw - text::str_width(ybot), top + H - 1, ybot, kInkAxis);
   put(c, lw, top + H, "\xE2\x94\x94", kInkAxis);  // └
   for (int x = 0; x < W; x++) put(c, lw + 1 + x, top + H, "\xE2\x94\x80", kInkAxis);
-  const std::string xl = format_number(xmin), xr = format_number(xmax);
+  const std::string xl = axis.label(xmin), xr = axis.label(xmax);
   // The axis's name, when it has one, sits in the middle; else the midpoint.
-  const std::string xm = s.xlabel.empty() ? format_number((xmin + xmax) / 2) : s.xlabel;
-  put(c, lw + 1, top + H + 1, xl, kInkAxis);
+  const std::string xm = s.xlabel.empty() ? axis.label((xmin + xmax) / 2) : s.xlabel + (axis.log ? " (log)" : "");
+  if (W > text::str_width(xl) + text::str_width(xr)) put(c, lw + 1, top + H + 1, xl, kInkAxis);
   if (W > text::str_width(xl) + text::str_width(xr) + text::str_width(xm) + 6)
     put(c, lw + 1 + (W - text::str_width(xm)) / 2, top + H + 1, xm, kInkAxis);
   put(c, lw + 1 + W - text::str_width(xr), top + H + 1, xr, kInkAxis);
@@ -789,7 +899,7 @@ void draw(const Spec& s, int cols, Canvas& c) {
   if (marker == Spec::Marker::Line && s.kind == Spec::Kind::Scatter) marker = Spec::Marker::Block;
 
   if (marker == Spec::Marker::Line) {
-    draw_line(s, ty, xmin, xmax, ymin, ymax, lw + 1, top, W, H, c);
+    draw_line(s, axis, ty, xmin, xmax, ymin, ymax, lw + 1, top, W, H, c);
     return;
   }
 
@@ -818,7 +928,7 @@ void draw(const Spec& s, int cols, Canvas& c) {
     bool have = false;
     int lx = 0, ly = 0;
     for (size_t i = 0; i < ser.y.size(); i++) {
-      const double x = i < ser.x.size() ? ser.x[i] : double(i);
+      const double x = axis.at(i < ser.x.size() ? ser.x[i] : double(i));
       const double y = ty(ser.y[i]);
       if (!std::isfinite(x) || !std::isfinite(y)) { have = false; continue; }  // a gap
       int px, py;

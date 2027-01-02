@@ -39,6 +39,7 @@
 #include "core/scope.h"
 #include "views/chart.h"
 #include "views/markdown.h"
+#include "views/markdown_style.h"
 #include "core/store.h"
 #include "core/usage.h"
 #include "base/text.h"
@@ -7532,6 +7533,111 @@ int run_selftest() {
       for (const auto& p : row) all += p.text;
     check(!f.rows.empty() && all.find("r1") != std::string::npos && all.find("r2") != std::string::npos,
           "chart: a heatmap in cells, rows labelled");
+  }
+
+  // Charts: logarithmic x, names for x, and a heatmap's values.
+  {
+    using namespace chart;
+    Spec s;
+    std::string why;
+    Figure f;
+    const auto lines_of = [&](const char* json, int cols) {
+      std::vector<std::string> out;
+      f = Figure{};
+      if (!parse(json, s, &why) || !load_files(s, "/tmp", &why, nullptr)) return out;
+      figure(s, json, cols, f);
+      for (const auto& row : f.rows) {
+        out.emplace_back();
+        for (const auto& p : row) out.back() += p.image ? std::string(size_t(p.cols), '#') : p.text;
+        while (out.back().ends_with(' ')) out.back().pop_back();
+      }
+      return out;
+    };
+    const auto has = [](const std::vector<std::string>& rows, std::string_view what) {
+      return std::any_of(rows.begin(), rows.end(), [&](const std::string& r) { return r.find(what) != std::string::npos; });
+    };
+
+    parse(R"({"x":[1e-5,1e-3,0,-1],"y":[1,2,3,4],"log_x":true})", s, &why);
+    XAxis a = x_axis(s);
+    check(a.log && a.base == 10 && a.at(1000) == 3 && a.value(3) == 1000 && std::isnan(a.at(0)) && std::isnan(a.at(-1)) &&
+              a.label(-5) == "1e-5" && a.label(-2) == "0.01" && a.label(3) == "1000" && a.label(12) == "1e12",
+          "chart: a log x axis counts decades, with no place for zero or less");
+    parse(R"({"x":[8,16,64],"y":[1,2,3],"log_x":true})", s, &why);
+    a = x_axis(s);
+    check(a.base == 2 && a.at(64) == 6 && a.label(5) == "32", "chart: powers of two are marked in doublings");
+
+    for (const bool pictures : {false, true}) {
+      math::configure(math::Config{pictures, 10, 20, 0x56B6C2});
+      auto rows = lines_of(R"({"x":[1,10,100],"y":[0,1,2],"log_x":true,"xlabel":"n","height":5})", 41);
+      check(!rows.empty() && has(rows, "n (log)") && has(rows, "100") && !has(rows, "50"),
+            "chart: a log x axis says so, and is marked at its powers");
+      rows = lines_of(R"({"x":["2026-01-05","2026-01-06","2026-01-07"],"y":[3,1,2],"height":5})", 60);
+      check(has(rows, "2026-01-05") && has(rows, "2026-01-06") && has(rows, "2026-01-07"),
+            "chart: dates for x name the points of a line");
+
+      put_file("/tmp/mico_chart_names.csv", "name,when,n,mixed\n\"Lyon, FR\",2026-01-05,3,1\n\"the \"\"big\"\" one\",2026-01-06,-1,auto\n名古屋,2026-01-07,2,4\n");
+      rows = lines_of(R"({"type":"bar","file":"mico_chart_names.csv","x":"name","y":"n"})", 50);
+      bool fits = rows.size() == 3;
+      for (const auto& r : rows) fits &= text::str_width(r) <= 50;
+      check(fits && rows[0].starts_with("     Lyon, FR") && rows[1].find("the \"big\" one") == 0 && rows[2].starts_with("       名古屋"),
+            "chart: a CSV's text column names the bars, its quoted commas and quotes kept");
+      check(has(lines_of(R"({"file":"mico_chart_names.csv","x":"when","y":"n"})", 60), "2026-01-07"),
+            "chart: a CSV's dates name the points of a line");
+      rows = lines_of(R"({"type":"bar","file":"mico_chart_names.csv","x":"mixed","y":"n"})", 50);
+      check(has(rows, "auto") && rows[0].find('1') == 3, "chart: numbers and text in one column all name bars");
+      lines_of(R"({"file":"mico_chart_names.csv","x":"mixed","y":"n"})", 50);
+      check(s.labels.empty() && s.series[0].x.size() == 3 && std::isnan(s.series[0].x[1]),
+            "chart: along a line, text among numbers is a gap");
+      put_file("/tmp/mico_chart_names.jsonl", "{\"run\":\"lost\"}\n{\"run\":\"a\",\"ms\":5}\n{\"ms\":6}\n{\"run\":\"c\",\"ms\":7}\n");
+      lines_of(R"({"type":"bar","file":"mico_chart_names.jsonl","x":"run","y":"ms"})", 50);
+      check(s.labels == std::vector<std::string>{"a", "", "c"} && s.series[0].y == std::vector<double>{5, 6, 7},
+            "chart: a JSONL's text names the bars, each on its own line's");
+      check(has(lines_of(R"({"type":"bar","x":[2021,2022],"y":[1,2]})", 50), "2022"), "chart: bars given years are named by them");
+
+      // A heatmap's values, as text on each cell's colour.
+      rows = lines_of(R"({"type":"heatmap","z":[[50,3],[null,1204]],"labels":["cat","dog"],"ylabels":["cat","dog"],"xlabel":"predicted","ylabel":"actual"})", 60);
+      const auto& cells = f.rows.size() == 5 ? f.rows[1] : std::vector<Piece>{};
+      check(rows.size() == 5 && rows[0] == "actual" && rows[1] == "cat   50    3" && rows[2] == "dog        1204" &&
+                rows[3] == "     cat   dog" && has(rows, "predicted") && cells.size() == 3 && cells[1].bg != kDefaultColor &&
+                cells[1].bg != cells[2].bg && f.rows[2][1].bg == kDefaultColor && f.rows[2][2].fg == 0x000000 && cells[2].fg == 0xFFFFFF,
+            "chart: a heatmap's values are in its cells, dark on light and light on dark, a gap left empty");
+      rows = lines_of(R"({"type":"heatmap","z":[[50,3],[4,1204]],"show_values":false})", 60);
+      check(!has(rows, "50") && has(rows, "3 → 1204") && has(rows, "#") == pictures, "chart: or its colours alone, with their range");
+      std::string wide = R"({"type":"heatmap","z":[[)";
+      for (int i = 0; i < 500; i++) wide += std::string(i ? "," : "") + std::to_string(i);
+      rows = lines_of((wide + "]]}").c_str(), 60);
+      check(rows.size() == 2 && f.width == 60 && rows[1] == "0 → 499", "chart: a heatmap wider than the pane is averaged into it");
+      check(has(lines_of(R"({"type":"heatmap","z":[[null,null]]})", 60), "no data"), "chart: a heatmap of nothing says so");
+      rows = lines_of(R"({"type":"heatmap","file":"mico_chart_names.csv","x":"when"})", 60);
+      check(has(rows, "2026-01-06") && has(rows, "mixed") && s.labels == std::vector<std::string>{"n", "mixed"} && s.z.size() == 3,
+            "chart: a heatmap of a file's columns of numbers, its rows named by x");
+    }
+    unlink("/tmp/mico_chart_names.csv");
+    unlink("/tmp/mico_chart_names.jsonl");
+    math::configure(math::Config{false, 10, 20, 0x56B6C2});
+
+    parse(R"({"type":"hist","values":[1,10,100,1000,0,-5],"bins":3,"log_x":true})", s, &why);
+    const Spec b = binned(s);
+    check(b.bin0 == 0 && b.binw == 1 && b.series[0].y == std::vector<double>{1, 1, 2}, "chart: a log histogram's bins are equal along its axis");
+    lines_of(R"({"type":"spark","series":[{"name":"a","y":[1,2],"color":"danger"}]})", 40);
+    check(f.rows.size() == 1 && f.rows[0][1].ink == kRoleInk[kDanger], "chart: a sparkline in the colour it is given");
+
+    // Laid out in a message, a cell keeps its colours.
+    const std::string msg = "```chart\n{\"type\":\"heatmap\",\"z\":[[7,42]]}\n```\n";
+    Arena scratch;
+    std::vector<md::Seg> segs, inl;
+    std::vector<md::Line> lines;
+    std::vector<text::Span> spans;
+    md::Work wk;
+    md::Out o{size_t(-1), &scratch, &segs, &lines, &spans, &inl, &wk};
+    md::render(msg, 0, false, 60, o);
+    const Theme& th = active_theme();
+    Style st{th.text, th.bg}, plain = st;
+    for (const auto& sg : segs)
+      if ((sg.off & md::kScratchBit) && scratch.view(Str{sg.off & ~md::kScratchBit, sg.len}).find("42") != std::string_view::npos)
+        apply_paint(st, sg.paint, th);
+    apply_paint(plain, 0, th);
+    check(st.bg == 0xFDE725 && st.fg == 0x000000 && plain.bg == th.bg, "chart: a heatmap's colours reach the screen");
   }
 
   // Notebooks: Claude's reading of one, and an .ipynb's own JSON.

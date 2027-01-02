@@ -2354,16 +2354,7 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
         if (sg.attr & md::kAttrUnderline) st.a |= attr::kUnderline;
         if (sg.attr & md::kAttrStrike) st.a |= attr::kStrike;
       }
-      if (sg.paint) {
-        // The output's own colours, exactly; its palette colours are the theme's.
-        const md::Paint pt = md::paint(sg.paint);
-        const auto colour = [&](Color c) {
-          const int n = md::palette_index(c);
-          return n >= 0 ? th.ansi[n] : c;
-        };
-        if (pt.fg != kDefaultColor) st.fg = colour(pt.fg);
-        if (pt.bg != kDefaultColor) st.bg = colour(pt.bg);
-      }
+      apply_paint(st, sg.paint, th);
       if (sg.link) {
         // A link in code keeps its colour; the underline says it is one.
         st.a |= attr::kUnderline;

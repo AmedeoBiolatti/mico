@@ -933,6 +933,35 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
               and len(set(bars['fills'])) == 2,
               f'a bar chart of one bare series has bars on both sides of zero, each in its colour: {bars}')
         check((line.get('lines'), line.get('dots')) == (2, 1) and above.get('zero') == [], f'a null is a gap in a line, not a zero: {line}')
+        named = page.eval("""(() => {
+          const draw = (spec) => {
+            const n = chartNode(JSON.stringify(spec));
+            document.getElementById('events').append(n);
+            const out = { texts: [...n.querySelectorAll('text')].map(t => t.textContent),
+                          values: [...n.querySelectorAll('text.value')].map(t => [t.textContent, t.getAttribute('fill')]),
+                          xs: [...n.querySelectorAll('circle')].map(c => +c.getAttribute('cx')), cells: n.querySelectorAll('rect').length };
+            n.remove();
+            return out;
+          };
+          return [draw({ type: 'scatter', x: [1, 10, 100, 0], y: [1, 2, 3, 4], log_x: true, xlabel: 'n' }),
+                  draw({ type: 'scatter', x: [8, 16, 32], y: [1, 2, 3], log_x: true }),
+                  draw({ x: ['2026-01-05', '2026-01-06'], y: [1, 2] }),
+                  draw({ type: 'bar', x: [2021, 2022], y: [1, 2] }),
+                  draw({ type: 'heatmap', z: [[50, 3], [null, 1204]], labels: ['cat', 'dog'], ylabels: ['x', 'y'] }),
+                  draw({ type: 'heatmap', z: [[50, 3]], show_values: false }),
+                  draw({ type: 'scatter', x: [-10, 10], y: [1, 2] })];
+        })()""")
+        decades, doubles, dates, years, heat, bare, below = named or [{}] * 7
+        xs = decades.get('xs', [])
+        check(len(xs) == 3 and abs((xs[1] - xs[0]) - (xs[2] - xs[1])) < 0.01 and {'1', '10', '100', 'n (log)'} <= set(decades['texts']),
+              f'a log x axis puts decades evenly apart, and leaves zero out: {decades}')
+        check({'8', '16', '32'} <= set(doubles.get('texts', [])), f'powers of two are marked as such: {doubles}')
+        check({'2026-01-05', '2026-01-06'} <= set(dates.get('texts', [])) and {'2021', '2022'} <= set(years.get('texts', [])),
+              f'dates name points and years name bars: {dates} {years}')
+        check(heat.get('values') == [['50', '#fff'], ['3', '#fff'], ['1204', '#000']] and {'cat', 'dog', 'x', 'y'} <= set(heat['texts']),
+              f'a heatmap has its values and labels: {heat}')
+        check(bare.get('values') == [] and bare.get('cells') == 3, f'or its colours alone: {bare}')
+        check('-10' in below.get('texts', []), f'an axis from below zero is marked from its start: {below}')
         check(len(hist.get('bars', [])) == 2 and set(hist['fills']) == {'rgb(255, 0, 0)'}, f'a histogram has the bins asked for: {hist}')
         check(page.eval("[...document.querySelectorAll('#events .code')].some(b => b.querySelector('pre.block')?.textContent.startsWith('gantt') && !b.querySelector('pre.diagram'))"),
               'a kind mico does not draw stays its source')

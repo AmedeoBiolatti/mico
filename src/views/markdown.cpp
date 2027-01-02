@@ -226,7 +226,9 @@ void emit_figure(const chart::Figure& f, int indent, Out& out) {
         const Str r = out.scratch->add(p.text);
         // A title in a colour of its own is still a title.
         const bool title = chart::role_in(p.ink) && chart::part_of(p.ink) == chart::kInkTitle;
-        out.segs->push_back(Seg{r.off | kScratchBit, r.len, ink_of(p.ink), title ? kAttrBold : uint8_t(0)});
+        const bool exact = p.fg != kDefaultColor || p.bg != kDefaultColor;
+        out.segs->push_back(Seg{r.off | kScratchBit, r.len, ink_of(p.ink), title ? kAttrBold : uint8_t(0), 0,
+                                exact ? paint_id(Paint{p.fg, p.bg}) : uint16_t(0)});
       }
     }
     out.lines->push_back(Line{first, uint16_t(out.segs->size() - first), uint8_t(indent)});
