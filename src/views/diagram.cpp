@@ -17,6 +17,8 @@ namespace {
 
 using chart::Figure;
 using chart::Piece;
+using chart::Role;
+using chart::with_role;
 
 std::string_view trim(std::string_view s) {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
@@ -90,6 +92,45 @@ int widest(const std::vector<std::string>& lines) {
   return w;
 }
 
+// The colour a list of styles asks for ("fill:#f9f,stroke:#333"): the most
+// colourful of its stroke and its fill, or else its text's. A role may stand
+// where CSS has a colour (stroke:danger), or alone.
+Role styled(std::string_view css) {
+  Role best = chart::kNoRole, text = chart::kNoRole;
+  float most = 0;
+  int depth = 0;
+  size_t from = 0;
+  for (size_t i = 0; i <= css.size(); i++) {
+    if (i < css.size()) {
+      if (css[i] == '(') depth++;
+      if (css[i] == ')') depth--;
+      if ((css[i] != ',' && css[i] != ';') || depth > 0) continue;
+    }
+    std::string_view item = trim(css.substr(from, i - from));
+    from = i + 1;
+    const size_t colon = item.find(':');
+    const std::string_view key = colon == std::string_view::npos ? std::string_view{} : trim(item.substr(0, colon));
+    if (colon != std::string_view::npos) item = trim(item.substr(colon + 1));
+    float strength = 0;
+    const Role r = key.empty() ? chart::role_named(item) : chart::role_of(item, &strength);
+    if (key == "color") text = r;
+    else if (key.empty() && r) return r;
+    else if ((key == "stroke" || key == "fill") && strength > most) best = r, most = strength;
+  }
+  return best ? best : text;
+}
+
+// A colon on its own, not the ":::" before a class.
+size_t single_colon(std::string_view s, size_t from) {
+  for (size_t i = s.find(':', from); i != std::string_view::npos; i = s.find(':', i)) {
+    size_t n = 0;
+    while (i + n < s.size() && s[i + n] == ':') n++;
+    if (n == 1) return i;
+    i += n;
+  }
+  return std::string_view::npos;
+}
+
 // --- a grid of cells, lines drawn as masks so junctions join ------------
 
 enum : uint8_t { kUp = 1, kDown = 2, kLeft = 4, kRight = 8, kEndpoint = 16 };
@@ -100,6 +141,7 @@ struct Grid {
   int w = 0, h = 0;
   std::vector<char32_t> cp;
   std::vector<uint8_t> ink, mask, style;  // style: 1 dotted, 2 solid, 3 thick (0: none yet)
+  std::vector<uint8_t> role;              // a line's colour, until finish() draws it
   // Keep labels intact. Their cells (including spaces) are occupied, even
   // when a glyph takes two cells or consists of several code points.
   std::map<size_t, std::string> labels;
@@ -110,6 +152,7 @@ struct Grid {
     ink.assign(cp.size(), kInkText);
     mask.assign(cp.size(), 0);
     style.assign(cp.size(), 0);
+    role.assign(cp.size(), 0);
   }
   bool in(int x, int y) const { return x >= 0 && y >= 0 && x < w && y < h; }
   size_t at(int x, int y) const { return size_t(y) * size_t(w) + size_t(x); }
@@ -126,23 +169,24 @@ struct Grid {
     labels[at(x, y)] = s;
     for (int i = 0; i < width; i++) put(x + i, y, 0, k);
   }
-  void link(int x, int y, uint8_t m, uint8_t st) {
+  void link(int x, int y, uint8_t m, uint8_t st, uint8_t r) {
     if (!in(x, y) || (cp[at(x, y)] != U' ' && mask[at(x, y)] == 0)) return;  // never through text or a box
     mask[at(x, y)] |= m;
     if (std::has_single_bit(m)) mask[at(x, y)] |= kEndpoint;
     // Where lines share cells, thick beats solid beats dotted.
     static constexpr uint8_t kRank[3] = {2, 1, 3};
     if (kRank[st] > style[at(x, y)]) style[at(x, y)] = kRank[st];
+    if (r) role[at(x, y)] = r;  // and a colour beats none
   }
-  void hline(int x0, int x1, int y, uint8_t st) {
+  void hline(int x0, int x1, int y, uint8_t st, uint8_t r) {
     if (x0 > x1) std::swap(x0, x1);
     for (int x = x0; x <= x1; x++)
-      link(x, y, uint8_t((x > x0 ? kLeft : 0) | (x < x1 ? kRight : 0)), st);
+      link(x, y, uint8_t((x > x0 ? kLeft : 0) | (x < x1 ? kRight : 0)), st, r);
   }
-  void vline(int x, int y0, int y1, uint8_t st) {
+  void vline(int x, int y0, int y1, uint8_t st, uint8_t r) {
     if (y0 > y1) std::swap(y0, y1);
     for (int y = y0; y <= y1; y++)
-      link(x, y, uint8_t((y > y0 ? kUp : 0) | (y < y1 ? kDown : 0)), st);
+      link(x, y, uint8_t((y > y0 ? kUp : 0) | (y < y1 ? kDown : 0)), st, r);
   }
   // Lines become box-drawing characters, joined where they meet.
   void finish() {
@@ -158,21 +202,23 @@ struct Grid {
       if (m == (kUp | kDown) || m == kUp || m == kDown) c = style[i] == 1 ? U'┆' : style[i] == 3 ? U'┃' : U'│';
       if (m == (kLeft | kRight) || m == kLeft || m == kRight) c = style[i] == 1 ? U'┄' : style[i] == 3 ? U'━' : U'─';
       cp[i] = c;
-      ink[i] = kInkLine;
+      ink[i] = with_role(kInkLine, role[i]);
     }
   }
-  void box(int x, int y, int bw, int bh, char shape, const std::vector<std::string>& lines) {
+  // In the colour of `r`; among boxes that have one, a box without is grey.
+  void box(int x, int y, int bw, int bh, char shape, const std::vector<std::string>& lines, uint8_t r, bool among) {
+    const uint8_t edge = with_role(kInkBox, r || !among ? r : uint8_t(chart::kMuted));
     // [ ] square, ( ) rounded, { } a decision (double).
     static const char32_t kSq[6] = {U'┌', U'┐', U'└', U'┘', U'─', U'│'};
     static const char32_t kRound[6] = {U'╭', U'╮', U'╰', U'╯', U'─', U'│'};
     static const char32_t kDouble[6] = {U'╔', U'╗', U'╚', U'╝', U'═', U'║'};
     const char32_t* c = shape == '(' ? kRound : shape == '{' ? kDouble : kSq;
-    put(x, y, c[0], kInkBox);
-    put(x + bw - 1, y, c[1], kInkBox);
-    put(x, y + bh - 1, c[2], kInkBox);
-    put(x + bw - 1, y + bh - 1, c[3], kInkBox);
-    for (int i = 1; i < bw - 1; i++) put(x + i, y, c[4], kInkBox), put(x + i, y + bh - 1, c[4], kInkBox);
-    for (int j = 1; j < bh - 1; j++) put(x, y + j, c[5], kInkBox), put(x + bw - 1, y + j, c[5], kInkBox);
+    put(x, y, c[0], edge);
+    put(x + bw - 1, y, c[1], edge);
+    put(x, y + bh - 1, c[2], edge);
+    put(x + bw - 1, y + bh - 1, c[3], edge);
+    for (int i = 1; i < bw - 1; i++) put(x + i, y, c[4], edge), put(x + i, y + bh - 1, c[4], edge);
+    for (int j = 1; j < bh - 1; j++) put(x, y + j, c[5], edge), put(x + bw - 1, y + j, c[5], edge);
     const int top = (bh - int(lines.size())) / 2;
     for (int j = 1; j < bh - 1; j++) {
       const std::string_view line = j >= top && j - top < int(lines.size()) ? lines[size_t(j - top)] : std::string_view{};
@@ -180,7 +226,7 @@ struct Grid {
       std::string inside(size_t(pad / 2), ' ');
       inside += line;
       inside.append(size_t(pad - pad / 2), ' ');
-      text(x + 1, y + j, inside, kInkText);
+      text(x + 1, y + j, inside, with_role(kInkText, r));
     }
   }
   void to_figure(Figure& f) const {
@@ -252,6 +298,8 @@ struct Node {
   std::vector<std::string> lines;
   std::vector<Port> in, out;
   char shape = '[';
+  std::string cls;     // its class, as :::name or a class statement gave it
+  uint8_t role = 0;    // its colour
   bool dummy = false;
   int cluster = -1;       // the (outermost) subgraph it is in
   int layer = 0, order = 0;
@@ -260,19 +308,25 @@ struct Node {
 };
 struct Edge {
   int from = 0, to = 0;
-  std::string label;
+  std::string label, id;
   uint8_t style = 0;  // 0 solid, 1 dotted, 2 thick
+  uint8_t role = 0;   // its colour
   bool head_to = true, head_from = false;
   bool rev = false;  // turned around to keep the layers acyclic: drawn upwards
   size_t out = 0, in = 0;  // port at either end
   int lane = -1;
 };
 
+struct Cluster {
+  std::string title, id;
+  uint8_t role = 0;
+};
+
 struct Graph {
   std::vector<Node> nodes;
   std::vector<Edge> edges;
   std::map<std::string, int> index;
-  std::vector<std::string> clusters;  // subgraph titles; nested ones count as their outermost
+  std::vector<Cluster> clusters;      // subgraphs; nested ones count as their outermost
   int open_cluster = -1;              // while inside a subgraph block
   bool lr = false;
   Port& start(const Edge& e) { return nodes[size_t(e.from)].out[e.out]; }
@@ -332,17 +386,25 @@ int read_node(Graph& g, std::string_view s, size_t& i, bool state, bool target) 
       break;
     }
   }
-  if (s.compare(i, 3, ":::") == 0) {  // a class, which only styles it
-    i += 3;
+  if (s.compare(i, 3, ":::") == 0) {
+    const size_t at = i += 3;
     while (i < s.size() && id_char(s[i])) i++;
+    g.nodes[size_t(n)].cls = s.substr(at, i - at);
   }
   return n;
 }
 
-// Reads an edge operator at i: -->, ---, -.->, ==>, -->|label|, -- label -->…
+// Reads an edge operator at i: -->, ---, -.->, ==>, -->|label|, -- label -->…,
+// after the edge's own id when it has one (e1@-->).
 bool read_edge(std::string_view s, size_t& i, Edge& e) {
   while (i < s.size() && s[i] == ' ') i++;
   const size_t start = i;
+  size_t name = i;
+  while (name < s.size() && id_char(s[name])) name++;
+  if (name > i && s.compare(name, 1, "@") == 0) {
+    e.id = s.substr(i, name - i);
+    i = name + 1;
+  }
   bool back_head = false;
   if (i < s.size() && (s[i] == '<' || ((s[i] == 'x' || s[i] == 'o') && i + 1 < s.size() && s[i + 1] == '-'))) {
     back_head = true;
@@ -390,9 +452,26 @@ bool parse_flow(const std::vector<std::string_view>& lines, Graph& g, bool state
   const std::string_view head = lines.front();
   g.lr = head.find("LR") != std::string_view::npos || head.find("RL") != std::string_view::npos;
   int depth = 0;  // subgraphs open
-  const auto open = [&](std::string title) {
+  // What the styling statements ask for, in order. They may come before what
+  // they style, so they are applied at the end.
+  std::map<std::string, Role, std::less<>> classes;
+  std::vector<std::pair<std::string, std::string>> classed;  // id, class
+  std::vector<std::pair<std::string, Role>> styles;          // id, colour
+  std::vector<std::pair<int, Role>> link_styles;             // which edge (-1: all), colour
+  // "a, b rest": calls f(name) for each, and returns the rest.
+  const auto each_name = [](std::string_view s, auto f) {
+    for (;;) {
+      s = trim(s);
+      const size_t end = std::min(s.find_first_of(", \t"), s.size());
+      if (end) f(std::string(s.substr(0, end)));
+      s = trim(s.substr(end));
+      if (!s.starts_with(',')) return s;
+      s.remove_prefix(1);
+    }
+  };
+  const auto open = [&](std::string title, std::string_view id) {
     if (depth++ == 0) {
-      g.clusters.push_back(std::move(title));
+      g.clusters.push_back({std::move(title), std::string(id)});
       g.open_cluster = int(g.clusters.size()) - 1;
     }
   };
@@ -405,11 +484,13 @@ bool parse_flow(const std::vector<std::string_view>& lines, Graph& g, bool state
       // subgraph id, subgraph id [Title], subgraph "Title"
       std::string_view rest = trim(l.substr(8));
       std::string title(rest);
-      if (const size_t b = rest.find('['); b != std::string_view::npos && rest.ends_with("]"))
+      if (const size_t b = rest.find('['); b != std::string_view::npos && rest.ends_with("]")) {
         title = clean(rest.substr(b + 1, rest.size() - b - 2));
-      else
+        rest = trim(rest.substr(0, b));
+      } else {
         title = clean(rest);
-      open(title);
+      }
+      open(title, rest);
       continue;
     }
     if (!state && l == "end") {
@@ -418,27 +499,65 @@ bool parse_flow(const std::vector<std::string_view>& lines, Graph& g, bool state
     }
     if (state && l.starts_with("state ") && l.ends_with("{")) {
       // A composite state: its states drawn inside a box named for it.
-      std::string_view name = trim(l.substr(6, l.size() - 7));
-      if (const size_t as = name.find(" as "); as != std::string_view::npos) name = name.substr(0, as);
-      open(clean(name));
+      std::string_view name = trim(l.substr(6, l.size() - 7)), id = name;
+      if (const size_t as = name.find(" as "); as != std::string_view::npos) {
+        id = trim(name.substr(as + 4));
+        name = name.substr(0, as);
+      }
+      open(clean(name), id);
       continue;
     }
     if (state && l == "}") {
       close();
       continue;
     }
-    if (l.starts_with("subgraph") || l == "end" || l.starts_with("classDef") || l.starts_with("class ") ||
-        l.starts_with("style") || l.starts_with("linkStyle") || l.starts_with("click") ||
-        l.starts_with("direction") || l.starts_with("note") || l.starts_with("accTitle") ||
-        l.starts_with("accDescr") || l == "}" || l == "--")
+    const size_t word_end = std::min(l.find_first_of(" \t"), l.size());
+    const std::string_view word = l.substr(0, word_end), args = l.substr(word_end);
+    if (word == "classDef") {
+      std::vector<std::string> names;
+      const std::string_view css = each_name(args, [&](std::string n) { names.push_back(std::move(n)); });
+      for (const auto& n : names) classes[n] = styled(css);
       continue;
+    }
+    if (word == "class") {
+      std::vector<std::string> ids;
+      const std::string_view cls = each_name(args, [&](std::string n) { ids.push_back(std::move(n)); });
+      for (const auto& id : ids) classed.emplace_back(id, std::string(cls));
+      continue;
+    }
+    if (word == "style") {
+      std::vector<std::string> ids;
+      const std::string_view css = each_name(args, [&](std::string n) { ids.push_back(std::move(n)); });
+      for (const auto& id : ids) styles.emplace_back(id, styled(css));
+      continue;
+    }
+    if (word == "linkStyle") {
+      std::vector<int> which;
+      std::string_view css = each_name(args, [&](const std::string& n) {
+        which.push_back(n == "default" ? -1 : std::isdigit(uint8_t(n[0])) ? std::atoi(n.c_str()) : INT32_MAX);
+      });
+      if (css.starts_with("interpolate ")) css = each_name(css.substr(12), [](const std::string&) {});
+      for (int k : which) link_styles.emplace_back(k, styled(css));
+      continue;
+    }
+    if (l.starts_with("subgraph") || l == "end" || l.starts_with("click") || l.starts_with("direction") ||
+        l.starts_with("note") || l.starts_with("accTitle") || l.starts_with("accDescr") || l == "}" || l == "--")
+      continue;
+    // "S:::class": the id, its class kept in `cls`.
+    std::string_view cls;
+    const auto take_class = [&cls](std::string_view s) {
+      const size_t at = s.find(":::");
+      if (at != std::string_view::npos) cls = trim(s.substr(at + 3)), s = s.substr(0, at);
+      return trim(s);
+    };
     if (state && l.starts_with("state ")) {
       // state "Long name" as S, or state S { … }
       std::string_view rest = trim(l.substr(6));
       if (rest.ends_with("{")) rest = trim(rest.substr(0, rest.size() - 1));
       const size_t as = rest.find(" as ");
       if (as != std::string_view::npos) {
-        const int n = g.node(std::string(trim(rest.substr(as + 4))));
+        const int n = g.node(std::string(take_class(rest.substr(as + 4))));
+        if (!cls.empty()) g.nodes[size_t(n)].cls = cls;
         g.nodes[size_t(n)].label = clean(rest.substr(0, as));
         g.nodes[size_t(n)].shape = '(';
       }
@@ -446,21 +565,19 @@ bool parse_flow(const std::vector<std::string_view>& lines, Graph& g, bool state
     }
     // A state diagram's "A : description" names a state.
     if (state && l.find("-->") == std::string_view::npos) {
-      const size_t colon = l.find(':');
-      if (colon != std::string_view::npos) {
-        const int n = g.node(std::string(trim(l.substr(0, colon))));
-        g.nodes[size_t(n)].label = clean(l.substr(colon + 1));
-        g.nodes[size_t(n)].shape = '(';
-      } else if (!l.empty() && id_char(l[0])) {
-        g.nodes[size_t(g.node(std::string(l)))].shape = '(';
-      }
+      const size_t colon = single_colon(l, 0);
+      if (colon == std::string_view::npos && !id_char(l[0])) continue;
+      Node& nd = g.nodes[size_t(g.node(std::string(take_class(l.substr(0, colon)))))];
+      if (colon != std::string_view::npos) nd.label = clean(l.substr(colon + 1));
+      if (!cls.empty()) nd.cls = cls;
+      nd.shape = '(';
       continue;
     }
     std::string_view rest = l;
     std::string state_label;
     if (state) {
-      const size_t colon = l.rfind(':');
-      if (colon != std::string_view::npos && colon > l.find("-->")) {
+      const size_t colon = single_colon(l, l.find("-->"));
+      if (colon != std::string_view::npos) {
         state_label = clean(l.substr(colon + 1));
         rest = trim(l.substr(0, colon));
       }
@@ -497,6 +614,33 @@ bool parse_flow(const std::vector<std::string_view>& lines, Graph& g, bool state
       from = to;
     }
   }
+
+  // A class is the colour its definition asks for, or the one it is named
+  // for: A:::danger needs no classDef. A class statement is over `:::`, and a
+  // style over both.
+  const auto class_role = [&](std::string_view name) {
+    const auto it = classes.find(name);
+    return it != classes.end() && it->second ? it->second : chart::role_named(name);
+  };
+  const auto colour = [&](const std::string& id, Role r) {
+    if (!r) return;
+    if (const auto it = g.index.find(id); it != g.index.end()) g.nodes[size_t(it->second)].role = r;
+    for (Cluster& c : g.clusters)
+      if (c.id == id) c.role = r;
+    for (Edge& e : g.edges)
+      if (e.id == id) e.role = r;
+  };
+  const auto every = classes.find("default");
+  for (Node& nd : g.nodes) {
+    if (every != classes.end()) nd.role = every->second;
+    if (const Role r = class_role(nd.cls)) nd.role = r;
+  }
+  for (const bool all : {true, false})
+    for (const auto& [k, r] : link_styles)
+      for (size_t e = 0; r && e < g.edges.size(); e++)
+        if (all ? k == -1 : k == int(e)) g.edges[e].role = r;
+  for (const auto& [id, name] : classed) colour(id, class_role(name));
+  for (const auto& [id, r] : styles) colour(id, r);
   return !g.nodes.empty() && g.nodes.size() <= 150 && g.edges.size() <= 400;
 }
 
@@ -622,7 +766,7 @@ void make_ports(Graph& g) {
       return std::pair{g.nodes[size_t(other(e))].order, e.rev};
     };
     const auto share = [&](const Edge& a, const Edge& b) {
-      if (other(a) == other(b) || a.rev != b.rev || a.style != b.style) return false;
+      if (other(a) == other(b) || a.rev != b.rev || a.style != b.style || a.role != b.role) return false;
       if (outgoing) return a.head_from == b.head_from;
       if (a.head_to != b.head_to || !a.label.empty() || !b.label.empty()) return false;
       const auto &x = g.start(a).edges, &y = g.start(b).edges;
@@ -1085,36 +1229,39 @@ bool layout_flow(Graph g, const Layers& by_layer, int cols, bool compact, Grid& 
   grid.resize(lr ? Vend : U, lr ? U : Vend);
 
   // In screen terms: L runs across layers, O along one.
-  const auto Lline = [&](int u, int v0, int v1, uint8_t st) {
-    lr ? grid.hline(v0, v1, u, st) : grid.vline(u, v0, v1, st);
+  const auto Lline = [&](int u, int v0, int v1, const Edge& e) {
+    lr ? grid.hline(v0, v1, u, e.style, e.role) : grid.vline(u, v0, v1, e.style, e.role);
   };
-  const auto Oline = [&](int u0, int u1, int v, uint8_t st) {
-    lr ? grid.vline(v, u0, u1, st) : grid.hline(u0, u1, v, st);
+  const auto Oline = [&](int u0, int u1, int v, const Edge& e) {
+    lr ? grid.vline(v, u0, u1, e.style, e.role) : grid.hline(u0, u1, v, e.style, e.role);
   };
   const auto sx = [&](int u, int v) { return lr ? v : u; };
   const auto sy = [&](int u, int v) { return lr ? u : v; };
 
+  const bool coloured = std::any_of(g.nodes.begin(), g.nodes.end(), [](const Node& nd) { return nd.role != 0; });
   for (const Node& nd : g.nodes)
-    if (!nd.dummy) grid.box(sx(nd.u, nd.v), sy(nd.u, nd.v), lr ? nd.vlen : nd.ulen, lr ? nd.ulen : nd.vlen, nd.shape, nd.lines);
+    if (!nd.dummy)
+      grid.box(sx(nd.u, nd.v), sy(nd.u, nd.v), lr ? nd.vlen : nd.ulen, lr ? nd.ulen : nd.vlen, nd.shape, nd.lines,
+               nd.role, coloured);
   for (const Edge& e : g.edges) {
     const Node &a = g.nodes[size_t(e.from)], &b = g.nodes[size_t(e.to)];
     const int s0 = a.v + a.vlen, ar = b.v - 1;
     const Port &start = g.start(e), &end = g.end(e);
     if (start.u == end.u) {
-      Lline(start.u, s0, ar, e.style);
+      Lline(start.u, s0, ar, e);
     } else {
       const int base = lane0[size_t(a.layer)];
       int vl = base + e.lane;
-      Lline(start.u, s0, vl, e.style);
-      Oline(start.u, end.via < 0 ? end.u : end.via, vl, e.style);
+      Lline(start.u, s0, vl, e);
+      Oline(start.u, end.via < 0 ? end.u : end.via, vl, e);
       if (end.via >= 0) {
-        Lline(end.via, vl, base + end.return_lane, e.style);
+        Lline(end.via, vl, base + end.return_lane, e);
         vl = base + end.return_lane;
-        Oline(end.via, end.u, vl, e.style);
+        Oline(end.via, end.u, vl, e);
       }
-      Lline(end.u, vl, ar, e.style);
+      Lline(end.u, vl, ar, e);
     }
-    if (b.dummy) Lline(b.u, b.v - 1, b.v + b.vlen, e.style);
+    if (b.dummy) Lline(b.u, b.v - 1, b.v + b.vlen, e);
   }
   grid.finish();
 
@@ -1123,19 +1270,20 @@ bool layout_flow(Graph g, const Layers& by_layer, int cols, bool compact, Grid& 
     const Node &a = g.nodes[size_t(e.from)], &b = g.nodes[size_t(e.to)];
     const Port& p = g.end(e);
     const int ar = b.v - 1;
-    if (e.head_to) grid.put(sx(p.u, ar), sy(p.u, ar), lr ? U'▶' : U'▼', kInkLine);
+    const uint8_t line = with_role(kInkLine, e.role), label = with_role(kInkText, e.role);
+    if (e.head_to) grid.put(sx(p.u, ar), sy(p.u, ar), lr ? U'▶' : U'▼', line);
     if (e.head_from) {
       const int u = g.start(e).u, v = a.v + a.vlen;
-      grid.put(sx(u, v), sy(u, v), lr ? U'◀' : U'▲', kInkLine);
+      grid.put(sx(u, v), sy(u, v), lr ? U'◀' : U'▲', line);
     }
     if (e.label.empty()) continue;
     if (lr) {
-      grid.text(ar - 3 - text::str_width(e.label), p.u, " " + e.label + " ", kInkText);
+      grid.text(ar - 3 - text::str_width(e.label), p.u, " " + e.label + " ", label);
     } else {
       int y = ar - int(p.label.size());
-      for (const std::string& line : p.label) {
-        const int x = p.left ? p.u - text::str_width(line) - 1 : p.u + 2;
-        grid.text(x, y++, line, kInkText);
+      for (const std::string& text : p.label) {
+        const int x = p.left ? p.u - text::str_width(text) - 1 : p.u + 2;
+        grid.text(x, y++, text, label);
       }
     }
   }
@@ -1153,8 +1301,10 @@ bool layout_flow(Graph g, const Layers& by_layer, int cols, bool compact, Grid& 
     }
     if (u0 == INT32_MAX) continue;
     const int x0 = sx(u0, v0), y0 = sy(u0, v0), x1b = sx(u1, v1), y1b = sy(u1, v1);
+    const uint8_t frame = with_role(kInkLine, g.clusters[size_t(c)].role);
+    const uint8_t heading = with_role(kInkTitle, g.clusters[size_t(c)].role);
     const auto mark = [&](int x, int y, char32_t ch) {
-      if (grid.blank(x, y)) grid.put(x, y, ch, kInkLine);
+      if (grid.blank(x, y)) grid.put(x, y, ch, frame);
     };
     for (int x = x0 + 1; x < x1b; x++) mark(x, y0, U'╌'), mark(x, y1b, U'╌');
     for (int y = y0 + 1; y < y1b; y++) mark(x0, y, U'╎'), mark(x1b, y, U'╎');
@@ -1164,7 +1314,7 @@ bool layout_flow(Graph g, const Layers& by_layer, int cols, bool compact, Grid& 
     mark(x1b, y1b, U'┘');
     // Fit the title between arrows. Prefer the top edge, then the bottom,
     // and give up padding before shortening the title.
-    const std::string& title = g.clusters[size_t(c)];
+    const std::string& title = g.clusters[size_t(c)].title;
     if (title.empty()) continue;
     const int tw = text::str_width(title);
     const auto stretch = [&](int y, int* best_len) {
@@ -1185,10 +1335,10 @@ bool layout_flow(Graph g, const Layers& by_layer, int cols, bool compact, Grid& 
     const bool top = top_len >= tw + 2 || top_len >= bottom_len;
     const int at = top ? top_at : bottom_at, len = top ? top_len : bottom_len, y = top ? y0 : y1b;
     if (at < 0) continue;
-    if (len >= tw + 2) grid.text(at, y, " " + title + " ", kInkTitle);
-    else if (len == tw + 1) grid.text(at, y, at == x0 + 1 ? title + " " : " " + title, kInkTitle);
-    else if (len == tw) grid.text(at, y, title, kInkTitle);
-    else if (len >= 6) grid.text(at, y, " " + text::ellipsize(title, len - 2) + " ", kInkTitle);
+    if (len >= tw + 2) grid.text(at, y, " " + title + " ", heading);
+    else if (len == tw + 1) grid.text(at, y, at == x0 + 1 ? title + " " : " " + title, heading);
+    else if (len == tw) grid.text(at, y, title, heading);
+    else if (len >= 6) grid.text(at, y, " " + text::ellipsize(title, len - 2) + " ", heading);
   }
   return true;
 }
@@ -1200,14 +1350,29 @@ bool draw_sequence(const std::vector<std::string_view>& lines, int cols, Grid& g
     int a = -1, b = -1;
     std::string text;
     bool dashed = false, note = false, block = false;
+    uint8_t role = 0;
+  };
+  // Blocks open, for `end` to close. A rect or a box draws no rule: it
+  // colours the messages, or the participants, inside it.
+  struct Open {
+    bool rule = true;
+    uint8_t rect = 0;  // the colour to go back to after it
+  };
+  std::vector<Open> open;
+  uint8_t rect = 0, box = 0;
+  const auto colour_of = [](std::string_view s) {
+    s = trim(s);
+    return uint8_t(chart::role_of(s.substr(0, s.starts_with("rgb") ? s.find(')') : s.find(' '))));
   };
   std::vector<std::string> names, labels;
+  std::vector<uint8_t> roles;  // a participant's colour
   const auto who = [&](std::string_view id) {
     id = trim(id);
     for (size_t i = 0; i < names.size(); i++)
       if (names[i] == id) return int(i);
     names.emplace_back(id);
     labels.emplace_back(id);
+    roles.push_back(box);
     return int(names.size()) - 1;
   };
   std::vector<Msg> msgs;
@@ -1221,16 +1386,35 @@ bool draw_sequence(const std::vector<std::string_view>& lines, int cols, Grid& g
       continue;
     }
     if (l.starts_with("autonumber") || l.starts_with("activate") || l.starts_with("deactivate") ||
-        l.starts_with("title") || l.starts_with("box") || l.starts_with("create ") || l.starts_with("destroy "))
+        l.starts_with("title") || l.starts_with("create ") || l.starts_with("destroy "))
       continue;
+    if (l == "box" || l.starts_with("box ")) {
+      open.push_back({false, rect});
+      box = colour_of(l.substr(3));
+      continue;
+    }
     bool block = false;
     for (std::string_view kw : {"loop", "alt", "else", "opt", "par", "and", "critical", "option", "break", "rect", "end"}) {
       if (l == kw || (l.starts_with(kw) && l.size() > kw.size() && l[kw.size()] == ' ')) {
+        block = true;
         Msg m;
         m.block = true;
-        if (l != "end" && kw != "rect") m.text = std::string(l);
-        if (kw != "rect") msgs.push_back(m);
-        block = true;
+        if (kw == "rect") {
+          open.push_back({false, rect});
+          if (const uint8_t r = colour_of(l.substr(4))) rect = r;
+          break;
+        }
+        if (kw == "end") {
+          const Open was = open.empty() ? Open{true, rect} : open.back();
+          if (!open.empty()) open.pop_back();
+          rect = was.rect;
+          box = 0;
+          if (!was.rule) break;
+        } else {
+          if (kw != "else" && kw != "and" && kw != "option") open.push_back({true, rect});
+          m.text = std::string(l);
+        }
+        msgs.push_back(m);
         break;
       }
     }
@@ -1247,6 +1431,7 @@ bool draw_sequence(const std::vector<std::string_view>& lines, int cols, Grid& g
       m.a = who(comma == std::string_view::npos ? where : where.substr(0, comma));
       m.b = comma == std::string_view::npos ? m.a : who(where.substr(comma + 1));
       m.text = clean(l.substr(colon + 1));
+      m.role = rect;
       msgs.push_back(m);
       continue;
     }
@@ -1263,6 +1448,7 @@ bool draw_sequence(const std::vector<std::string_view>& lines, int cols, Grid& g
       m.b = who(to);
       m.dashed = op.starts_with("--");
       m.text = colon == std::string_view::npos ? std::string() : clean(l.substr(colon + 1));
+      m.role = rect;
       msgs.push_back(m);
       break;
     }
@@ -1293,9 +1479,10 @@ bool draw_sequence(const std::vector<std::string_view>& lines, int cols, Grid& g
   int H = 3;
   for (const Msg& m : msgs) H += m.block || m.note ? 1 : 2;
   grid.resize(W, H + 1);
+  const bool coloured = std::any_of(roles.begin(), roles.end(), [](uint8_t r) { return r != 0; });
   for (int i = 0; i < n; i++) {
     const int bw = text::str_width(labels[size_t(i)]) + 4;
-    grid.box(x[size_t(i)] - bw / 2, 0, bw, 3, '[', {labels[size_t(i)]});
+    grid.box(x[size_t(i)] - bw / 2, 0, bw, 3, '[', {labels[size_t(i)]}, roles[size_t(i)], coloured);
   }
   int y = 3;
   for (const Msg& m : msgs) {
@@ -1309,21 +1496,22 @@ bool draw_sequence(const std::vector<std::string_view>& lines, int cols, Grid& g
     if (m.note) {
       const int cx = (x[size_t(m.a)] + x[size_t(m.b)]) / 2;
       const std::string t = "\xE2\x9F\xA6 " + m.text + " \xE2\x9F\xA7";  // ⟦ ⟧
-      grid.text(std::clamp(cx - text::str_width(t) / 2, 0, std::max(0, W - text::str_width(t))), y, t, kInkTitle);
+      grid.text(std::clamp(cx - text::str_width(t) / 2, 0, std::max(0, W - text::str_width(t))), y, t, with_role(kInkTitle, m.role));
       y += 1;
       continue;
     }
     const int xa = x[size_t(m.a)], xb = x[size_t(m.b)];
+    const uint8_t line = with_role(kInkLine, m.role), label = with_role(kInkText, m.role);
     if (m.a == m.b) {
-      grid.text(xa + 2, y, "\xE2\x86\xBA " + m.text, kInkText);  // ↺
+      grid.text(xa + 2, y, "\xE2\x86\xBA " + m.text, label);  // ↺
       y += 2;
       continue;
     }
     const int lo = std::min(xa, xb), hi = std::max(xa, xb);
-    grid.text(lo + (hi - lo + 1 - text::str_width(m.text)) / 2, y, m.text, kInkText);
-    grid.put(xa, y + 1, xb > xa ? U'├' : U'┤', kInkLine);
-    for (int i = lo + 1; i < hi; i++) grid.put(i, y + 1, m.dashed ? U'┄' : U'─', kInkLine);
-    grid.put(xb > xa ? xb - 1 : xb + 1, y + 1, xb > xa ? U'▶' : U'◀', kInkLine);
+    grid.text(lo + (hi - lo + 1 - text::str_width(m.text)) / 2, y, m.text, label);
+    grid.put(xa, y + 1, xb > xa ? U'├' : U'┤', line);
+    for (int i = lo + 1; i < hi; i++) grid.put(i, y + 1, m.dashed ? U'┄' : U'─', line);
+    grid.put(xb > xa ? xb - 1 : xb + 1, y + 1, xb > xa ? U'▶' : U'◀', line);
     y += 2;
   }
   // Lifelines under every participant, behind the messages that cross them.

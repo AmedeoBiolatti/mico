@@ -28,7 +28,7 @@ void from_canvas(const Canvas& c, Figure& f) {
       p.ink = ink;
       while (x < c.w && c.ink[size_t(y) * size_t(c.w) + size_t(x)] == ink) {
         cell.clear();
-        text::encode(c.cp[size_t(y) * size_t(c.w) + size_t(x)], cell);
+        if (const char32_t cp = c.cp[size_t(y) * size_t(c.w) + size_t(x)]) text::encode(cp, cell);
         p.text += cell;
         x++;
       }
@@ -142,7 +142,7 @@ static void spark_figure(const Spec& s, int cols, Figure& out) {
     }
     std::vector<Piece> row;
     if (nw) row.push_back(Piece{ser.name + std::string(size_t(nw + 1 - text::str_width(ser.name)), ' '), kInkText});
-    row.push_back(Piece{ticks, uint8_t(kInkSeries + k % kSeriesColors)});
+    row.push_back(Piece{ticks, series_ink(s, k)});
     row.push_back(Piece{tail, kInkAxis});
     int width = 0;
     for (const auto& p : row) width += p.width();
@@ -166,7 +166,11 @@ void figure(const Spec& in, std::string_view identity, int cols, Figure& out) {
   // Pictures only where the terminal shows them and the settings want them;
   // otherwise all in characters.
   const bool pictures = math::config().enabled && render_settings().charts() == Charts::Pictures;
-  if (pictures && (s.kind == Spec::Kind::Hist || s.kind == Spec::Kind::Heatmap)) {
+  if (s.kind == Spec::Kind::Heatmap) {
+    heatmap_figure(s, identity, cols, pictures, out);
+    return;
+  }
+  if (pictures && s.kind == Spec::Kind::Hist) {
     if (cells_figure(s, identity, cols, out)) return;
     Canvas c;
     draw(in, cols, c);

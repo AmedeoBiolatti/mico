@@ -118,13 +118,14 @@ std::string_view fence_lang(std::string_view s) {
 // One row of an equation image: an 8-byte record, then a no-break space per
 // column. The segment names the spaces, so anything that reads its text sees
 // blank columns of the right width; image_ref() reads the record back.
-Seg image_seg(Arena& a, uint32_t id, int row, int cols) {
-  char rec[8];
-  const uint16_t r = uint16_t(row), c = uint16_t(cols);
+Seg image_seg(Arena& a, uint32_t id, int row, int cols, int col = 0) {
+  char rec[10];
+  const uint16_t r = uint16_t(row), c = uint16_t(cols), first = uint16_t(col);
   memcpy(rec, &id, 4);
   memcpy(rec + 4, &r, 2);
   memcpy(rec + 6, &c, 2);
-  a.put(std::string_view(rec, 8));
+  memcpy(rec + 8, &first, 2);
+  a.put(std::string_view(rec, sizeof rec));
   const uint32_t at = a.open();
   for (int i = 0; i < cols; i++) a.put("\xC2\xA0");
   const Str t = a.close(at);
@@ -209,6 +210,7 @@ void emit_figure(const chart::Figure& f, int indent, Out& out) {
   static constexpr Ink kSeries[] = {Ink::Series1, Ink::Series2, Ink::Series3,
                                     Ink::Series4, Ink::Series5, Ink::Series6};
   const auto ink_of = [](uint8_t i) {
+    if (const chart::Role r = chart::role_in(i)) i = chart::kRoleInk[r];
     if (i == chart::kInkAxis) return Ink::ChartAxis;
     if (i == chart::kInkTitle) return Ink::Heading;
     if (i >= chart::kInkSeries) return kSeries[(i - chart::kInkSeries) % chart::kSeriesColors];
@@ -219,10 +221,14 @@ void emit_figure(const chart::Figure& f, int indent, Out& out) {
     const uint32_t first = uint32_t(out.segs->size());
     for (const chart::Piece& p : row) {
       if (p.image) {
-        out.segs->push_back(image_seg(*out.scratch, p.image, p.row, p.cols));
+        out.segs->push_back(image_seg(*out.scratch, p.image, p.row, p.cols, p.col));
       } else if (!p.text.empty()) {
         const Str r = out.scratch->add(p.text);
-        out.segs->push_back(Seg{r.off | kScratchBit, r.len, ink_of(p.ink)});
+        // A title in a colour of its own is still a title.
+        const bool title = chart::role_in(p.ink) && chart::part_of(p.ink) == chart::kInkTitle;
+        const bool exact = p.fg != kDefaultColor || p.bg != kDefaultColor;
+        out.segs->push_back(Seg{r.off | kScratchBit, r.len, ink_of(p.ink), title ? kAttrBold : uint8_t(0), 0,
+                                exact ? paint_id(Paint{p.fg, p.bg}) : uint16_t(0)});
       }
     }
     out.lines->push_back(Line{first, uint16_t(out.segs->size() - first), uint8_t(indent)});
@@ -501,17 +507,19 @@ std::string image_source(std::string_view src) {
   return std::string(src);
 }
 
-bool image_ref(const Arena& scratch, const Seg& s, uint32_t* id, int* row, int* cols) {
+bool image_ref(const Arena& scratch, const Seg& s, uint32_t* id, int* row, int* cols, int* col) {
   if (s.ink != Ink::MathImage || !(s.off & kScratchBit)) return false;
   const uint32_t off = s.off & ~kScratchBit;
-  if (off < 8) return false;
-  const std::string_view rec = scratch.view(Str{off - 8, 8});
-  uint16_t r, c;
+  if (off < 10) return false;
+  const std::string_view rec = scratch.view(Str{off - 10, 10});
+  uint16_t r, c, first;
   memcpy(id, rec.data(), 4);
   memcpy(&r, rec.data() + 4, 2);
   memcpy(&c, rec.data() + 6, 2);
+  memcpy(&first, rec.data() + 8, 2);
   *row = r;
   *cols = c;
+  if (col) *col = first;
   return true;
 }
 

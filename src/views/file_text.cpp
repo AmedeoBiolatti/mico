@@ -136,11 +136,11 @@ void FileText::render(Painter& p, const Theme& th) {
     for (uint16_t k = 0; k < row.seg_count; k++) {
       const auto& seg = segs_[row.seg_first + k];
       uint32_t image;
-      int image_row, image_cols;
-      if (md::image_ref(scratch_, seg, &image, &image_row, &image_cols)) {
+      int image_row, image_cols, first_col;
+      if (md::image_ref(scratch_, seg, &image, &image_row, &image_cols, &first_col)) {
         const Style style{Color(image), bg, attr::kImage};
         for (int col = 0; col < image_cols && x + col < p.width(); col++)
-          p.put(x + col, y, char32_t(uint32_t(image_row) << 16 | uint32_t(col)), style);
+          p.put(x + col, y, char32_t(uint32_t(image_row) << 16 | uint32_t(first_col + col)), style);
         x += image_cols;
         continue;
       }
@@ -152,6 +152,7 @@ void FileText::render(Painter& p, const Theme& th) {
       if (seg.attr & md::kAttrItalic) style.a |= attr::kItalic;
       if (seg.attr & md::kAttrDim) style.a |= attr::kDim;
       if (seg.attr & md::kAttrStrike) style.a |= attr::kStrike;
+      apply_paint(style, seg.paint, th);
       // To be read, not clicked: its links never join the chat's hit map.
       x += p.text_clipped(x, y, text, style, std::max(0, p.width() - x));
     }

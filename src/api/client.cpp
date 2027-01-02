@@ -465,7 +465,9 @@ void Client::diagram(const std::string& id, std::string_view src, int cols) {
     for (const auto& row : rows) {
       w.begin_array();
       for (const DiagramRun& run : row) {
-        w.begin_array().str(run.text).str(std::string_view(&run.ink, 1));
+        std::string ink(1, run.ink);
+        if (!run.role.empty()) ink += ' ', ink += run.role;
+        w.begin_array().str(run.text).str(ink);
         // A browser can't infer the cell count of wide or joined glyphs
         // from the string length. Lines and boxes are one cell per symbol.
         if (run.ink == 't' || run.ink == 'h') {

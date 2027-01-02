@@ -333,10 +333,10 @@ was.
   ×, the browser's back, or a tap beside an unzoomed picture closes it. The
   page itself does not pinch-zoom, which only made its bars bigger. **Charts**
   (```` ```chart ````) are drawn as SVG: line, scatter, bar, hist, heatmap and
-  several side by side. **Mermaid diagrams** (```` ```mermaid ````) use the same
+  several side by side; a CSS colour is used as given. **Mermaid diagrams** (```` ```mermaid ````) use the same
   layout as the terminal. The browser draws boxes and connectors as SVG so
   lines meet at any zoom. A dot marks a junction and a small gap marks a
-  crossing. You can select and copy the drawing as text. Flowcharts, state and
+  crossing. Colours are the page theme's. You can select and copy the drawing as text. Flowcharts, state and
   sequence diagrams adjust to the width of the chat and scroll sideways
   when they cannot fit. A pie is a bar chart.
   **Source** shows the block's code instead, and **Copy** copies it. A kind
@@ -1684,12 +1684,30 @@ groups; `subgraph` blocks as dashed, titled boxes round their members),
 state diagrams (`[*]` start and end, `A --> B : event`, composite
 `state X { … }` as boxes), sequence
 diagrams (participants and aliases, `->>` / `-->>` messages, notes, `loop` /
-`alt` / `opt` blocks, self-messages) and pies (as a bar chart). Mico orders
-the boxes and bends to reduce crossings. Where two lines still cross, `╪`
-means they pass each other and `┼` means they join. Labelled arrows arrive
-separately, and a loop back has its own connection. If a diagram is too
-wide for the pane, mico tries the other orientation. A diagram that fits
-neither way, or a kind mico cannot draw (gantt, class, ER…), shows as code.
+`alt` / `opt` blocks, self-messages) and pies (as a bar chart).
+
+Boxes and arrows take colours, by what they are for: `primary`, `secondary`,
+`tertiary`, `success`, `warning`, `danger` and `muted`. Each theme draws them
+in its own colours. They are given the way Mermaid styles things:
+
+| | |
+|---|---|
+| a box | `A[Text]:::danger`, `class A,B success`, `style A stroke:warning` |
+| an arrow | `linkStyle 0,2 stroke:danger` (arrows count from 0, in the order written), or `A e1@--> B` with `class e1 danger` |
+| a subgraph | `class` or `style` with its id |
+| a sequence | `box primary Name` … `end` round participants, `rect danger` … `end` round messages |
+
+A `classDef` of your own works too, and a CSS colour (`fill:#f96`, `rgb(…)`,
+`tomato`) becomes the nearest of these; a grey is no colour. An arrow's label
+has its arrow's colour. Once one box has a colour, those without are drawn
+muted, so that it stands out.
+
+Mico orders the boxes and bends to reduce crossings. Where two lines still
+cross, `╪` means they pass each other and `┼` means they join. Labelled
+arrows arrive separately, and a loop back has its own connection. If a
+diagram is too wide for the pane, mico tries the other orientation. A diagram
+that fits neither way, or a kind mico cannot draw (gantt, class, ER…), shows
+as code.
 
 **Images.** In a terminal that shows images, pictures are drawn in the chat:
 a screenshot a browser tool returns, an image file the agent read, one you
@@ -1866,6 +1884,33 @@ Without images it is drawn in cells (braille by default). A histogram
 (`"values"`, optional `"bins"`) bins its data itself; `spark` draws each
 series as a one-line sparkline with its last value; a heatmap (`"z"` rows,
 `"labels"`, `"ylabels"`) colours its cells on viridis.
+
+A heatmap writes each value in its cell when they all fit, as text on the
+cell's colour, so it copies as numbers and needs no images. When they do not
+fit, or with `"show_values": false`, it is colours alone with the range under
+them: a picture where there are images, coloured cells elsewhere. One with
+more columns than the chat is wide shows the mean of a few in each cell.
+
+`"log_x": true` and `"log_y": true` make an axis logarithmic, and leave out
+what is zero or below. The x axis is marked in powers of ten, or of two when
+every x is one (batch sizes, thread counts). A histogram with `"log_x"` has
+bins that are equally wide on that axis.
+
+`"x"` may be text instead of numbers, inline or as a column of a file: it names
+the bars, or the points along a line (dates, versions), which are then evenly
+spaced and labelled as often as there is room. Bars given numbers for `"x"`,
+such as years, are named by them. A column that mixes the two names bars with
+all of it; along a line its text is a gap. CSV cells in quotes may hold commas.
+A heatmap reads a file as a table: a row for each of its rows, named by the
+`"x"` column, and a column for each of `"y"`, or for every other column of
+numbers.
+
+Bars with values below zero grow left from the axis, which moves in to make
+room, each with its value at its end. A line or scatter chart whose values
+change sign has a line across it at zero. `"color"` on a series picks one of
+the colours a diagram has (`"danger"`, or a CSS colour for the nearest); on
+the chart itself it may be an array, one for each series, or for each bar when
+there is one series: `"color": ["success", "danger"]`.
 
 Several charts make a figure: `{"title": "…", "subplots": [chart, chart, …]}`
 lays them side by side (`"columns": n` wraps them into a grid; a chat too

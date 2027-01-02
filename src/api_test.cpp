@@ -250,14 +250,14 @@ int run_api_test() {
     c.set_diagram_drawer([&](std::string_view src, int cols, api::DiagramRows& rows) {
       widths.push_back(cols);
       if (cols < 100 || !src.starts_with("graph")) return false;
-      rows = {{{"┌─┐", 'b'}, {" A\"", 't'}, {"数据", 't'}, {"👩🏽‍💻", 'h'}}};
+      rows = {{{"┌─┐", 'b'}, {" A\"", 't'}, {"数据", 't', "danger"}, {"👩🏽‍💻", 'h'}}};
       return true;
     });
     c.receive(R"({"type":"diagram","id":"d2","text":"graph TD","cols":5})");
     got = poll_all(c);
     check(widths == std::vector<int>{20, 160} &&
-              has(got, R"({"type":"diagram","id":"d2","rows":[[["┌─┐","b"],[" A\"","t"],["数据","t",4],["👩🏽‍💻","h",2]]]})"),
-          "a diagram too wide for the page is drawn wider, with cell widths for non-ASCII labels");
+              has(got, R"({"type":"diagram","id":"d2","rows":[[["┌─┐","b"],[" A\"","t"],["数据","t danger",4],["👩🏽‍💻","h",2]]]})"),
+          "a diagram too wide for the page is drawn wider, with cell widths for non-ASCII labels, and colours by role");
     widths.clear();
     c.receive(R"({"type":"diagram","id":"d3","text":"gantt","cols":500})");
     check(widths == std::vector<int>{160} && has(poll_all(c), R"("id":"d3","error":"not drawn")"),

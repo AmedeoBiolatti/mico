@@ -167,9 +167,10 @@ namespace mico::md {
 void picture_rows(const math::Image& im, uint8_t indent, Out& out);
 
 // An image row's segment names a run of no-break spaces, one per column, in
-// the scratch arena; the eight bytes before it say which image and which of
-// its rows. False for any other segment.
-bool image_ref(const Arena& scratch, const Seg& s, uint32_t* id, int* row, int* cols);
+// the scratch arena; the ten bytes before it say which image, which of its
+// rows, and the first of its columns shown (a bar below zero starts where it
+// ends, not at the picture's left). False for any other segment.
+bool image_ref(const Arena& scratch, const Seg& s, uint32_t* id, int* row, int* cols, int* col = nullptr);
 
 // The URLs in `s`, as [begin, end) byte ranges: http(s)://, www., file://.
 // Trailing punctuation is left out, and a closing bracket only kept when the

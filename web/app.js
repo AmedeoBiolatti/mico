@@ -2787,20 +2787,22 @@ function gotDiagram(m) {
 // Keep the original text selectable, including the box-drawing characters.
 // Paint the strokes on a single grid behind it. Font fallback, line spacing
 // and rounding at fractional zoom can no longer move the ends of the lines.
+// A run's ink says what it is, then the colour it has if any: "b danger".
 function diagramGrid(rows) {
   const grid = el("span", "d-grid");
   const borders = rows.map(row => row.map(([text, ink, n = text.length]) =>
-    ink === "b" ? text : " ".repeat(n)).join(""));
+    ink[0] === "b" ? text : " ".repeat(n)).join(""));
   const width = Math.max(...borders.map(line => line.length)) * diagramCell;
   const art = svg("svg", { viewBox: `0 0 ${width} ${rows.length * 16}`, width: "100%", height: "100%",
                            preserveAspectRatio: "none", "aria-hidden": "true" });
   grid.append(art);
-  const paths = { line: "", heavy: "", dash: "", frame: "", arrow: "" };
+  const paths = new Map();
+  const stroke = (kind, role, d) => paths.set(`${kind} ${role}`, (paths.get(`${kind} ${role}`) || "") + d);
   const arrows = {
     "▼": "m-4 4h8l-4 9z", "▲": "m-4 -4h8l-4 -9z",
     "▶": "m-1 -4v8l7 -4z", "◀": "m1 -4v8l-7 -4z",
   };
-  function wire(col, row, ch) {
+  function wire(col, row, ch, role) {
     const cx = col * 8 + 4, cy = row * 16 + 8, m = `M${cx} ${cy}`;
     const up = borders[row - 1]?.[col], down = borders[row + 1]?.[col];
     const left = borders[row][col - 1], right = borders[row][col + 1];
@@ -2808,47 +2810,50 @@ function diagramGrid(rows) {
     const top = "─═".includes(up) ? 16 : 8, bottom = "─═".includes(down) ? 16 : 8;
     const l = "│║".includes(left) ? 8 : 4, r = "│║".includes(right) ? 8 : 4;
     if (arrows[ch]) {
-      paths.arrow += m + arrows[ch];
-      paths.line += m + ({ "▼": `m0 4v-${4 + top}`, "▲": `m0 -4v${4 + bottom}`,
-        "▶": `m-1 0h${1 - l}`, "◀": `m1 0h${r - 1}` })[ch];
+      stroke("arrow", role, m + arrows[ch]);
+      stroke("line", role, m + ({ "▼": `m0 4v-${4 + top}`, "▲": `m0 -4v${4 + bottom}`,
+        "▶": `m-1 0h${1 - l}`, "◀": `m1 0h${r - 1}` })[ch]);
     } else if ("─━┄╌│┃┆╎".includes(ch)) {
       const kind = "━┃".includes(ch) ? "heavy" : "┄┆".includes(ch) ? "dash" : "╌╎".includes(ch) ? "frame" : "line";
-      paths[kind] += m + ("─━┄╌".includes(ch) ? `m-${l} 0h${l + r}` : `m0 -${top}v${top + bottom}`);
+      stroke(kind, role, m + ("─━┄╌".includes(ch) ? `m-${l} 0h${l + r}` : `m0 -${top}v${top + bottom}`));
     } else if (ch === "╪") {
       // A gap under the horizontal line distinguishes a crossing from a join.
-      paths.line += m + "m-4 0h8" + m + "m0 -8v5m0 6v5";
+      stroke("line", role, m + "m-4 0h8" + m + "m0 -8v5m0 6v5");
     } else {
-      if ("├┤┬┴┼".includes(ch)) art.append(svg("circle", { cx, cy, r: 2.4, class: "joint" }));
-      if ("└┘├┤┴┼".includes(ch)) paths.line += m + "v-8";
-      if ("┌┐├┤┬┼".includes(ch)) paths.line += m + "v8";
-      if ("┐┘┤┬┴┼".includes(ch)) paths.line += m + "h-4";
-      if ("┌└├┬┴┼".includes(ch)) paths.line += m + "h4";
+      if ("├┤┬┴┼".includes(ch)) art.append(svg("circle", { cx, cy, r: 2.4, class: `joint ${role}`.trim() }));
+      if ("└┘├┤┴┼".includes(ch)) stroke("line", role, m + "v-8");
+      if ("┌┐├┤┬┼".includes(ch)) stroke("line", role, m + "v8");
+      if ("┐┘┤┬┴┼".includes(ch)) stroke("line", role, m + "h-4");
+      if ("┌└├┬┴┼".includes(ch)) stroke("line", role, m + "h4");
     }
   }
   rows.forEach((row, i) => {
     if (i) grid.append("\n");
     let col = 0;
     for (const [text, ink, n = text.length] of row) {
-      const span = el("span", `d-${ink}`, text);
+      const span = el("span", `d-${ink}`, text), part = ink[0], role = ink.slice(2);
       span.style.width = n * diagramCell + "px";
       grid.append(span);
-      if (ink === "l") {
-        for (let k = 0; k < n; k++) wire(col + k, i, text[k]);
-      } else if (ink === "b" && "┌╭╔".includes(text[0])) {
+      if (part === "l") {
+        for (let k = 0; k < n; k++) wire(col + k, i, text[k], role);
+      } else if (part === "b" && "┌╭╔".includes(text[0])) {
         // The entire top border is one run. Follow its left side to the
         // bottom corner, so wrapped labels and taller nodes work too.
         let end = i + 1;
         while ("│║".includes(borders[end]?.[col])) end++;
         const x = col * 8 + 4, y = i * 16 + 8, w = (n - 1) * 8, h = (end - i) * 16;
-        art.append(svg("rect", { x, y, width: w, height: h, rx: text[0] === "╭" ? 12 : 2, class: "node" }));
-        if (text[0] === "╔") art.append(svg("rect", { x: x + 3, y: y + 3, width: w - 6, height: h - 6, class: "decision" }));
+        art.append(svg("rect", { x, y, width: w, height: h, rx: text[0] === "╭" ? 12 : 2, class: `node ${role}`.trim() }));
+        if (text[0] === "╔") art.append(svg("rect", { x: x + 3, y: y + 3, width: w - 6, height: h - 6, class: `decision ${role}`.trim() }));
       }
       col += n;
     }
   });
-  for (const [kind, d] of Object.entries(paths)) {
-    if (d) art.append(svg("path", { d, class: kind }));
-  }
+  // Heads over lines, and what has a colour over what has none.
+  for (const kind of ["line", "heavy", "dash", "frame", "arrow"])
+    for (const role of ["", ...ROLES]) {
+      const d = paths.get(`${kind} ${role}`);
+      if (d) art.append(svg("path", { d, class: `${kind} ${role}`.trim() }));
+    }
   return grid;
 }
 
@@ -2888,6 +2893,16 @@ const svg = (tag, attrs, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
+// Colours by what they are for, in diagrams and charts: each theme has its own
+// (--c-danger). The list, and the other names, are views/palette.h's.
+const ROLES = ["primary", "secondary", "tertiary", "success", "warning", "danger", "muted"];
+const ROLE_ALIAS = { info: "secondary", ok: "success", warn: "warning", error: "danger" };
+// What an agent gave as a colour: a role, or a CSS colour as it is.
+function cssColour(c) {
+  if (typeof c !== "string") return null;
+  const name = c.trim().toLowerCase(), role = ROLES.includes(name) ? name : Object.hasOwn(ROLE_ALIAS, name) ? ROLE_ALIAS[name] : "";
+  return role ? `var(--c-${role})` : CSS.supports("color", name) ? name : null;
+}
 const PALETTE = ["#2d6cb5", "#d9822b", "#3d8b4f", "#b23b3b", "#7b5ea7", "#2a9d9d", "#a67c00", "#d6578c"];
 
 function niceTicks(lo, hi, n) {
@@ -2897,6 +2912,25 @@ function niceTicks(lo, hi, n) {
   const out = [];
   for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(+v.toPrecision(12));
   return out;
+}
+// A log axis's: the whole powers of its base, or every so many of them. Where
+// it covers fewer than two, round numbers.
+function logTicks(lo, hi, n, base) {
+  const at = base === 2 ? Math.log2 : Math.log10;
+  const a = Math.ceil(at(lo) - 1e-9), b = Math.floor(at(hi) + 1e-9), every = Math.max(1, Math.ceil((b - a + 1) / n));
+  const out = [];
+  for (let e = a; e <= b; e += every) out.push(base ** e);
+  return out.length > 1 ? out : niceTicks(lo, hi, n);
+}
+const clipped = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+// A number read for itself, such as a count or a year: whole ones in full.
+const valueLabel = (v) => (Number.isInteger(v) && Math.abs(v) < 1e6 ? String(v) : String(+v.toPrecision(3)));
+// 0 to 1 on viridis, as the terminal has it, and black or white to write on it.
+function viridis(t) {
+  const stops = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
+  const k = Math.min(3, Math.floor(t * 4)), rgb = stops[k].map((c, i) => Math.round(c + (stops[k + 1][i] - c) * (t * 4 - k)));
+  const [r, g, b] = rgb.map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4));
+  return { fill: `rgb(${rgb})`, ink: 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? "#000" : "#fff" };
 }
 const fmt = (v) => (Math.abs(v) >= 1e5 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toExponential(1) : String(+v.toPrecision(4)));
 
@@ -2918,71 +2952,131 @@ function chartOne(spec) {
   const wrap = el("div", "chart-one");
   if (spec.title) wrap.append(el("div", "chart-title", String(spec.title)));
   if (spec.file) { wrap.append(el("div", "dim-note", `Chart of ${spec.file}: drawn from a file in the terminal view.`)); return wrap; }
-  const W = Math.max(280, Math.min(560, ($("events").clientWidth || 560) - 4)), H = Math.max(120, Math.min(480, (spec.height | 0 || 12) * 20)), L = 48, R = 12, T = 8, B = 30;
+  const W = Math.max(280, Math.min(560, ($("events").clientWidth || 560) - 4)), H = Math.max(120, Math.min(480, (spec.height | 0 || 12) * 20)), L = 48, R = 12, T = 8, B = spec.xlabel ? 34 : 30;
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg", role: "img", "aria-label": spec.title || "chart" });
   const type = spec.type || "line";
-  const num = (a) => (Array.isArray(a) ? a.map(Number).filter(Number.isFinite) : []);
-  const frame = (xlo, xhi, ylo, yhi, xl, yl) => {
-    const X = (v) => L + ((v - xlo) / (xhi - xlo || 1)) * (W - L - R);
+  const nums = (a) => (Array.isArray(a) ? a.map((v) => (v === null ? NaN : Number(v))) : []);  // null: a gap
+  const finite = (a) => a.filter(Number.isFinite);
+  const small = (x, y, text, anchor = "middle") => svg("text", { x, y, "text-anchor": anchor, "font-size": 11, fill: "currentColor", "fill-opacity": ".7" }, text);
+  // `x`: no ticks on it (null), names for 0, 1, 2…, or the base of its
+  // logarithm (0: not a log axis).
+  const frame = (xlo, xhi, ylo, yhi, x) => {
+    const names = Array.isArray(x) ? x : null, base = !names && xlo > 0 ? x : 0;
+    const along = base ? Math.log10 : (v) => v;
+    const X = (v) => L + ((along(v) - along(xlo)) / (along(xhi) - along(xlo) || 1)) * (W - L - R);
     const logy = spec.log_y && ylo > 0;
     const Y = (v) => T + (1 - ((logy ? Math.log10(v) : v) - (logy ? Math.log10(ylo) : ylo)) / ((logy ? Math.log10(yhi) - Math.log10(ylo) : yhi - ylo) || 1)) * (H - T - B);
-    for (const t of niceTicks(ylo, yhi, 4)) {
+    for (const t of logy ? logTicks(ylo, yhi, 6, 10) : niceTicks(ylo, yhi, 4)) {
       if (t < ylo || t > yhi) continue;
       root.append(svg("line", { x1: L, x2: W - R, y1: Y(t), y2: Y(t), stroke: "currentColor", "stroke-opacity": ".12" }));
-      root.append(svg("text", { x: L - 6, y: Y(t) + 4, "text-anchor": "end", "font-size": 11, fill: "currentColor", "fill-opacity": ".7" }, fmt(t)));
+      root.append(small(L - 6, Y(t) + 4, fmt(t), "end"));
     }
-    if (xl !== null) for (const t of niceTicks(xlo, xhi, 5)) {
-      if (t < xlo || t > xhi) continue;
-      root.append(svg("text", { x: X(t), y: H - B + 15, "text-anchor": "middle", "font-size": 11, fill: "currentColor", "fill-opacity": ".7" }, fmt(t)));
+    if (names) {
+      // Every one, or as many as have room.
+      const widest = Math.max(1, ...names.map((t) => Math.min(t.length, 14))) * 6.5 + 10;
+      const every = Math.max(1, Math.ceil(((xhi - xlo) * widest) / (W - L - R)));
+      for (let i = Math.ceil(xlo); i <= xhi; i += every) if (names[i]) {
+        const t = clipped(names[i], 14), half = t.length * 3.25;
+        root.append(small(Math.min(X(i), W - half), H - B + 15, t));
+      }
+    } else if (x !== null) for (const t of base ? logTicks(xlo, xhi, 7, base) : niceTicks(xlo, xhi, 5)) {
+      const slack = (xhi - xlo) * 1e-9;  // a power of ten can be off by a rounding
+      if (t < xlo - slack || t > xhi + slack) continue;
+      root.append(small(X(t), H - B + 15, fmt(t)));
     }
     root.append(svg("line", { x1: L, x2: L, y1: T, y2: H - B, stroke: "currentColor", "stroke-opacity": ".4" }));
+    if (!logy && ylo < 0 && yhi > 0) root.append(svg("line", { x1: L, x2: W - R, y1: Y(0), y2: Y(0), class: "zero", stroke: "currentColor", "stroke-opacity": ".5" }));
     root.append(svg("line", { x1: L, x2: W - R, y1: H - B, y2: H - B, stroke: "currentColor", "stroke-opacity": ".4" }));
-    if (spec.xlabel) root.append(svg("text", { x: (L + W - R) / 2, y: H - 3, "text-anchor": "middle", "font-size": 11, fill: "currentColor" }, String(spec.xlabel)));
+    if (spec.xlabel) root.append(svg("text", { x: (L + W - R) / 2, y: H - 4, "text-anchor": "middle", "font-size": 11, fill: "currentColor" }, spec.xlabel + (base ? " (log)" : "")));
     if (spec.ylabel) root.append(svg("text", { x: 4, y: T + 8, "font-size": 11, fill: "currentColor" }, String(spec.ylabel)));
     return { X, Y };
   };
-  const series = (Array.isArray(spec.series) ? spec.series : []).map((s) => ({ name: s.name || "", y: num(s.y), x: s.x ? num(s.x) : null }));
+  // One series may be given bare, as "y" or "values". The chart's own colours
+  // go to a lone series (a bar each), or one to each of several.
+  const bare = spec.y || spec.values || spec.data, list = (c) => (c ? [].concat(c) : []);
+  const given = (Array.isArray(spec.series) ? spec.series : Array.isArray(bare) ? [bare] : []).map((s) => (Array.isArray(s) ? { y: s } : s || {}));
+  const shared = list(spec.color || spec.colors);
+  const series = given.map((s, k) => {
+    const own = list(s.color || s.colors);
+    return { name: s.name || "", y: nums(s.y || s.values || s.data), x: s.x ? nums(s.x) : null,
+             colours: own.length ? own : given.length === 1 ? shared : shared.slice(k, k + 1) };
+  });
+  // Text for x, unless all of it is numbers.
+  const isText = (v) => typeof v === "string" && (!v.trim() || Number.isNaN(Number(v)));
+  const xText = Array.isArray(spec.x) && spec.x.every((v) => typeof v === "string") && spec.x.some(isText) ? spec.x : null;
+  const colour = (k, i = 0) => cssColour(series[k].colours[series[k].colours.length === 1 ? 0 : i]) || PALETTE[k % PALETTE.length];
   let legend = series.length > 1;
   if (type === "heatmap" && Array.isArray(spec.z)) {
-    const z = spec.z.map(num), rows = z.length, cols = Math.max(1, ...z.map((r) => r.length));
-    const flat = z.flat(), lo = Math.min(...flat), hi = Math.max(...flat);
-    const cw = (W - L - R) / cols, ch = (H - T - B) / rows;
+    const z = spec.z.map(nums), rows = z.length, cols = Math.max(1, ...z.map((r) => r.length));
+    const flat = finite(z.flat());
+    if (!flat.length) return wrap;
+    const lo = flat.reduce((a, b) => Math.min(a, b)), hi = flat.reduce((a, b) => Math.max(a, b));
+    const across = (spec.labels || spec.xlabels || []).map(String), down = (spec.ylabels || []).map(String);
+    const left = Math.min(W / 3, Math.max(R, ...down.map((t) => t.length * 6.5 + 10))), top = spec.ylabel ? 20 : T, below = (across.length ? 18 : 4) + (spec.xlabel ? 16 : 0);
+    // As tall as the rows' values need, when those fit across.
+    const cw = (W - left - R) / cols, wide = Math.max(...flat.map((v) => valueLabel(v).length)) * 6.5 + 6;
+    const values = spec.show_values !== false && wide <= cw && rows <= 60;
+    const tall = values ? Math.max(Math.min(H, rows * 40 + top + below), rows * 18 + top + below) : H, ch = (tall - top - below) / rows;
+    root.setAttribute("viewBox", `0 0 ${W} ${tall}`);
     z.forEach((r, i) => r.forEach((v, j) => {
-      const t = (v - lo) / (hi - lo || 1);
-      root.append(svg("rect", { x: L + j * cw, y: T + i * ch, width: cw + .5, height: ch + .5, fill: `hsl(${220 - 200 * t} 70% ${35 + 25 * t}%)` }));
+      if (!Number.isFinite(v)) return;
+      const c = viridis(hi > lo ? (v - lo) / (hi - lo) : 0.5);
+      root.append(svg("rect", { x: left + j * cw, y: top + i * ch, width: cw + .5, height: ch + .5, fill: c.fill }));
+      if (values) root.append(svg("text", { x: left + (j + .5) * cw, y: top + (i + .5) * ch + 4, class: "value", "text-anchor": "middle", "font-size": 11, fill: c.ink }, valueLabel(v)));
     }));
-    root.append(svg("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "none", stroke: "currentColor", "stroke-opacity": ".4" }));
+    root.append(svg("rect", { x: left, y: top, width: W - left - R, height: tall - top - below, fill: "none", stroke: "currentColor", "stroke-opacity": ".4" }));
+    // Labels: every row and column, or as many as have room.
+    const fit = Math.floor(cw / 6.5), skip = fit >= 3 ? 1 : Math.ceil(30 / cw), step = Math.max(1, Math.ceil(12 / ch));
+    for (let j = 0; j < Math.min(cols, across.length); j += skip) root.append(small(left + (j + .5) * cw, tall - below + 14, clipped(across[j], Math.max(4, fit))));
+    for (let i = 0; i < Math.min(rows, down.length); i += step) root.append(small(left - 6, top + (i + .5) * ch + 4, clipped(down[i], Math.floor((left - 8) / 6.5)), "end"));
+    if (spec.xlabel) root.append(small((left + W - R) / 2, tall - 4, String(spec.xlabel)));
+    if (spec.ylabel) root.append(small(4, 12, String(spec.ylabel), "start"));
+    if (!values) wrap.append(el("div", "dim-note", `${fmt(lo)} → ${fmt(hi)}`));
     legend = false;
   } else if (type === "bar") {
-    const labels = (spec.labels || []).map(String), all = series.flatMap((s) => s.y);
+    const labels = (spec.labels || xText || (Array.isArray(spec.x) ? spec.x.map((v) => (v === null ? "" : valueLabel(Number(v)))) : [])).map(String), all = finite(series.flatMap((s) => s.y));
     const hi = Math.max(0, ...all), lo = Math.min(0, ...all), n = Math.max(labels.length, ...series.map((s) => s.y.length), 1);
-    const { X, Y } = frame(0, n, lo, hi === lo ? lo + 1 : hi, null);
+    const { Y } = frame(0, n, lo, hi === lo ? lo + 1 : hi, null);
     const slot = (W - L - R) / n, bw = slot * 0.8 / Math.max(1, series.length);
     series.forEach((s, k) => s.y.forEach((v, i) => {
-      root.append(svg("rect", { x: L + i * slot + slot * 0.1 + k * bw, y: Math.min(Y(v), Y(0)), width: bw, height: Math.abs(Y(v) - Y(0)), fill: PALETTE[k % PALETTE.length] }));
+      if (!Number.isFinite(v)) return;
+      root.append(svg("rect", { x: L + i * slot + slot * 0.1 + k * bw, y: Math.min(Y(v), Y(0)), width: bw, height: Math.abs(Y(v) - Y(0)), fill: colour(k, i) }));
     }));
-    labels.slice(0, n).forEach((t, i) => root.append(svg("text", { x: L + (i + .5) * slot, y: H - B + 15, "text-anchor": "middle", "font-size": 11, fill: "currentColor", "fill-opacity": ".7" }, t.length > 12 ? t.slice(0, 11) + "…" : t)));
+    labels.slice(0, n).forEach((t, i) => root.append(small(L + (i + .5) * slot, H - B + 15, clipped(t, 12))));
   } else if (type === "hist") {
-    const v = num(spec.values);
+    // Counted along the axis: on a log one, bins as wide as each other there.
+    const along = spec.log_x ? Math.log10 : (x) => x, back = spec.log_x ? (x) => 10 ** x : (x) => x;
+    const v = finite(series.flatMap((s) => s.y).map(along));
     if (!v.length) return wrap;
-    const lo = Math.min(...v), hi = Math.max(...v), bins = Math.max(5, Math.min(40, Math.ceil(Math.sqrt(v.length) * 1.5)));
+    const lo = Math.min(...v), hi = Math.max(...v), bins = spec.bins > 0 ? Math.min(200, Math.ceil(spec.bins)) : Math.max(5, Math.min(40, Math.ceil(Math.sqrt(v.length) * 1.5)));
     const counts = new Array(bins).fill(0);
     for (const x of v) counts[Math.min(bins - 1, Math.floor(((x - lo) / (hi - lo || 1)) * bins))]++;
-    const { X, Y } = frame(lo, hi === lo ? lo + 1 : hi, 0, Math.max(...counts), 1);
-    counts.forEach((c, i) => root.append(svg("rect", { x: X(lo + (i / bins) * (hi - lo)), y: Y(c), width: (W - L - R) / bins - 1, height: H - B - Y(c), fill: PALETTE[0] })));
+    const { X, Y } = frame(back(lo), back(hi === lo ? lo + 1 : hi), 0, Math.max(...counts), spec.log_x ? 10 : 0);
+    counts.forEach((c, i) => root.append(svg("rect", { x: X(back(lo + (i / bins) * (hi - lo))), y: Y(c), width: (W - L - R) / bins - 1, height: H - B - Y(c), fill: colour(0, i) })));
+    legend = false;
   } else {
     // line, scatter, spark: the series against x, or their index.
-    const sharedX = num(spec.x);
+    const sharedX = xText ? [] : nums(spec.x);
+    const numbered = sharedX.length > 0 || series.some((s) => s.x && s.x.length);
+    const names = numbered ? null : xText || (Array.isArray(spec.labels) ? spec.labels.map(String) : null);
+    const logx = spec.log_x && !names;
     const pts = series.map((s) => s.y.map((y, i) => [s.x && s.x.length > i ? s.x[i] : (sharedX.length > i ? sharedX[i] : i), y]));
-    const xs = pts.flat().map((p) => p[0]), ys = pts.flat().map((p) => p[1]).filter((y) => !spec.log_y || y > 0);
+    const shown = ([x, y]) => Number.isFinite(x) && Number.isFinite(y) && (!spec.log_y || y > 0) && (!logx || x > 0);
+    const xs = pts.flat().filter(shown).map((p) => p[0]), ys = pts.flat().filter(shown).map((p) => p[1]);
     if (!xs.length || !ys.length) return wrap;
     const ylo = Math.min(...ys), yhi = Math.max(...ys);
-    const { X, Y } = frame(Math.min(...xs), Math.max(...xs), ylo, yhi === ylo ? ylo + 1 : yhi, 1);
+    // Doublings (batch sizes, thread counts) are ticked as such.
+    const base = !logx ? 0 : numbered && new Set(xs).size > 1 && xs.every((x) => Number.isInteger(Math.log2(x))) ? 2 : 10;
+    const { X, Y } = frame(Math.min(...xs), Math.max(...xs), ylo, yhi === ylo ? ylo + 1 : yhi, names || base);
     pts.forEach((p, k) => {
-      const color = PALETTE[k % PALETTE.length];
-      const ok = p.filter((q) => !spec.log_y || q[1] > 0);
-      if (type === "scatter") for (const q of ok) root.append(svg("circle", { cx: X(q[0]), cy: Y(q[1]), r: 2.6, fill: color }));
-      else root.append(svg("polyline", { points: ok.map((q) => `${X(q[0])},${Y(q[1])}`).join(" "), fill: "none", stroke: color, "stroke-width": 1.8, "stroke-linejoin": "round" }));
+      const color = colour(k);
+      // A line for each stretch between gaps; a point alone in one is a dot.
+      const runs = [[]];
+      for (const q of p) if (shown(q)) runs[runs.length - 1].push(q); else runs.push([]);
+      for (const run of runs) {
+        if (type === "scatter" || run.length === 1) for (const q of run) root.append(svg("circle", { cx: X(q[0]), cy: Y(q[1]), r: 2.6, fill: color }));
+        else if (run.length) root.append(svg("polyline", { points: run.map((q) => `${X(q[0])},${Y(q[1])}`).join(" "), fill: "none", stroke: color, "stroke-width": 1.8, "stroke-linejoin": "round" }));
+      }
     });
   }
   wrap.append(root);
@@ -2990,7 +3084,7 @@ function chartOne(spec) {
     const lg = el("div", "chart-legend");
     series.forEach((s, k) => {
       const item = el("span", "key", s.name || `series ${k + 1}`);
-      item.style.setProperty("--c", PALETTE[k % PALETTE.length]);
+      item.style.setProperty("--c", colour(k));
       lg.append(item);
     });
     wrap.append(lg);

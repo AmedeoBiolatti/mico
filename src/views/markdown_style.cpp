@@ -38,12 +38,23 @@ Style ink_style(Style base, md::Ink ink, const Theme& th) {
     case md::Ink::Series2: base.fg = th.link; break;
     case md::Ink::Series3: base.fg = th.code; break;
     case md::Ink::Series4: base.fg = th.removed; break;
-    case md::Ink::Series5: base.fg = th.thinking; break;
+    case md::Ink::Series5: base.fg = th.hunk; break;
     case md::Ink::Series6: base.fg = th.added; break;
     case md::Ink::Meter: base.fg = th.accent; base.bg = th.border; break;
     default: break;
   }
   return base;
+}
+
+void apply_paint(Style& st, uint16_t paint, const Theme& th) {
+  if (!paint) return;
+  const md::Paint pt = md::paint(paint);
+  const auto colour = [&](Color c) {
+    const int n = md::palette_index(c);
+    return n >= 0 ? th.ansi[n] : c;
+  };
+  if (pt.fg != kDefaultColor) st.fg = colour(pt.fg);
+  if (pt.bg != kDefaultColor) st.bg = colour(pt.bg);
 }
 
 }  // namespace mico

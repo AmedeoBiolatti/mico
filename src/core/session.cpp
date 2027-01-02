@@ -37,13 +37,17 @@ const char* const kAgentHints =
     "[{\"name\": \"train\", \"y\": [2.1, 1.4, 0.9]}], \"xlabel\": \"step\", \"ylabel\": \"loss\"}. "
     "Types: line, scatter, bar (bar takes \"labels\": [...] and values in \"series\"), hist (\"values\"), "
     "spark (one-line sparklines), heatmap (\"z\": rows, \"labels\", \"ylabels\"). Options: "
-    "\"log_y\": true, \"height\": rows, \"marker\": \"braille\"|\"line\"|\"block\" (leave it out unless asked). "
+    "\"log_x\": true, \"log_y\": true, \"height\": rows, \"marker\": \"braille\"|\"line\"|\"block\" (leave it out unless asked), "
+    "\"color\": a role on a series, or an array of them on the chart, one per bar or series. "
     "Several charts side by side: {\"subplots\": [chart, chart], \"columns\": n}. For data in a CSV (with a header) or JSONL file, give "
     "{\"type\": \"line\", \"file\": \"path\", \"x\": \"step\", \"y\": [\"loss\", \"val_loss\"]} "
     "instead of inline numbers: mico reads it itself and redraws when it changes, so it follows a "
-    "running job. Use a chart when a trend or a comparison reads better as one; keep inline data "
+    "running job; an \"x\" column of text names the bars or points. Use a chart when a trend or a comparison reads better as one; keep inline data "
     "to a few hundred points. A fenced block with the language `mermaid` (flowchart, stateDiagram, "
-    "sequenceDiagram) is drawn as a diagram.";
+    "sequenceDiagram) is drawn as a diagram. Colour its nodes with `A[Text]:::role` or `class A,B role`, "
+    "its arrows with `linkStyle 0,2 stroke:role` (numbered from 0 as written). Roles, in charts and diagrams: "
+    "primary, secondary, tertiary, success, warning, danger, muted; the theme picks the colours. Use them "
+    "only where colour means something.";
 
 const char* const kMcpHint =
     " You also have mico's `plot` tool (MCP server \"mico\"): it takes the same fields and draws the "

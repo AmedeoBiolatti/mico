@@ -2316,11 +2316,11 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
       // within it. The terminal draws the picture; clipping at the pane's edge
       // just leaves its right side off.
       if (uint32_t id; sg.ink == md::Ink::MathImage) {
-        int irow, icols;
-        if (md::image_ref(scratch_, sg, &id, &irow, &icols)) {
+        int irow, icols, icol;
+        if (md::image_ref(scratch_, sg, &id, &irow, &icols, &icol)) {
           const Style ist{Color(id), bg, attr::kImage};
           for (int c = 0; c < icols && x + c < p.width() - 1; c++)
-            p.put(x + c, ry, char32_t(uint32_t(irow) << 16 | uint32_t(c)), ist);
+            p.put(x + c, ry, char32_t(uint32_t(irow) << 16 | uint32_t(icol + c)), ist);
           image_hits_.push_back(ImageHit{Rect{x, ry, std::min(icols, p.width() - 1 - x), 1}, id});
           x += icols;
           continue;
@@ -2354,16 +2354,7 @@ void ChatRenderer::render(Painter& p, const Theme& th, const Filters& f) {
         if (sg.attr & md::kAttrUnderline) st.a |= attr::kUnderline;
         if (sg.attr & md::kAttrStrike) st.a |= attr::kStrike;
       }
-      if (sg.paint) {
-        // The output's own colours, exactly; its palette colours are the theme's.
-        const md::Paint pt = md::paint(sg.paint);
-        const auto colour = [&](Color c) {
-          const int n = md::palette_index(c);
-          return n >= 0 ? th.ansi[n] : c;
-        };
-        if (pt.fg != kDefaultColor) st.fg = colour(pt.fg);
-        if (pt.bg != kDefaultColor) st.bg = colour(pt.bg);
-      }
+      apply_paint(st, sg.paint, th);
       if (sg.link) {
         // A link in code keeps its colour; the underline says it is one.
         st.a |= attr::kUnderline;

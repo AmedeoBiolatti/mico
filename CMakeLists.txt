@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mico VERSION 0.1.42 LANGUAGES CXX)
+project(mico VERSION 0.1.43 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -199,6 +199,7 @@ add_library(mico_tui STATIC
   src/views/session_pane.cpp
   src/views/chips.cpp
   src/views/usage.cpp
+  src/views/palette.cpp
   src/views/chart.cpp
   src/views/chart_image.cpp
   src/views/chart_figure.cpp
