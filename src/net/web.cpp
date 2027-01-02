@@ -50,9 +50,10 @@ bool draw_diagram(std::string_view src, int cols, api::DiagramRows& rows) {
     rows.emplace_back();
     for (const chart::Piece& p : row) {
       if (p.image) return false;
-      const char ink = p.ink == chart::kInkAxis ? 'l' : p.ink == chart::kInkSeries ? 'b'
-                       : p.ink == chart::kInkTitle ? 'h' : 't';
-      rows.back().push_back(api::DiagramRun{p.text, ink});
+      const uint8_t part = chart::part_of(p.ink);
+      const char ink = part == chart::kInkAxis ? 'l' : part == chart::kInkSeries ? 'b'
+                       : part == chart::kInkTitle ? 'h' : 't';
+      rows.back().push_back(api::DiagramRun{p.text, ink, chart::kRoleNames[chart::role_in(p.ink)]});
     }
   }
   return true;

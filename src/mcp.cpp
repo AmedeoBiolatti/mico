@@ -35,13 +35,14 @@ constexpr const char* kPlotDescription =
 constexpr const char* kPlotSchema = R"json({
   "type": "object",
   "properties": {
-    "type": {"type": "string", "enum": ["line", "scatter", "bar", "hist", "spark", "heatmap"], "description": "line (default), scatter, bar (horizontal, labelled), hist (\"values\" binned, \"bins\" optional), spark (a one-line sparkline per series), heatmap (\"z\": rows of values, \"labels\" columns, \"ylabels\" rows)"},
+    "type": {"type": "string", "enum": ["line", "scatter", "bar", "hist", "spark", "heatmap"], "description": "line (default), scatter, bar (horizontal, labelled; values may be negative), hist (\"values\" binned, \"bins\" optional), spark (a one-line sparkline per series), heatmap (\"z\": rows of values, \"labels\" columns, \"ylabels\" rows)"},
     "title": {"type": "string"},
     "xlabel": {"type": "string"},
     "ylabel": {"type": "string"},
     "x": {"description": "Inline: an array of x values shared by the series (numbers; strings become bar labels). From a file: the x column's name."},
     "y": {"description": "Inline: one series' values (numbers, null for a gap). From a file: a column name, or an array of them."},
-    "series": {"type": "array", "description": "Inline data for several series", "items": {"type": "object", "properties": {"name": {"type": "string"}, "y": {"type": "array", "items": {"type": ["number", "null"]}}, "x": {"type": "array", "items": {"type": "number"}}}, "required": ["y"]}},
+    "series": {"type": "array", "description": "Inline data for several series", "items": {"type": "object", "properties": {"name": {"type": "string"}, "y": {"type": "array", "items": {"type": ["number", "null"]}}, "x": {"type": "array", "items": {"type": "number"}}, "color": {"type": "string", "description": "As the chart's own color"}}, "required": ["y"]}},
+    "color": {"description": "A role the user's theme has a colour for: primary, secondary, tertiary, success, warning, danger or muted. An array gives one to each series, or to each bar when there is one series. Leave it out unless colour means something."},
     "labels": {"type": "array", "items": {"type": "string"}, "description": "Bar chart categories; heatmap columns"},
     "values": {"type": "array", "items": {"type": "number"}, "description": "A histogram's raw values"},
     "bins": {"type": "integer", "minimum": 1, "description": "A histogram's bin count (default: chosen from the data)"},

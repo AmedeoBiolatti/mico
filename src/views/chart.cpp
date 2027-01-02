@@ -58,7 +58,43 @@ void values(const js::Value& arr, std::vector<double>& nums, std::vector<std::st
   }
 }
 
+// "danger", or an array of them.
+std::vector<Role> colors(const js::Value& v) {
+  std::vector<Role> out;
+  if (v.is_string()) out.push_back(role_of(str(v)));
+  else if (v.is_array())
+    js::scan_array(v.raw, [&](const js::Value& e) { out.push_back(role_of(str(e))); return out.size() < 1000; });
+  return out;
+}
+
+// The chart's own colours to its series: a lone one takes them all (a bar
+// each), several take one each. A series that names its own keeps it.
+void share_colors(Spec& s) {
+  for (size_t k = 0; k < s.series.size(); k++) {
+    auto& own = s.series[k].colors;
+    if (!own.empty()) continue;
+    if (s.series.size() == 1) own = s.colors;
+    else if (k < s.colors.size()) own = {s.colors[k]};
+  }
+}
+
 }  // namespace
+
+uint8_t series_ink(const Spec& s, size_t k, size_t i) {
+  const auto& c = s.series[k].colors;
+  const Role r = c.size() == 1 ? c[0] : i < c.size() ? c[i] : kNoRole;
+  return r ? kRoleInk[r] : uint8_t(kInkSeries + k % kSeriesColors);
+}
+
+double bar_value(const Series& s, size_t i) { return i < s.y.size() && std::isfinite(s.y[i]) ? s.y[i] : kNaN; }
+
+BarRange bar_range(const Spec& s, size_t n) {
+  BarRange r;
+  for (const auto& ser : s.series)
+    for (size_t i = 0; i < n && i < ser.y.size(); i++)
+      if (std::isfinite(ser.y[i])) r.lo = std::min(r.lo, ser.y[i]), r.hi = std::max(r.hi, ser.y[i]);
+  return r;
+}
 
 bool parse(std::string_view json, Spec& out, std::string* error) {
   out = Spec{};
@@ -100,6 +136,7 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
     else if (k == "x") x = v;
     else if (k == "y") y = v;
     else if (k == "series") series = v;
+    else if (k == "color" || k == "colors") out.colors = colors(v);
     else if (k == "labels" || k == "xlabels") labels = v;
     else if (k == "values" || k == "data") y = v;
     else if (k == "bins") out.bins = int(number(v));
@@ -177,6 +214,7 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
           if (k == "name" || k == "label") s.name = str(v);
           else if (k == "y" || k == "values" || k == "data") values(v, s.y, nullptr);
           else if (k == "x") values(v, s.x, nullptr);
+          else if (k == "color" || k == "colors") s.colors = colors(v);
           return true;
         });
       }
@@ -190,6 +228,7 @@ bool parse(std::string_view json, Spec& out, std::string* error) {
     s.x = xs;
     if (!s.y.empty()) out.series.push_back(std::move(s));
   }
+  share_colors(out);
   if (out.kind == Spec::Kind::Heatmap) {
     if (out.z.empty() || out.z.front().empty()) {
       if (error) *error = "a heatmap needs \"z\": rows of values";
@@ -213,16 +252,25 @@ Spec binned(const Spec& s) {
       if (std::isfinite(x)) v.push_back(x);
   out.series.assign(1, Series{});
   out.series[0].name = s.series[0].name;
+  out.series[0].colors = s.series[0].colors;
   if (v.empty()) return out;
   const auto [lo_it, hi_it] = std::minmax_element(v.begin(), v.end());
   double lo = *lo_it, hi = *hi_it;
-  if (hi == lo) { lo -= 0.5; hi += 0.5; }
+  // All one value: room on either side of it, and more for one so large that
+  // half is lost in its rounding.
+  if (hi == lo) {
+    const double room = std::max(0.5, std::fabs(lo) * 1e-6);
+    lo -= room, hi += room;
+  }
   // Square-root choice, kept to a readable number of columns.
   const int bins = s.bins > 0 ? std::min(s.bins, 200) : std::clamp(int(std::sqrt(double(v.size()))), 5, 30);
   out.bin0 = lo;
   out.binw = (hi - lo) / bins;
   std::vector<double> counts(size_t(bins), 0);
-  for (double x : v) counts[size_t(std::min(bins - 1, int((x - lo) / out.binw)))] += 1;
+  for (double x : v) {
+    const double at = (x - lo) / out.binw;
+    counts[at > 0 ? size_t(std::min(at, double(bins - 1))) : 0] += 1;
+  }
   for (int i = 0; i < bins; i++) {
     out.series[0].x.push_back(lo + (i + 0.5) * out.binw);
     out.series[0].y.push_back(counts[size_t(i)]);
@@ -392,6 +440,7 @@ bool load_file(Spec& s, const std::string& base_dir, std::string* error, int64_t
     if (xs) ser.x = *xs;
     s.series.push_back(std::move(ser));
   }
+  share_colors(s);
   if (s.xlabel.empty()) s.xlabel = s.xcol;
   return true;
 }
@@ -448,14 +497,16 @@ void legend(const Spec& s, Canvas& c, int y, int x0) {
   for (size_t i = 0; i < s.series.size(); i++) {
     const std::string name = s.series[i].name.empty() ? "series " + std::to_string(i + 1) : s.series[i].name;
     if (x + text::str_width(name) + 3 > c.w) break;
-    put(c, x, y, "\xE2\x97\x8F", uint8_t(kInkSeries + i % kSeriesColors));  // ●
+    put(c, x, y, "\xE2\x97\x8F", series_ink(s, i));  // ●
     put(c, x + 2, y, name, kInkText);
     x += text::str_width(name) + 4;
   }
 }
 
 void draw_bars(const Spec& s, int cols, Canvas& c) {
-  // One row per category and series: label, bar in eighths, value.
+  // One row per category and series: label, bar in eighths, value. With values
+  // below zero the axis moves in from the left: those bars end at it, their
+  // value before them.
   size_t n = s.labels.size();
   for (const auto& ser : s.series) n = std::max(n, ser.y.size());
   n = std::min<size_t>(n, 200);
@@ -464,13 +515,13 @@ void draw_bars(const Spec& s, int cols, Canvas& c) {
   for (size_t i = 0; i < n; i++)
     lw = std::max(lw, text::str_width(i < s.labels.size() ? s.labels[i] : std::to_string(i)));
   lw = std::min(lw, std::max(4, cols / 3));
-  double vmax = 0;
-  int vw = 0;
+  const BarRange range = bar_range(s, n);
+  int vw = 0, below = 0;  // the widest value after a bar, and before one
   for (const auto& ser : s.series)
     for (size_t i = 0; i < n && i < ser.y.size(); i++)
       if (std::isfinite(ser.y[i])) {
-        vmax = std::max(vmax, ser.y[i]);
-        vw = std::max(vw, text::str_width(format_number(ser.y[i])));
+        int& w = ser.y[i] < 0 ? below : vw;
+        w = std::max(w, text::str_width(format_number(ser.y[i])));
       }
   const int top = (s.title.empty() ? 0 : 1) + (multi ? 1 : 0);
   const int rows = int(n * s.series.size()) + (multi ? int(n) - 1 : 0);
@@ -480,7 +531,11 @@ void draw_bars(const Spec& s, int cols, Canvas& c) {
   c.ink.assign(c.cp.size(), kInkText);
   if (!s.title.empty()) put(c, 0, 0, s.title, kInkTitle);
   if (multi) legend(s, c, s.title.empty() ? 0 : 1, 0);
-  const int barw = std::max(1, cols - lw - vw - 3);
+  const int margin = lw + (below ? below + 2 : 0);
+  const int barw = std::max(2, cols - margin - vw - 3);
+  const double scale = barw / range.span();
+  const int left = range.lo < 0 ? std::clamp(int(std::lround(-range.lo * scale)), 1, range.hi > 0 ? barw - 1 : barw) : 0;
+  const int axis = margin + left;
   static const char32_t kEighths[] = {U' ', U'▏', U'▎', U'▍', U'▌',
                                       U'▋', U'▊', U'▉', U'█'};
   int y = top;
@@ -502,13 +557,27 @@ void draw_bars(const Spec& s, int cols, Canvas& c) {
         }
         put(c, lw - text::str_width(label), y, label, kInkText);
       }
-      put(c, lw, y, "\xE2\x94\x82", kInkAxis);  // │
-      const double v = i < s.series[k].y.size() ? s.series[k].y[i] : kNaN;
-      const uint8_t ink = uint8_t(kInkSeries + k % kSeriesColors);
-      int eighths = std::isfinite(v) && vmax > 0 ? int(std::lround(std::max(0.0, v) / vmax * barw * 8)) : 0;
-      int x = lw + 1;
-      for (; eighths >= 8; eighths -= 8) c.at(x, y) = U'█', c.ink_at(x, y) = ink, x++;
-      if (eighths > 0) c.at(x, y) = kEighths[eighths], c.ink_at(x, y) = ink, x++;
+      put(c, axis, y, "\xE2\x94\x82", kInkAxis);  // │
+      const double v = bar_value(s.series[k], i);
+      const uint8_t ink = series_ink(s, k, i);
+      if (v < 0) {
+        // Few fonts have blocks that fill from the right, but for the half
+        // and the thinnest: a bar this way is good to half a cell.
+        const int halves = std::min(int(std::lround(-v * scale * 2)), left * 2);
+        int x = axis;
+        for (int h = halves; h >= 2; h -= 2) put(c, --x, y, "\xE2\x96\x88", ink);  // █
+        if (halves % 2 || !halves) put(c, --x, y, halves ? "\xE2\x96\x90" : "\xE2\x96\x95", ink);  // ▐ ▕
+        const std::string value = format_number(v);
+        put(c, x - 1 - text::str_width(value), y, value, kInkAxis);
+        continue;
+      }
+      int eighths = std::isfinite(v) ? std::min(int(std::lround(v * scale * 8)), (barw - left) * 8) : 0;
+      int x = axis + 1;
+      for (; eighths > 0; eighths -= 8) {
+        std::string block;
+        text::encode(kEighths[std::min(eighths, 8)], block);
+        put(c, x++, y, block, ink);
+      }
       put(c, x + 1, y, format_number(v), kInkAxis);
     }
     if (multi) y++;  // a gap between categories
@@ -535,7 +604,7 @@ void draw_line(const Spec& s, F ty, double xmin, double xmax, double ymin, doubl
   std::vector<int> n(static_cast<size_t>(W));
   for (size_t k = 0; k < s.series.size(); k++) {
     const Series& ser = s.series[k];
-    const uint8_t ink = uint8_t(kInkSeries + k % kSeriesColors);
+    const uint8_t ink = series_ink(s, k);
     std::fill(sum.begin(), sum.end(), 0.0);
     std::fill(n.begin(), n.end(), 0);
     std::fill(val.begin(), val.end(), kNaN);
@@ -705,6 +774,15 @@ void draw(const Spec& s, int cols, Canvas& c) {
     return;
   }
 
+  // Where the values change sign, zero has a line of its own across the plot.
+  if (!s.log_y && ymin < 0 && ymax > 0) {
+    const int r = int(std::lround(ymax / (ymax - ymin) * (H - 1)));
+    if (r > 0 && r < H - 1) {  // on the first or last row, that row's label says enough
+      put(c, 0, top + r, std::string(size_t(lw - 1), ' ') + "0\xE2\x94\xA4", kInkAxis);  // ┤
+      for (int x = 0; x < W; x++) put(c, lw + 1 + x, top + r, "\xE2\x94\x84", kInkAxis);  // ┄
+    }
+  }
+
   // Braille by default: the finest detail, and what the user prefers. Line
   // and block are there for terminals whose font draws braille poorly.
   Spec::Marker marker = s.marker == Spec::Marker::Auto ? Spec::Marker::Braille : s.marker;
@@ -736,7 +814,7 @@ void draw(const Spec& s, int cols, Canvas& c) {
   };
   for (size_t k = 0; k < s.series.size(); k++) {
     const Series& ser = s.series[k];
-    const uint8_t ink = uint8_t(kInkSeries + k % kSeriesColors);
+    const uint8_t ink = series_ink(s, k);
     bool have = false;
     int lx = 0, ly = 0;
     for (size_t i = 0; i < ser.y.size(); i++) {

@@ -199,6 +199,7 @@ add_library(mico_tui STATIC
   src/views/session_pane.cpp
   src/views/chips.cpp
   src/views/usage.cpp
+  src/views/palette.cpp
   src/views/chart.cpp
   src/views/chart_image.cpp
   src/views/chart_figure.cpp

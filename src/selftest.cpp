@@ -3884,6 +3884,54 @@ int run_selftest() {
     check(cv.h == 2 && rows.find(" a\xE2\x94\x82\xE2\x96\x88") != std::string::npos &&
               rows.find("10") != std::string::npos,
           "chart: bars are labelled rows with their values");
+    {
+      // Below zero, a bar ends at the axis and its value is before it.
+      const auto lines_of_bars = [&](const char* json, int cols) {
+        chart::parse(json, sp, &err);
+        chart::draw(sp, cols, cv);
+        std::vector<std::string> out;
+        for (int y = 0; y < cv.h; y++) {
+          out.emplace_back();
+          for (int x = 0; x < cv.w; x++) text::encode(cv.at(x, y), out.back());
+          while (out.back().ends_with(' ')) out.back().pop_back();
+        }
+        return out;
+      };
+      auto bars = lines_of_bars(R"({"type":"bar","labels":["up","down","none"],"y":[4,-4,0]})", 28);
+      check(bars.size() == 3 && bars[0] == "  up            │████████ 4" && bars[1] == "down -4 ████████│" &&
+                bars[2] == "none            │ 0",
+            "chart: a bar below zero grows left from the axis, as long as one above it");
+      bars = lines_of_bars(R"({"type":"bar","labels":["a","b"],"y":[-1,-4]})", 20);
+      check(bars.size() == 2 && bars[0].ends_with("-1 ███│") && bars[1] == "b -4 ████████████│",
+            "chart: with every value below zero the axis is on the right");
+      bars = lines_of_bars(R"({"type":"bar","labels":["a long label to be cut","b"],"y":[-123456789012,0.00001234]})", 10);
+      check(bars.size() == 2 && cv.w == 20, "chart: bars too wide for the pane are cut at its edge");
+      bars = lines_of_bars(R"({"type":"bar","labels":["a","b"],"y":[1000,-0.01]})", 40);
+      check(bars[1].find("▕│") != std::string::npos, "chart: the least value below zero still shows which side it is on");
+
+      chart::parse(R"({"type":"bar","labels":["a","b","c"],"y":[1,-1,2],"color":["success","#e74c3c",null]})", sp, &err);
+      check(chart::series_ink(sp, 0, 0) == chart::kRoleInk[chart::kSuccess] &&
+                chart::series_ink(sp, 0, 1) == chart::kRoleInk[chart::kDanger] &&
+                chart::series_ink(sp, 0, 2) == chart::kInkSeries,
+            "chart: a colour for each bar, by role or the nearest to a CSS one");
+      chart::parse(R"({"series":[{"y":[1,2],"color":"muted"},{"y":[2,1]}],"color":["danger","warning"]})", sp, &err);
+      check(chart::series_ink(sp, 0) == chart::kInkAxis && chart::series_ink(sp, 1) == chart::kRoleInk[chart::kWarning],
+            "chart: a series keeps its own colour over the chart's");
+      chart::parse(R"({"x":[0,1],"y":[-2,6],"height":9})", sp, &err);
+      chart::draw(sp, 30, cv);
+      check(cv.at(0, 6) == U' ' && cv.at(1, 6) == U'0' && cv.at(2, 6) == U'┤' && cv.at(20, 6) == U'┄',
+            "chart: zero has a line of its own where the values change sign");
+    }
+    {
+      using namespace chart;
+      check(role_of("primary") == kPrimary && role_of(" Error ") == kDanger && role_of("#f96") == kWarning &&
+                role_of("#2ecc71") == kSuccess && role_of("rgb(187, 222, 251)") == kSecondary &&
+                role_of("#9b59b680") == kTertiary && role_of("darkgreen") == kSuccess,
+            "palette: a role by name, or the nearest to a CSS colour");
+      check(!role_of("#333") && !role_of("#f9f9f9") && !role_of("none") && !role_of("#12") && !role_of("rgb(1,") &&
+                !role_of("") && !role_named("shared"),
+            "palette: a grey, or what is no colour, has none");
+    }
     check(chart::format_number(1234567) == "1.23M" && chart::format_number(0.00002) == "2.0e-05" &&
               chart::format_number(12.5) == "12.5", "chart: compact axis numbers");
 
@@ -7254,6 +7302,52 @@ int run_selftest() {
       }
       check(bars_ok && c0 < c1, "figure: a bar is as many picture cells as it is long, its value after it");
 
+      chart::parse(R"({"type":"bar","labels":["up","down","least"],"y":[3,-3,-1]})", bs, &why);
+      chart::figure(bs, "signed", 60, f);
+      const auto before = [](const std::vector<chart::Piece>& row) {
+        int w = 0;
+        for (const auto& p : row) {
+          if (p.image) return std::pair{w, p};
+          w += p.width();
+        }
+        return std::pair{w, chart::Piece{}};
+      };
+      const bool three = f.rows.size() == 3;
+      const auto [x0, up] = three ? before(f.rows[0]) : std::pair{0, chart::Piece{}};
+      const auto [x1, down] = three ? before(f.rows[1]) : std::pair{0, chart::Piece{}};
+      const auto [x2, least] = three ? before(f.rows[2]) : std::pair{0, chart::Piece{}};
+      check(three && f.width <= 60 && x1 - down.col == x0 - up.col && x2 - least.col == x0 - up.col &&
+                down.col + down.cols == up.col + 1 && least.col > down.col && least.cols < down.cols &&
+                text_of(f.rows[1]).ends_with("-3 ") && text_of(f.rows[2]).ends_with("-1 ") &&
+                text_of(f.rows[0]).ends_with(" 3"),
+            "figure: bars below zero are the picture's cells left of the axis, their values before them");
+      {
+        // The cells on screen are the ones the piece asks for.
+        Arena sc;
+        std::vector<md::Seg> segs, inl;
+        std::vector<md::Line> lines;
+        std::vector<text::Span> spans;
+        md::Work wk;
+        md::Out o{size_t(-1), &sc, &segs, &lines, &spans, &inl, &wk};
+        md::render("```chart\n{\"type\":\"bar\",\"labels\":[\"a\",\"b\"],\"y\":[2,-2]}\n```\n", 0, false, 60, o);
+        int first = -1, cols = 0;
+        for (const auto& sg : segs) {
+          uint32_t id;
+          int row, n, col;
+          if (!md::image_ref(sc, sg, &id, &row, &n, &col)) continue;
+          if (row == 0) first = col;
+          else cols = col + n;
+        }
+        check(first > 0 && cols == first + 1, "figure: a bar's first picture cell survives the layout");
+      }
+      const auto picture_of = [&](const char* json) {
+        chart::parse(json, bs, &why);
+        chart::figure(bs, "same", 60, f);
+        return f.rows.empty() ? 0u : before(f.rows.back()).second.image;
+      };
+      check(picture_of(R"({"type":"bar","y":[1,2],"color":"danger"})") != picture_of(R"({"type":"bar","y":[1,2]})"),
+            "figure: the same numbers in another colour are another picture");
+
       chart::Spec ps;
       chart::parse(R"({"title":"both","subplots":[{"y":[1,3,2],"height":6},{"type":"scatter","y":[5,1,4],"height":6}]})", ps, &why);
       chart::figure(ps, "pair", 100, f);
@@ -7414,6 +7508,11 @@ int run_selftest() {
     for (double c : hb.series[0].y) total += c;
     check(hb.series.size() == 1 && hb.series[0].y.size() == 5 && total == 9 && hb.series[0].y[2] == 3,
           "chart: a histogram counts every value into its bins");
+    chart::parse(R"({"type":"hist","values":[1767354000000000000,1767354000000000000,1767354000000000000]})", hs, &why);
+    const chart::Spec one = chart::binned(hs);
+    total = 0;
+    for (double c : one.series[0].y) total += c;
+    check(one.binw > 0 && total == 3, "chart: a histogram of one large value has bins to count it in");
     chart::Spec ss;
     chart::parse(R"({"type":"spark","series":[{"name":"cpu","y":[1,3,2,5]},{"name":"mem","y":[2,2,3,4]}]})", ss, &why);
     chart::Figure f;
@@ -7661,6 +7760,63 @@ int run_selftest() {
           "mermaid: a composite state is a box");
     check(drawn("pie title Pets\n  \"Dogs\" : 3\n  \"Cats\" : 2\n", 60, &t) && t.find("Dogs") != std::string::npos,
           "mermaid: a pie as bars");
+    {
+      // Colours: the roles of the cells whose text is `what`.
+      chart::Figure f;
+      const auto ink_at = [&](std::string_view what) {
+        for (const auto& row : f.rows)
+          for (const auto& p : row)
+            if (p.text.find(what) != std::string::npos) return p.ink;
+        return uint8_t(0xFF);
+      };
+      const auto role_at = [&](std::string_view what) { return int(chart::role_in(ink_at(what))); };
+      const auto any = [&](std::string_view what, chart::Role r) {
+        for (const auto& row : f.rows)
+          for (const auto& p : row)
+            if (p.text.find(what) != std::string::npos && chart::role_in(p.ink) == r) return true;
+        return false;
+      };
+      const auto boxed = [&](chart::Role r) {  // boxes drawn in it, by their top left corners
+        int n = 0;
+        for (const auto& row : f.rows)
+          for (const auto& p : row) n += p.ink == chart::with_role(chart::kInkSeries, r) && p.text.starts_with("┌");
+        return n;
+      };
+      check(diagram::draw("graph TD\n  A[One]:::danger --> B[Two]\n  A -->|no| C[Three]\n  class C success\n"
+                          "  linkStyle 1 stroke:warning\n", 60, f) &&
+                role_at("One") == chart::kDanger && role_at("Three") == chart::kSuccess && role_at("Two") == chart::kNoRole &&
+                boxed(chart::kDanger) == 1 && boxed(chart::kSuccess) == 1 && boxed(chart::kMuted) == 1 && !boxed(chart::kNoRole) &&
+                role_at("no") == chart::kWarning && any("▼", chart::kWarning) && any("▼", chart::kNoRole),
+            "mermaid: boxes and arrows in the colours of their roles, the other boxes muted");
+      check(diagram::draw("graph TD\n  A[One] --> B[Two]\n", 60, f) && boxed(chart::kNoRole) == 2,
+            "mermaid: a drawing without colours has the boxes it always had");
+      check(diagram::draw("graph LR\n  classDef hot fill:#f96,stroke:#333\n  classDef cold fill:rgb(187, 222, 251)\n"
+                          "  A[One]:::hot e1@--> B[Two]\n  A e2@--> C[Three]:::cold\n  class e1 danger\n"
+                          "  style B stroke:#2c3e50,fill:#2ecc71\n", 60, f) &&
+                role_at("One") == chart::kWarning && role_at("Two") == chart::kSuccess && role_at("Three") == chart::kSecondary &&
+                any("▶", chart::kDanger) && any("▶", chart::kNoRole),
+            "mermaid: a CSS colour is the nearest role, and an arrow with an id is coloured by class");
+      check(diagram::draw("graph TD\n  subgraph api [Front]\n    A[One] --> B[Two]\n  end\n  class api,B tertiary\n", 60, f) &&
+                ink_at("Front") == chart::with_role(chart::kInkTitle, chart::kTertiary) && any("╌", chart::kTertiary) &&
+                role_at("Two") == chart::kTertiary && role_at("One") == chart::kNoRole,
+            "mermaid: a subgraph's frame and title in its colour");
+      check(diagram::draw("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy:::warning : at 10:30\n  Failed:::danger\n"
+                          "  Busy --> Failed\n", 60, f) &&
+                role_at("Busy") == chart::kWarning && role_at("Failed") == chart::kDanger && role_at("at 10:30") == chart::kNoRole,
+            "mermaid: a state's class is not its label");
+      check(diagram::draw("sequenceDiagram\n  box primary Ours\n  participant A as Alice\n  end\n  participant B as Bob\n"
+                          "  A->>B: ask\n  rect danger\n  B-->>A: fail\n  end\n  A->>B: again\n", 60, f) &&
+                role_at("Alice") == chart::kPrimary && role_at("Bob") == chart::kNoRole && role_at("fail") == chart::kDanger &&
+                any("◀", chart::kDanger) && role_at("ask") == chart::kNoRole && role_at("again") == chart::kNoRole &&
+                role_at("rect") == 0xF && !any("┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄", chart::kNoRole),
+            "mermaid: a box colours its participants, a rect its messages, and neither leaves a rule");
+      // A fork of two colours is two stems: neither runs along the other.
+      check(drawn("graph TD\nA --> B & C\nlinkStyle 0 stroke:danger\n", 60, &t) && !count(U'┴') && !count(U'┼') && count(U'▼') == 2,
+            "mermaid: arrows in different colours do not share a stem");
+      check(drawn("graph TD\nstyles --> classy\nclassDef\nclass\nstyle\nlinkStyle\nlinkStyle x,9 stroke:red\nstyle styles fill:\n", 60, &t) &&
+                t.contains("styles") && t.contains("classy") && count(U'▼') == 1,
+            "mermaid: a styling line cut short draws nothing of its own");
+    }
     check(!drawn("gantt\n  title x\n", 60, &t) && !drawn("graph TD\n", 60, &t), "mermaid: kinds not drawn stay code");
 
     Arena sc;

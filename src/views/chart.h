@@ -4,6 +4,8 @@
 #include <string_view>
 #include <vector>
 
+#include "views/palette.h"
+
 // Charts an agent draws in the chat, in the terminal-plot style of wandb's
 // leet or ratatui: a fenced block tagged `chart` holding a small JSON spec.
 //
@@ -20,7 +22,9 @@
 //   ```
 //
 // Types: "line" (several series in colour), "scatter", "bar" (horizontal,
-// labelled). Options: title, xlabel, ylabel, "log_y": true, "height": rows,
+// labelled; a value below zero goes left of the axis). Options: title, xlabel,
+// ylabel, "log_y": true, "height": rows, "color" (on a series, or an array with
+// one per series or per bar): a role such as "danger", or a CSS colour,
 // "marker": "braille" (the default: finest), "line" (box drawing: whole in
 // any font), "block" (2x2 blocks). Anything that does not parse is shown as
 // the code it was.
@@ -30,6 +34,7 @@ struct Series {
   std::string name;
   std::vector<double> x;  // empty: 0, 1, 2, …
   std::vector<double> y;  // NaN: a gap
+  std::vector<Role> colors;  // its own, or one per bar; empty: by its place among the series
 };
 
 struct Spec {
@@ -41,6 +46,7 @@ struct Spec {
   int bins = 0;                        // a histogram's (0: chosen from the data)
   double bin0 = 0, binw = 1;           // a binned histogram's first edge and width
   std::vector<Series> series;
+  std::vector<Role> colors;  // given for the whole chart: one per series, or a lone series'
   bool log_y = false;
   int height = 12;
   // How the data is drawn. Braille (the default) has the finest detail, but
@@ -89,6 +95,28 @@ struct Canvas {
 };
 inline constexpr uint8_t kInkText = 0, kInkAxis = 1, kInkTitle = 2, kInkSeries = 3;
 inline constexpr int kSeriesColors = 6;
+// The ink each role is drawn in: the series colours, and the axes' for muted.
+inline constexpr uint8_t kRoleInk[] = {kInkText,       kInkSeries,     kInkSeries + 1, kInkSeries + 4,
+                                       kInkSeries + 5, kInkSeries + 2, kInkSeries + 3, kInkAxis};
+// A diagram's pieces carry a role above the ink that says what they are (a
+// line, a box, a label), since the web draws each of those in its own way.
+inline constexpr int kRoleShift = 4;
+constexpr uint8_t with_role(uint8_t ink, uint8_t role) { return uint8_t(ink | role << kRoleShift); }
+constexpr Role role_in(uint8_t ink) { return Role(ink >> kRoleShift); }
+constexpr uint8_t part_of(uint8_t ink) { return ink & ((1 << kRoleShift) - 1); }
+
+// The ink of series `k`, or of its bar `i`.
+uint8_t series_ink(const Spec& s, size_t k, size_t i = 0);
+
+// What a bar chart's first `n` categories span. Zero is always within it:
+// bars stand on it, and grow to either side.
+struct BarRange {
+  double lo = 0, hi = 0;
+  double span() const { return hi > lo ? hi - lo : 1; }
+};
+BarRange bar_range(const Spec& s, size_t n);
+// The value of bar `i`, NaN when there is none to draw.
+double bar_value(const Series& s, size_t i);
 
 // A histogram's values counted into bins: a series of counts, with bin0 and
 // binw saying where the bins are. Anything else comes back unchanged.
@@ -111,8 +139,8 @@ namespace mico::chart {
 struct Piece {
   std::string text;
   uint8_t ink = kInkText;
-  uint32_t image = 0;  // non-zero: cells 0..cols-1 of row `row` of this picture
-  int row = 0, cols = 0;
+  uint32_t image = 0;  // non-zero: `cols` cells of row `row` of this picture, from cell `col`
+  int row = 0, cols = 0, col = 0;
   int width() const;
 };
 struct Figure {

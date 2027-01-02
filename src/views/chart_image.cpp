@@ -140,6 +140,8 @@ uint64_t fnv(uint64_t h, std::string_view s) { return fnv(fnv(h, s.data(), s.siz
 struct Style {
   Color text, dim, grid, title;
   Color series[kSeriesColors];
+  // A series' ink (see series_ink()) as a colour.
+  Color of(uint8_t ink) const { return ink < kInkSeries ? dim : series[(ink - kInkSeries) % kSeriesColors]; }
 };
 
 Style theme_style() {
@@ -147,7 +149,7 @@ Style theme_style() {
   // The same inks the cell chart uses, so a chart keeps its colours when it
   // falls back to text.
   return Style{th.text, th.dim, th.border, th.heading,
-               {th.accent, th.link, th.code, th.removed, th.thinking, th.added}};
+               {th.accent, th.link, th.code, th.removed, th.hunk, th.added}};
 }
 
 std::string series_name(const Spec& s, size_t i) {
@@ -178,7 +180,7 @@ float header(const Spec& s, const Style& st, Picture& pic, math::Canvas& c, floa
       const float base = y + ch * 0.75f;
       if (dots) seg(c, x + sample / 2, base - em * 0.3f, x + sample / 2, base - em * 0.3f, t * 2.4f);
       else seg(c, x, base - em * 0.3f, x + sample, base - em * 0.3f, t);
-      pic.paint(c, st.series[i % kSeriesColors]);
+      pic.paint(c, st.of(series_ink(s, i)));
       x += sample + em * 0.4f;
       x += math::draw_text(c, series_name(s, i), em, x, base);
       pic.paint(c, st.text);
@@ -216,37 +218,44 @@ math::Image draw_bars(const Spec& s, int cols, int cw, int ch, const Style& st) 
   math::Canvas& c = scratch(pic.w, pic.h);
   const float top = header(s, st, pic, c, pad, fch, multi, false) + (head > 0 ? fch * 0.2f : 0);
 
-  float lw = 0, vw = 0;
-  double vmax = 0;
+  // With values below zero the axis moves in from the left, and those bars
+  // end at it, their value before them.
+  float lw = 0, vw = 0, below = 0;
+  const BarRange range = bar_range(s, n);
   for (size_t i = 0; i < n; i++)
     lw = std::max(lw, math::text_width(i < s.labels.size() ? s.labels[i] : std::to_string(i), em));
   for (const auto& ser : s.series)
     for (size_t i = 0; i < n && i < ser.y.size(); i++)
       if (std::isfinite(ser.y[i])) {
-        vmax = std::max(vmax, ser.y[i]);
-        vw = std::max(vw, math::text_width(format_number(ser.y[i]), em));
+        float& w = ser.y[i] < 0 ? below : vw;
+        w = std::max(w, math::text_width(format_number(ser.y[i]), em));
       }
   lw = std::min(lw, float(pic.w) / 3);
-  const float x0 = pad + lw + em * 0.5f, span = std::max(1.f, float(pic.w) - x0 - pad - vw - em * 0.5f);
+  const float label_end = pad + lw, room = below > 0 ? below + em * 0.5f : 0;
+  const float span = std::max(1.f, float(pic.w) - label_end - em * 0.5f - room - pad - vw - em * 0.5f);
+  const float scale = span / float(range.span());
+  const float x0 = label_end + em * 0.5f + room - float(range.lo) * scale;
 
   float y = top;
   for (size_t i = 0; i < n; i++) {
     const std::string label = clip_text(i < s.labels.size() ? s.labels[i] : std::to_string(i), em, lw);
     const float group = float(k) * bar_h;
-    math::draw_text(c, label, em, x0 - em * 0.5f - math::text_width(label, em), y + group / 2 + em * 0.3f);
+    math::draw_text(c, label, em, label_end - math::text_width(label, em), y + group / 2 + em * 0.3f);
     pic.paint(c, st.text);
     for (size_t j = 0; j < k && j < s.series.size(); j++) {
-      const double v = i < s.series[j].y.size() ? s.series[j].y[i] : kNaN;
-      const float len = std::isfinite(v) && vmax > 0 ? float(std::max(0.0, v) / vmax) * span : 0.f;
+      const double v = bar_value(s.series[j], i);
+      const float len = std::isfinite(v) ? float(std::fabs(v)) * scale : 0.f;
       const float by = y + float(j) * bar_h;
       math::Item r{math::Item::Rect};
-      r.x = x0;
+      r.x = v < 0 ? x0 - len : x0;
       r.y = -(by + bar_h * 0.9f);
       r.a = len;
       r.b = bar_h * 0.8f;
       math::draw_rect(c, r, 1.f, 0, 0);
-      pic.paint(c, st.series[j % kSeriesColors]);
-      math::draw_text(c, format_number(v), em * 0.9f, x0 + len + em * 0.3f, by + bar_h * 0.5f + em * 0.3f);
+      pic.paint(c, st.of(series_ink(s, j, i)));
+      const std::string value = format_number(v);
+      const float vx = v < 0 ? x0 - len - em * 0.3f - math::text_width(value, em * 0.9f) : x0 + len + em * 0.3f;
+      math::draw_text(c, value, em * 0.9f, vx, by + bar_h * 0.5f + em * 0.3f);
       pic.paint(c, st.dim);
     }
     y += float(k) * bar_h + group_gap;
@@ -332,6 +341,8 @@ math::Image draw_xy(const Spec& s, int cols, int cw, int ch, const Style& st) {
     if (v >= ymin && v <= ymax) pic.fill(L, int(py(v)), R, int(py(v)) + 1, st.grid, 0.6f);
   for (double v : xt)
     if (v >= xmin && v <= xmax) pic.fill(int(px(v)), T, int(px(v)) + 1, B, st.grid, 0.6f);
+  // Where the values change sign, zero stands out from the grid.
+  if (!s.log_y && ymin < 0 && ymax > 0) pic.fill(L, int(py(0)), R, int(py(0)) + 1, st.dim, 0.7f);
   pic.fill(L, T, L + 1, B + 1, st.dim, 1.f);
   pic.fill(L, B, R, B + 1, st.dim, 1.f);
   for (double v : yt) {
@@ -374,7 +385,7 @@ math::Image draw_xy(const Spec& s, int cols, int cw, int ch, const Style& st) {
       if (lo < cl) std::fill(row + lo, row + std::min(hi + 1, cl), 0.f);
       if (hi > cr) std::fill(row + std::max(lo, cr + 1), row + hi + 1, 0.f);
     }
-    pic.paint(c, st.series[k % kSeriesColors]);
+    pic.paint(c, st.of(series_ink(s, k)));
   }
   return finish(pic, cols, rows, s);
 }
@@ -431,6 +442,12 @@ std::string clip_cells(const std::string& t, int w) {
   return cut + "\xE2\x80\xA6";
 }
 
+// What a picture of `s` is drawn in, for its name in the cache.
+uint64_t hash_colors(uint64_t h, const Spec& s) {
+  for (const auto& ser : s.series) h = fnv(fnv(h, ser.colors.data(), ser.colors.size() * sizeof(Role)), "\x1f", 1);
+  return h;
+}
+
 // The title on the left and the legend on the right, as text rows; the
 // legend gets its own row when both do not fit.
 void header_rows(const Spec& s, int width, bool legend, const char* marker, Figure& f) {
@@ -440,7 +457,7 @@ void header_rows(const Spec& s, int width, bool legend, const char* marker, Figu
     for (size_t i = 0; i < s.series.size(); i++) {
       const std::string name = series_name(s, i);
       if (i) keys.push_back(text_piece("   ", kInkText));
-      keys.push_back(text_piece(marker, uint8_t(kInkSeries + i % kSeriesColors)));
+      keys.push_back(text_piece(marker, series_ink(s, i)));
       keys.push_back(text_piece(" " + name, kInkText));
       kw += (i ? 3 : 0) + text::str_width(marker) + 1 + text::str_width(name);
     }
@@ -460,6 +477,7 @@ uint64_t hash_data(const Spec& s, std::string_view identity) {
   h = fnv(h, &s.kind, sizeof s.kind);
   h = fnv(h, &s.log_y, sizeof s.log_y);
   for (const auto& l : s.labels) h = fnv(h, l);
+  h = hash_colors(h, s);
   // A live chart's frames replace each other, so it never shares a picture
   // with another chart that happens to hold the same numbers.
   if (!s.file.empty()) h = fnv(fnv(h, s.file), identity);
@@ -550,6 +568,8 @@ bool cells_xy(const Spec& s, std::string_view identity, int cols, int cw, int ch
     const int L = int(px(xt.t0)), R = int(px(xt.end())), T = int(py(yt.end())), B = int(py(yt.t0));
     for (int i = 0; i <= yt.n; i++) pic.fill(L, int(py(yt.at(i))), R + 1, int(py(yt.at(i))) + 1, st.grid, 0.6f);
     for (int i = 0; i <= xt.n; i++) pic.fill(int(px(xt.at(i))), T, int(px(xt.at(i))) + 1, B + 1, st.grid, 0.6f);
+    // Where the values change sign, zero stands out from the grid.
+    if (!s.log_y && yt.t0 < 0 && yt.end() > 0) pic.fill(L, int(py(0)), R + 1, int(py(0)) + 1, st.dim, 0.7f);
     pic.fill(L, T, L + 1, B + 1, st.dim, 1.f);
     pic.fill(L, B, R + 1, B + 1, st.dim, 1.f);
     const bool dots = s.kind == Spec::Kind::Scatter;
@@ -557,7 +577,8 @@ bool cells_xy(const Spec& s, std::string_view identity, int cols, int cw, int ch
     const float pw = float(R - L);
     const auto at = [&](double x, double y) { return std::pair{px(x), py(ty(y))}; };
     if (hist) {
-      // A column per bin, a pixel of air between neighbours.
+      // A column per bin, a pixel of air between neighbours. A colour for
+      // each, when they have their own, is a layer for each.
       const Series& ser = s.series.front();
       for (size_t i = 0; i < ser.y.size(); i++) {
         if (!std::isfinite(ser.y[i]) || ser.y[i] <= 0) continue;
@@ -569,12 +590,13 @@ bool cells_xy(const Spec& s, std::string_view identity, int cols, int cw, int ch
         r.a = std::max(1.f, x1 - x0);
         r.b = std::max(1.f, y1 - y0);
         math::draw_rect(c, r, 1.f, 0, 0);
+        if (ser.colors.size() > 1) pic.paint(c, st.of(series_ink(s, 0, i)), 0.9f);
       }
-      pic.paint(c, st.series[0], 0.9f);
+      pic.paint(c, st.of(series_ink(s, 0)), 0.9f);
     }
     for (size_t k = 0; k < s.series.size() && !hist; k++) {
       stroke(c, s.series[k], pw, at, dots, t, dot);
-      pic.paint(c, st.series[k % kSeriesColors]);
+      pic.paint(c, st.of(series_ink(s, k)));
     }
     math::Image img;
     img.cols = plot_cols;
@@ -630,26 +652,29 @@ bool cells_bars(const Spec& s, std::string_view identity, int cols, int cw, int 
   if (n == 0) return false;
   const size_t k = s.series.size();
   const bool multi = k > 1;
-  int lw = 0, vw = 0;
-  double vmax = 0;
+  // With values below zero the axis moves in from the left, and those bars
+  // end at it, their value before them.
+  int lw = 0, vw = 0, below = 0;
+  const BarRange range = bar_range(s, n);
   const auto label_of = [&](size_t i) { return i < s.labels.size() ? s.labels[i] : std::to_string(i); };
   for (size_t i = 0; i < n; i++) lw = std::max(lw, text::str_width(label_of(i)));
   for (const auto& ser : s.series)
     for (size_t i = 0; i < n && i < ser.y.size(); i++)
       if (std::isfinite(ser.y[i])) {
-        vmax = std::max(vmax, ser.y[i]);
-        vw = std::max(vw, text::str_width(format_number(ser.y[i])));
+        int& w = ser.y[i] < 0 ? below : vw;
+        w = std::max(w, text::str_width(format_number(ser.y[i])));
       }
   lw = std::min(lw, std::max(4, cols / 3));
-  const int margin = lw + 1;
+  const int margin = lw + 1 + (below ? below + 1 : 0);
   const int bmax = cols - margin - 1 - vw;
   if (bmax < 8) return false;
   const int bars = int(n * k);
 
   const float fcw = float(cw), fch = float(ch);
-  const auto length = [&](double v) {
-    return std::isfinite(v) && vmax > 0 ? float(std::max(0.0, v) / vmax) * (float(bmax) * fcw - 2) : 0.f;
-  };
+  const float scale = (float(bmax) * fcw - 2) / float(range.span());
+  const int axis = int(std::lround(-range.lo * double(scale)));  // in pixels, and the cell it is in
+  const int axis_cell = axis / cw;
+  const auto length = [&](double v) { return std::isfinite(v) ? float(std::fabs(v)) * scale : 0.f; };
   uint64_t h = hash_data(s, identity);
   for (int v : {cw, ch, bmax, bars}) h = fnv(h, &v, sizeof v);
   char key[48];
@@ -659,19 +684,20 @@ bool cells_bars(const Spec& s, std::string_view identity, int cols, int cw, int 
     const Style st = theme_style();
     Picture pic(bmax * cw, bars * ch);
     math::Canvas& c = scratch(pic.w, pic.h);
-    pic.fill(0, 0, 1, pic.h, st.dim, 1.f);
+    pic.fill(axis, 0, axis + 1, pic.h, st.dim, 1.f);
     for (size_t i = 0; i < n; i++)
       for (size_t j = 0; j < k; j++) {
-        const float len = length(i < s.series[j].y.size() ? s.series[j].y[i] : kNaN);
+        const double v = bar_value(s.series[j], i);
+        const float len = length(v);
         if (len <= 0) continue;
         const float top = float(i * k + j) * fch;
         math::Item r{math::Item::Rect};
-        r.x = 1;
+        r.x = v < 0 ? float(axis) - len : float(axis + 1);
         r.y = -(top + fch * 0.8f);
         r.a = len;
         r.b = fch * 0.6f;
         math::draw_rect(c, r, 1.f, 0, 0);
-        pic.paint(c, st.series[j % kSeriesColors]);
+        pic.paint(c, st.of(series_ink(s, j, i)));
       }
     math::Image img;
     img.cols = bmax;
@@ -691,15 +717,24 @@ bool cells_bars(const Spec& s, std::string_view identity, int cols, int cw, int 
   for (size_t i = 0; i < n; i++) {
     if (i > 0 && multi) f.rows.push_back({});
     for (size_t j = 0; j < k; j++) {
-      const double v = i < s.series[j].y.size() ? s.series[j].y[i] : kNaN;
-      // Only as many of the picture's cells as the bar covers; the value
-      // follows it as text.
+      const double v = bar_value(s.series[j], i);
+      // Only as many of the picture's cells as the bar covers, from the
+      // axis out; the value is at its end, as text.
       Piece img;
       img.image = im->id;
       img.row = int(i * k + j);
-      img.cols = std::clamp(int(std::ceil((length(v) + 2) / fcw)), 1, bmax);
-      const std::string label = j == 0 ? clip_cells(label_of(i), lw) : std::string();
-      f.rows.push_back({text_piece(right(label, lw) + " ", kInkText), img,
+      const std::string label = right(j == 0 ? clip_cells(label_of(i), lw) : std::string(), lw) + " ";
+      if (v < 0) {
+        img.col = std::clamp(int((float(axis) - length(v)) / fcw), 0, axis_cell);
+        img.cols = axis_cell - img.col + 1;
+        f.rows.push_back({text_piece(label, kInkText),
+                          text_piece(right(format_number(v), margin - lw - 2 + img.col) + " ", kInkAxis), img});
+        continue;
+      }
+      img.col = axis_cell;
+      const int end = std::clamp(int(std::ceil((float(axis) + length(v) + 2) / fcw)), axis_cell + 1, bmax);
+      img.cols = end - axis_cell;
+      f.rows.push_back({text_piece(label + spaces(margin - lw - 1 + axis_cell), kInkText), img,
                         text_piece(" " + format_number(v), kInkAxis)});
     }
   }
@@ -809,6 +844,7 @@ const math::Image* image(const Spec& s, std::string_view identity, int cols) {
   h = fnv(h, s.xlabel);
   h = fnv(h, s.ylabel);
   for (const auto& l : s.labels) h = fnv(h, l);
+  h = hash_colors(h, s);
   // A live chart's frames replace each other, so it never shares a picture
   // with another chart that happens to hold the same numbers.
   if (!s.file.empty()) h = fnv(fnv(h, s.file), identity);

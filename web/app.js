@@ -2787,20 +2787,22 @@ function gotDiagram(m) {
 // Keep the original text selectable, including the box-drawing characters.
 // Paint the strokes on a single grid behind it. Font fallback, line spacing
 // and rounding at fractional zoom can no longer move the ends of the lines.
+// A run's ink says what it is, then the colour it has if any: "b danger".
 function diagramGrid(rows) {
   const grid = el("span", "d-grid");
   const borders = rows.map(row => row.map(([text, ink, n = text.length]) =>
-    ink === "b" ? text : " ".repeat(n)).join(""));
+    ink[0] === "b" ? text : " ".repeat(n)).join(""));
   const width = Math.max(...borders.map(line => line.length)) * diagramCell;
   const art = svg("svg", { viewBox: `0 0 ${width} ${rows.length * 16}`, width: "100%", height: "100%",
                            preserveAspectRatio: "none", "aria-hidden": "true" });
   grid.append(art);
-  const paths = { line: "", heavy: "", dash: "", frame: "", arrow: "" };
+  const paths = new Map();
+  const stroke = (kind, role, d) => paths.set(`${kind} ${role}`, (paths.get(`${kind} ${role}`) || "") + d);
   const arrows = {
     "▼": "m-4 4h8l-4 9z", "▲": "m-4 -4h8l-4 -9z",
     "▶": "m-1 -4v8l7 -4z", "◀": "m1 -4v8l-7 -4z",
   };
-  function wire(col, row, ch) {
+  function wire(col, row, ch, role) {
     const cx = col * 8 + 4, cy = row * 16 + 8, m = `M${cx} ${cy}`;
     const up = borders[row - 1]?.[col], down = borders[row + 1]?.[col];
     const left = borders[row][col - 1], right = borders[row][col + 1];
@@ -2808,47 +2810,50 @@ function diagramGrid(rows) {
     const top = "─═".includes(up) ? 16 : 8, bottom = "─═".includes(down) ? 16 : 8;
     const l = "│║".includes(left) ? 8 : 4, r = "│║".includes(right) ? 8 : 4;
     if (arrows[ch]) {
-      paths.arrow += m + arrows[ch];
-      paths.line += m + ({ "▼": `m0 4v-${4 + top}`, "▲": `m0 -4v${4 + bottom}`,
-        "▶": `m-1 0h${1 - l}`, "◀": `m1 0h${r - 1}` })[ch];
+      stroke("arrow", role, m + arrows[ch]);
+      stroke("line", role, m + ({ "▼": `m0 4v-${4 + top}`, "▲": `m0 -4v${4 + bottom}`,
+        "▶": `m-1 0h${1 - l}`, "◀": `m1 0h${r - 1}` })[ch]);
     } else if ("─━┄╌│┃┆╎".includes(ch)) {
       const kind = "━┃".includes(ch) ? "heavy" : "┄┆".includes(ch) ? "dash" : "╌╎".includes(ch) ? "frame" : "line";
-      paths[kind] += m + ("─━┄╌".includes(ch) ? `m-${l} 0h${l + r}` : `m0 -${top}v${top + bottom}`);
+      stroke(kind, role, m + ("─━┄╌".includes(ch) ? `m-${l} 0h${l + r}` : `m0 -${top}v${top + bottom}`));
     } else if (ch === "╪") {
       // A gap under the horizontal line distinguishes a crossing from a join.
-      paths.line += m + "m-4 0h8" + m + "m0 -8v5m0 6v5";
+      stroke("line", role, m + "m-4 0h8" + m + "m0 -8v5m0 6v5");
     } else {
-      if ("├┤┬┴┼".includes(ch)) art.append(svg("circle", { cx, cy, r: 2.4, class: "joint" }));
-      if ("└┘├┤┴┼".includes(ch)) paths.line += m + "v-8";
-      if ("┌┐├┤┬┼".includes(ch)) paths.line += m + "v8";
-      if ("┐┘┤┬┴┼".includes(ch)) paths.line += m + "h-4";
-      if ("┌└├┬┴┼".includes(ch)) paths.line += m + "h4";
+      if ("├┤┬┴┼".includes(ch)) art.append(svg("circle", { cx, cy, r: 2.4, class: `joint ${role}`.trim() }));
+      if ("└┘├┤┴┼".includes(ch)) stroke("line", role, m + "v-8");
+      if ("┌┐├┤┬┼".includes(ch)) stroke("line", role, m + "v8");
+      if ("┐┘┤┬┴┼".includes(ch)) stroke("line", role, m + "h-4");
+      if ("┌└├┬┴┼".includes(ch)) stroke("line", role, m + "h4");
     }
   }
   rows.forEach((row, i) => {
     if (i) grid.append("\n");
     let col = 0;
     for (const [text, ink, n = text.length] of row) {
-      const span = el("span", `d-${ink}`, text);
+      const span = el("span", `d-${ink}`, text), part = ink[0], role = ink.slice(2);
       span.style.width = n * diagramCell + "px";
       grid.append(span);
-      if (ink === "l") {
-        for (let k = 0; k < n; k++) wire(col + k, i, text[k]);
-      } else if (ink === "b" && "┌╭╔".includes(text[0])) {
+      if (part === "l") {
+        for (let k = 0; k < n; k++) wire(col + k, i, text[k], role);
+      } else if (part === "b" && "┌╭╔".includes(text[0])) {
         // The entire top border is one run. Follow its left side to the
         // bottom corner, so wrapped labels and taller nodes work too.
         let end = i + 1;
         while ("│║".includes(borders[end]?.[col])) end++;
         const x = col * 8 + 4, y = i * 16 + 8, w = (n - 1) * 8, h = (end - i) * 16;
-        art.append(svg("rect", { x, y, width: w, height: h, rx: text[0] === "╭" ? 12 : 2, class: "node" }));
-        if (text[0] === "╔") art.append(svg("rect", { x: x + 3, y: y + 3, width: w - 6, height: h - 6, class: "decision" }));
+        art.append(svg("rect", { x, y, width: w, height: h, rx: text[0] === "╭" ? 12 : 2, class: `node ${role}`.trim() }));
+        if (text[0] === "╔") art.append(svg("rect", { x: x + 3, y: y + 3, width: w - 6, height: h - 6, class: `decision ${role}`.trim() }));
       }
       col += n;
     }
   });
-  for (const [kind, d] of Object.entries(paths)) {
-    if (d) art.append(svg("path", { d, class: kind }));
-  }
+  // Heads over lines, and what has a colour over what has none.
+  for (const kind of ["line", "heavy", "dash", "frame", "arrow"])
+    for (const role of ["", ...ROLES]) {
+      const d = paths.get(`${kind} ${role}`);
+      if (d) art.append(svg("path", { d, class: `${kind} ${role}`.trim() }));
+    }
   return grid;
 }
 
@@ -2888,6 +2893,16 @@ const svg = (tag, attrs, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
+// Colours by what they are for, in diagrams and charts: each theme has its own
+// (--c-danger). The list, and the other names, are views/palette.h's.
+const ROLES = ["primary", "secondary", "tertiary", "success", "warning", "danger", "muted"];
+const ROLE_ALIAS = { info: "secondary", ok: "success", warn: "warning", error: "danger" };
+// What an agent gave as a colour: a role, or a CSS colour as it is.
+function cssColour(c) {
+  if (typeof c !== "string") return null;
+  const name = c.trim().toLowerCase(), role = ROLES.includes(name) ? name : Object.hasOwn(ROLE_ALIAS, name) ? ROLE_ALIAS[name] : "";
+  return role ? `var(--c-${role})` : CSS.supports("color", name) ? name : null;
+}
 const PALETTE = ["#2d6cb5", "#d9822b", "#3d8b4f", "#b23b3b", "#7b5ea7", "#2a9d9d", "#a67c00", "#d6578c"];
 
 function niceTicks(lo, hi, n) {
@@ -2921,7 +2936,8 @@ function chartOne(spec) {
   const W = Math.max(280, Math.min(560, ($("events").clientWidth || 560) - 4)), H = Math.max(120, Math.min(480, (spec.height | 0 || 12) * 20)), L = 48, R = 12, T = 8, B = 30;
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg", role: "img", "aria-label": spec.title || "chart" });
   const type = spec.type || "line";
-  const num = (a) => (Array.isArray(a) ? a.map(Number).filter(Number.isFinite) : []);
+  const nums = (a) => (Array.isArray(a) ? a.map((v) => (v === null ? NaN : Number(v))) : []);  // null: a gap
+  const finite = (a) => a.filter(Number.isFinite);
   const frame = (xlo, xhi, ylo, yhi, xl, yl) => {
     const X = (v) => L + ((v - xlo) / (xhi - xlo || 1)) * (W - L - R);
     const logy = spec.log_y && ylo > 0;
@@ -2936,53 +2952,73 @@ function chartOne(spec) {
       root.append(svg("text", { x: X(t), y: H - B + 15, "text-anchor": "middle", "font-size": 11, fill: "currentColor", "fill-opacity": ".7" }, fmt(t)));
     }
     root.append(svg("line", { x1: L, x2: L, y1: T, y2: H - B, stroke: "currentColor", "stroke-opacity": ".4" }));
+    if (!logy && ylo < 0 && yhi > 0) root.append(svg("line", { x1: L, x2: W - R, y1: Y(0), y2: Y(0), class: "zero", stroke: "currentColor", "stroke-opacity": ".5" }));
     root.append(svg("line", { x1: L, x2: W - R, y1: H - B, y2: H - B, stroke: "currentColor", "stroke-opacity": ".4" }));
     if (spec.xlabel) root.append(svg("text", { x: (L + W - R) / 2, y: H - 3, "text-anchor": "middle", "font-size": 11, fill: "currentColor" }, String(spec.xlabel)));
     if (spec.ylabel) root.append(svg("text", { x: 4, y: T + 8, "font-size": 11, fill: "currentColor" }, String(spec.ylabel)));
     return { X, Y };
   };
-  const series = (Array.isArray(spec.series) ? spec.series : []).map((s) => ({ name: s.name || "", y: num(s.y), x: s.x ? num(s.x) : null }));
+  // One series may be given bare, as "y" or "values". The chart's own colours
+  // go to a lone series (a bar each), or one to each of several.
+  const bare = spec.y || spec.values || spec.data, list = (c) => (c ? [].concat(c) : []);
+  const given = (Array.isArray(spec.series) ? spec.series : Array.isArray(bare) ? [bare] : []).map((s) => (Array.isArray(s) ? { y: s } : s || {}));
+  const shared = list(spec.color || spec.colors);
+  const series = given.map((s, k) => {
+    const own = list(s.color || s.colors);
+    return { name: s.name || "", y: nums(s.y || s.values || s.data), x: s.x ? nums(s.x) : null,
+             colours: own.length ? own : given.length === 1 ? shared : shared.slice(k, k + 1) };
+  });
+  const colour = (k, i = 0) => cssColour(series[k].colours[series[k].colours.length === 1 ? 0 : i]) || PALETTE[k % PALETTE.length];
   let legend = series.length > 1;
   if (type === "heatmap" && Array.isArray(spec.z)) {
-    const z = spec.z.map(num), rows = z.length, cols = Math.max(1, ...z.map((r) => r.length));
-    const flat = z.flat(), lo = Math.min(...flat), hi = Math.max(...flat);
+    const z = spec.z.map(nums), rows = z.length, cols = Math.max(1, ...z.map((r) => r.length));
+    const flat = finite(z.flat()), lo = Math.min(...flat), hi = Math.max(...flat);
     const cw = (W - L - R) / cols, ch = (H - T - B) / rows;
     z.forEach((r, i) => r.forEach((v, j) => {
+      if (!Number.isFinite(v)) return;
       const t = (v - lo) / (hi - lo || 1);
       root.append(svg("rect", { x: L + j * cw, y: T + i * ch, width: cw + .5, height: ch + .5, fill: `hsl(${220 - 200 * t} 70% ${35 + 25 * t}%)` }));
     }));
     root.append(svg("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "none", stroke: "currentColor", "stroke-opacity": ".4" }));
     legend = false;
   } else if (type === "bar") {
-    const labels = (spec.labels || []).map(String), all = series.flatMap((s) => s.y);
+    const names = spec.labels || (Array.isArray(spec.x) && spec.x.every((v) => typeof v === "string") ? spec.x : []);
+    const labels = names.map(String), all = finite(series.flatMap((s) => s.y));
     const hi = Math.max(0, ...all), lo = Math.min(0, ...all), n = Math.max(labels.length, ...series.map((s) => s.y.length), 1);
-    const { X, Y } = frame(0, n, lo, hi === lo ? lo + 1 : hi, null);
+    const { Y } = frame(0, n, lo, hi === lo ? lo + 1 : hi, null);
     const slot = (W - L - R) / n, bw = slot * 0.8 / Math.max(1, series.length);
     series.forEach((s, k) => s.y.forEach((v, i) => {
-      root.append(svg("rect", { x: L + i * slot + slot * 0.1 + k * bw, y: Math.min(Y(v), Y(0)), width: bw, height: Math.abs(Y(v) - Y(0)), fill: PALETTE[k % PALETTE.length] }));
+      if (!Number.isFinite(v)) return;
+      root.append(svg("rect", { x: L + i * slot + slot * 0.1 + k * bw, y: Math.min(Y(v), Y(0)), width: bw, height: Math.abs(Y(v) - Y(0)), fill: colour(k, i) }));
     }));
     labels.slice(0, n).forEach((t, i) => root.append(svg("text", { x: L + (i + .5) * slot, y: H - B + 15, "text-anchor": "middle", "font-size": 11, fill: "currentColor", "fill-opacity": ".7" }, t.length > 12 ? t.slice(0, 11) + "…" : t)));
   } else if (type === "hist") {
-    const v = num(spec.values);
+    const v = finite(series.flatMap((s) => s.y));
     if (!v.length) return wrap;
-    const lo = Math.min(...v), hi = Math.max(...v), bins = Math.max(5, Math.min(40, Math.ceil(Math.sqrt(v.length) * 1.5)));
+    const lo = Math.min(...v), hi = Math.max(...v), bins = spec.bins > 0 ? Math.min(200, Math.ceil(spec.bins)) : Math.max(5, Math.min(40, Math.ceil(Math.sqrt(v.length) * 1.5)));
     const counts = new Array(bins).fill(0);
     for (const x of v) counts[Math.min(bins - 1, Math.floor(((x - lo) / (hi - lo || 1)) * bins))]++;
     const { X, Y } = frame(lo, hi === lo ? lo + 1 : hi, 0, Math.max(...counts), 1);
-    counts.forEach((c, i) => root.append(svg("rect", { x: X(lo + (i / bins) * (hi - lo)), y: Y(c), width: (W - L - R) / bins - 1, height: H - B - Y(c), fill: PALETTE[0] })));
+    counts.forEach((c, i) => root.append(svg("rect", { x: X(lo + (i / bins) * (hi - lo)), y: Y(c), width: (W - L - R) / bins - 1, height: H - B - Y(c), fill: colour(0, i) })));
+    legend = false;
   } else {
     // line, scatter, spark: the series against x, or their index.
-    const sharedX = num(spec.x);
+    const sharedX = nums(spec.x);
     const pts = series.map((s) => s.y.map((y, i) => [s.x && s.x.length > i ? s.x[i] : (sharedX.length > i ? sharedX[i] : i), y]));
-    const xs = pts.flat().map((p) => p[0]), ys = pts.flat().map((p) => p[1]).filter((y) => !spec.log_y || y > 0);
+    const shown = ([x, y]) => Number.isFinite(x) && Number.isFinite(y) && (!spec.log_y || y > 0);
+    const xs = pts.flat().filter(shown).map((p) => p[0]), ys = pts.flat().filter(shown).map((p) => p[1]);
     if (!xs.length || !ys.length) return wrap;
     const ylo = Math.min(...ys), yhi = Math.max(...ys);
     const { X, Y } = frame(Math.min(...xs), Math.max(...xs), ylo, yhi === ylo ? ylo + 1 : yhi, 1);
     pts.forEach((p, k) => {
-      const color = PALETTE[k % PALETTE.length];
-      const ok = p.filter((q) => !spec.log_y || q[1] > 0);
-      if (type === "scatter") for (const q of ok) root.append(svg("circle", { cx: X(q[0]), cy: Y(q[1]), r: 2.6, fill: color }));
-      else root.append(svg("polyline", { points: ok.map((q) => `${X(q[0])},${Y(q[1])}`).join(" "), fill: "none", stroke: color, "stroke-width": 1.8, "stroke-linejoin": "round" }));
+      const color = colour(k);
+      // A line for each stretch between gaps; a point alone in one is a dot.
+      const runs = [[]];
+      for (const q of p) if (shown(q)) runs[runs.length - 1].push(q); else runs.push([]);
+      for (const run of runs) {
+        if (type === "scatter" || run.length === 1) for (const q of run) root.append(svg("circle", { cx: X(q[0]), cy: Y(q[1]), r: 2.6, fill: color }));
+        else if (run.length) root.append(svg("polyline", { points: run.map((q) => `${X(q[0])},${Y(q[1])}`).join(" "), fill: "none", stroke: color, "stroke-width": 1.8, "stroke-linejoin": "round" }));
+      }
     });
   }
   wrap.append(root);
@@ -2990,7 +3026,7 @@ function chartOne(spec) {
     const lg = el("div", "chart-legend");
     series.forEach((s, k) => {
       const item = el("span", "key", s.name || `series ${k + 1}`);
-      item.style.setProperty("--c", PALETTE[k % PALETTE.length]);
+      item.style.setProperty("--c", colour(k));
       lg.append(item);
     });
     wrap.append(lg);

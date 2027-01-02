@@ -229,7 +229,8 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
             '```mermaid\ngraph TD\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Ship it]\n```\n\n'
             '```mermaid\ngraph LR\n  A[👩🏽‍💻 Developer] -->|publish| B[数据库] --> C[Search]\n```\n\n'
             '```mermaid\npie title Pets\n  "Dogs" : 386\n  "Cats" : 85\n```\n\n'
-            '```mermaid\ngantt\n  title Plan\n```\n\nDone.'}]}),
+            '```mermaid\ngantt\n  title Plan\n```\n\n'
+            '```mermaid\ngraph TD\n  P[Plain] --> Q{Broken?}:::danger\n  P --> R[Fine]\n  linkStyle 1 stroke:success\n```\n\nDone.'}]}),
     ]
     chat2.write_text(''.join(json.dumps(r, separators=(',', ':')) + '\n' for r in pics))
 
@@ -883,6 +884,56 @@ with tempfile.TemporaryDirectory(prefix='mico-webui-', ignore_cleanup_errors=Tru
         check(page.eval("[...document.querySelectorAll('#events .chart-title')].some(t => t.textContent === 'Pets') && "
                         "document.querySelectorAll('#events svg.chart-svg rect[fill]').length >= 2"),
               'a mermaid pie is drawn as a bar chart')
+        # Colours by role, as the page's theme has them.
+        check(page.wait("document.querySelectorAll('#events pre.diagram')[2]?.textContent.includes('Broken?')"), 'a coloured flowchart is drawn')
+        colours = page.eval("""(() => {
+          const grid = document.querySelectorAll('#events pre.diagram')[2].querySelector('.d-grid');
+          const css = (sel, prop) => [...grid.querySelectorAll(sel)].map(n => getComputedStyle(n)[prop]);
+          const theme = (name) => {
+            const s = document.createElement('span');
+            s.style.color = `var(${name})`;
+            grid.append(s);
+            const c = getComputedStyle(s).color;
+            s.remove();
+            return c;
+          };
+          const all = (list, want) => list.length > 0 && list.every(c => c === theme(want));
+          return {
+            danger: all(css('rect.danger', 'stroke'), '--bad'),
+            muted: css('rect.node.muted', 'stroke').length === 2 && all(css('rect.muted', 'stroke'), '--dim'),
+            arrow: all(css('path.line.success', 'stroke'), '--idle') && all(css('path.arrow.success', 'fill'), '--idle'),
+            plain: all(css('path.line:not(.success)', 'stroke'), '--dim'),
+            hidden: css('.d-b, .d-l', 'color').every(c => c === 'rgba(0, 0, 0, 0)'),
+            label: new Set(css('.d-t.danger', 'color')).size === 1 && css('.d-t.danger', 'color')[0] !== theme('--ink'),
+            before: getComputedStyle(document.querySelector('#events pre.diagram rect.node')).stroke === theme('--accent'),
+          };
+        })()""")
+        check(colours and all(colours.values()), f'its boxes and arrows in the theme\'s colours: {colours}')
+        # Charts: bars either side of zero, gaps, one bare series, and colours.
+        charts = page.eval("""(() => {
+          const draw = (spec) => {
+            const n = chartNode(JSON.stringify(spec));
+            document.getElementById('events').append(n);
+            const num = (sel, ...keys) => [...n.querySelectorAll(sel)].map(e => keys.map(k => +e.getAttribute(k)));
+            const out = { bars: num('rect', 'y', 'height'), zero: num('line.zero', 'y1'), lines: n.querySelectorAll('polyline').length,
+                          dots: n.querySelectorAll('circle').length, text: n.textContent,
+                          fills: [...n.querySelectorAll('rect')].map(e => getComputedStyle(e).fill) };
+            n.remove();
+            return out;
+          };
+          return [draw({ type: 'bar', x: ['up', 'down', 'gap'], y: [2, -2, null], color: ['success', 'danger'] }),
+                  draw({ type: 'line', series: [{ y: [1, 2, null, 3, null, 4, 5] }] }),
+                  draw({ type: 'bar', labels: ['a'], y: [3] }),
+                  draw({ type: 'hist', values: [1, 2, 3, 4], bins: 2, color: '#ff0000' })];
+        })()""")
+        bars, line, above, hist = charts or ({}, {}, {}, {})
+        zero = bars.get('zero') or [[0]]
+        check(len(bars.get('bars', [])) == 2 and abs(sum(bars['bars'][0]) - zero[0][0]) < 0.01 and abs(bars['bars'][1][0] - zero[0][0]) < 0.01
+              and abs(bars['bars'][0][1] - bars['bars'][1][1]) < 0.01 and bars['bars'][0][1] > 20 and 'down' in bars['text']
+              and len(set(bars['fills'])) == 2,
+              f'a bar chart of one bare series has bars on both sides of zero, each in its colour: {bars}')
+        check((line.get('lines'), line.get('dots')) == (2, 1) and above.get('zero') == [], f'a null is a gap in a line, not a zero: {line}')
+        check(len(hist.get('bars', [])) == 2 and set(hist['fills']) == {'rgb(255, 0, 0)'}, f'a histogram has the bins asked for: {hist}')
         check(page.eval("[...document.querySelectorAll('#events .code')].some(b => b.querySelector('pre.block')?.textContent.startsWith('gantt') && !b.querySelector('pre.diagram'))"),
               'a kind mico does not draw stays its source')
         check(page.eval("document.querySelector('#events details.thinking')?.open") is False, 'normal view: thinking is folded')

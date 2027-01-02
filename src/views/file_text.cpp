@@ -136,11 +136,11 @@ void FileText::render(Painter& p, const Theme& th) {
     for (uint16_t k = 0; k < row.seg_count; k++) {
       const auto& seg = segs_[row.seg_first + k];
       uint32_t image;
-      int image_row, image_cols;
-      if (md::image_ref(scratch_, seg, &image, &image_row, &image_cols)) {
+      int image_row, image_cols, first_col;
+      if (md::image_ref(scratch_, seg, &image, &image_row, &image_cols, &first_col)) {
         const Style style{Color(image), bg, attr::kImage};
         for (int col = 0; col < image_cols && x + col < p.width(); col++)
-          p.put(x + col, y, char32_t(uint32_t(image_row) << 16 | uint32_t(col)), style);
+          p.put(x + col, y, char32_t(uint32_t(image_row) << 16 | uint32_t(first_col + col)), style);
         x += image_cols;
         continue;
       }

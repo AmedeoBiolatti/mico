@@ -161,10 +161,11 @@ inline constexpr size_t kMaxImages = 8;
 inline constexpr size_t kMaxMath = 64;
 
 // A drawn ```mermaid block, as rows of runs of one ink: 't' text, 'l' line,
-// 'b' box, 'h' title.
+// 'b' box, 'h' title. One in a colour names it after its ink: "b danger".
 struct DiagramRun {
   std::string text;
   char ink = 't';
+  std::string_view role = {};  // primary, danger… (static storage), or none
 };
 using DiagramRows = std::vector<std::vector<DiagramRun>>;
 // Draws `src` at most `cols` wide; false when it is not a kind drawn, does
