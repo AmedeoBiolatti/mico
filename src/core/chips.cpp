@@ -278,10 +278,24 @@ ChipApplied apply_chip_choice(LiveSession& s, std::string_view action, std::stri
     return ChipApplied::Done;
   }
   if (action.starts_with("chipmode:")) {
-    // Walk the agent's ring (claude's permission modes) to a named stop.
+    // Walk the agent's ring (claude's or agy's permission modes) to a named stop.
     std::string keys;
     if (!split(action.substr(9), keys)) return ChipApplied::Unsupported;
-    if (!keys.empty()) s.pty().write(keys);
+    if (!keys.empty()) {
+      const ChipControl control = s.driver().chip_control(*key);
+      if (control.ring_paced && !control.ring_key.empty()) {
+        std::vector<std::string> steps;
+        for (size_t at = 0; at + control.ring_key.size() <= keys.size(); at += control.ring_key.size())
+          steps.push_back(control.ring_key);
+        if (!steps.empty() && !s.send_answer(std::move(steps), false)) {
+          key->clear();
+          value->clear();
+          return ChipApplied::Busy;
+        }
+      } else {
+        s.pty().write(keys);
+      }
+    }
     return ChipApplied::Done;
   }
   return ChipApplied::Unsupported;

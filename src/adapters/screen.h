@@ -52,6 +52,11 @@ struct PermissionPrompt {
   std::vector<std::string> options;  // labels, "N. " removed, wrapped rows joined
   std::vector<std::string> details;  // a description beside each label, when shown
   std::vector<bool> disabled;        // choices on screen that cannot be picked
+  // Optional exact key sequence(s) for a choice that is answered by a shortcut
+  // rather than walking the numbered menu cursor (e.g. agy's Shift+Tab to
+  // auto-approve edits, or Ctrl+K for a subagent approval). Non-empty entries
+  // do not occupy a row in the agent's numbered menu.
+  std::vector<std::vector<std::string>> option_keys;
   int cursor = 0;                    // the option claude's ❯ is on
   // "Tab to amend": Tab on the first choice ("Yes, and …") or on the last
   // "No" ("No, and tell Claude what to do differently") opens a line of text

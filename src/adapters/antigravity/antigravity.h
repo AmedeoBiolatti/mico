@@ -60,6 +60,7 @@ class AntigravityAdapter final : public Adapter {
   bool find_replacement_transcript(const TranscriptQuery& q, FoundTranscript& out) const override;
 
   // screen.cpp
+  void observe_screen(const Vt& vt, SessionState& st) const override;
   bool busy(const Liveness& l) const override;
   bool awaits_input(const Vt& vt) const override;
   bool startup_prompt(const Vt& vt) const override;
@@ -76,6 +77,7 @@ class AntigravityAdapter final : public Adapter {
   std::vector<SlashCommand> builtin_commands() const override;
   void file_commands(const std::string& cwd, const std::string& home,
                      std::vector<SlashCommand>& out) const override;
+  ChipControl chip_control(std::string_view key) const override;
 };
 
 // agy's own folder: <home>/.gemini/antigravity-cli.

@@ -488,7 +488,10 @@ void AntigravityAdapter::observe(std::string_view raw, SessionState& st) const {
   st.set("model", "Model", model);
 }
 
-void AntigravityAdapter::seed_state(SessionState& st) const { st.declare("model", "Model"); }
+void AntigravityAdapter::seed_state(SessionState& st) const {
+  st.declare("model", "Model");
+  st.declare("mode", "mode");
+}
 
 // run_command's toolSummary: "List files".
 std::string AntigravityAdapter::tool_description(std::string_view line, uint64_t tool_id) const {

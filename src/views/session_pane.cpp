@@ -168,8 +168,9 @@ class SessionPane final : public Pane {
     const bool working = s_->busy() && !chat_.has_pending_question() && !s_->answer_sending();
     if (!working) activity_since_.reset();
     chat_.seed_agent(s_->adapter());
+    if (s_->spawned() && !s_->exited()) chat_.observe_screen(s_->adapter(), s_->vt());
     if (!pending_choice_.first.empty() && !s_->answer_sending()) {
-      if (s_->command_failed()) app_->set_status("Setting unconfirmed · F2 to check the terminal");
+      if (s_->command_failed() || s_->answer_failed()) app_->set_status("Setting unconfirmed · F2 to check the terminal");
       else choose_state(pending_choice_.first, pending_choice_.second);
       pending_choice_ = {};
     }
@@ -1371,9 +1372,9 @@ class SessionPane final : public Pane {
       }
       if (!key.empty()) choose_state(key, val);
       if (a.starts_with("chipmode:"))
-        app_->set_status(val == "acceptEdits" ? "mode: accept edits"
-                         : val == "plan"      ? "mode: plan"
-                                              : "mode: default");
+        app_->set_status(val == "acceptEdits" || val == "accept-edits" ? "mode: accept edits"
+                         : val == "plan"                               ? "mode: plan"
+                                                                       : "mode: default");
       return;
     }
     if (a.rfind("chipcmd:", 0) == 0) {
