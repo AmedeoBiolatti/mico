@@ -245,7 +245,7 @@ void Client::poll(std::vector<std::string>& out) {
     const auto& [key, choice] = entry;
     LiveSession* s = session(key);
     if (s && !s->exited() && s->answer_sending()) return false;
-    if (!s || s->exited() || s->command_failed()) {
+    if (!s || s->exited() || s->command_failed() || s->answer_failed()) {
       result(choice.rid, false, "Setting unconfirmed. Check the agent terminal.");
     } else {
       if (auto it = chats_.find(s->transcript()); it != chats_.end() && !choice.field.empty())
@@ -594,10 +594,16 @@ void Client::send_events(const std::string& path, Chat& chat, size_t from, size_
 
 void Client::send_facts(const std::string& path, Chat& chat, std::vector<std::string>& out) {
   const Conversation& conv = *chat.conv;
+  SessionState st = conv.state();
+  for (const auto& s : ws_.live())
+    if (s->transcript() == path && !s->exited()) {
+      s->driver().observe_screen(s->vt(), st);
+      break;
+    }
   std::string f;
   jw::Writer w(f);
   w.key("state").begin_object();
-  for (const auto& field : conv.state().fields) w.field(field.key, field.value);
+  for (const auto& field : st.fields) w.field(field.key, field.value);
   w.end_object();
   w.key("waiting").begin_array();
   if (conv.at_tail())
@@ -1021,6 +1027,7 @@ SessionState Client::state_of(const LiveSession& s) const {
   if (const auto it = chats_.find(s.transcript()); !s.transcript().empty() && it != chats_.end())
     st = it->second.conv->state();
   if (st.empty() && s.adapter()) s.adapter()->seed_state(st);
+  if (!s.exited()) s.driver().observe_screen(s.vt(), st);
   return st;
 }
 

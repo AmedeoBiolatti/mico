@@ -47,6 +47,9 @@ struct ChipControl {
   // taking a value: each entry's value and how it reads, in the ring's order.
   std::vector<std::pair<std::string, std::string>> ring;
   std::string ring_key;
+  // Send each press of ring_key as its own paced step (agy drops duplicate
+  // Shift+Tab presses arriving in one burst).
+  bool ring_paced = false;
   // The command that opens the agent's own picker, when mico offers no values;
   // empty when there is no way to set it from mico.
   std::string picker;

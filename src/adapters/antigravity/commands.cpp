@@ -106,4 +106,18 @@ void AntigravityAdapter::file_commands(const std::string& cwd, const std::string
   skills_in(home + "/.gemini/config/skills", out);
 }
 
+ChipControl AntigravityAdapter::chip_control(std::string_view key) const {
+  ChipControl c;
+  if (key == "mode") {
+    // agy cycles default -> accept-edits -> plan with Shift+Tab, and drops
+    // duplicate presses arriving in one burst, so each step is paced.
+    c.ring = {{"default", "default"}, {"accept-edits", "accept edits"}, {"plan", "plan mode"}};
+    c.ring_key = "\x1b[Z";
+    c.ring_paced = true;
+  } else {
+    return Adapter::chip_control(key);
+  }
+  return c;
+}
+
 }  // namespace mico

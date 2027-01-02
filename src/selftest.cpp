@@ -26,6 +26,7 @@
 #include "adapters/antigravity/antigravity.h"
 #include "base/time.h"
 #include "core/answers.h"
+#include "core/chips.h"
 #include "adapters/screen.h"
 #include "base/json.h"
 #include "adapters/adapter.h"
@@ -242,7 +243,7 @@ namespace {
 void plain_screen(Vt& v, std::initializer_list<std::string_view> rows) {
   v.resize(100, 30);
   std::string all;
-  for (size_t i = 0; i < 30 - rows.size(); i++) all += "\r\n";
+  for (size_t i = rows.size(); i < 30; i++) all += "\r\n";
   bool first = true;
   for (std::string_view r : rows) {
     if (!first) all += "\r\n";
@@ -589,6 +590,160 @@ void agy_selftest() {
     plain_screen(v, {"      Antigravity CLI 1.5.28", line, ">", line, "? for shortcuts                       Gemini 3.1 Pro"});
     Liveness l{v};
     check(g.input_ready(v) && !g.awaits_input(v) && !g.busy(l), "agy: idle at its input box");
+  }
+
+  // agy 1.6.7 lowercased hint-bar labels ("↑/↓ navigate"), wraps long options
+  // onto column 0 at 80 columns, clips top rules on multi-line commands, shows
+  // "shift+tab to auto-approve file edits" on pending edits, and renders
+  // subagent approvals in a ┃ banner or an Approval Required manage panel.
+  {
+    Vt v;
+    plain_screen(v, {"Command", line, "", "Requesting permission for:", "   uname -a", "", "Run this command?",
+                      "> 1. Yes, run command",
+                      "  2. Yes, and always allow in this conversation for commands that start with", "'uname'",
+                      "  3. Yes, and always allow for commands that start with 'uname' (Persist to",
+                      "settings.json)", "  4. No, cancel", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 tab amend \xC2\xB7 ctrl+g edit/expand command",
+                      "esc to cancel                 Gemini Helium \xC2\xB7 low"});
+    PermissionPrompt p;
+    check(g.permission_prompt(v, p), "agy 1.6: lowercase navigate + wrapped options at 80 cols");
+    check(p.options.size() == 4 &&
+              p.options[1] == "Yes, and always allow in this conversation for commands that start with 'uname'" &&
+              p.options[2] == "Yes, and always allow for commands that start with 'uname' (Persist to settings.json)" &&
+              p.options[3] == "No, cancel",
+          "agy 1.6: wrapped column-0 option continuations attach to the option above them");
+  }
+  {
+    // Multi-line command clipped at the top of a 24-row screen: no rule row on
+    // screen, with OSC 7501 msg carrying the summary.
+    Vt v;
+    v.write("\x1b]7501;state=blocked:kind=permission:app=antigravity:msg=QXBwcm92ZSBCYXNoOiB0cnVlICMgbGluZTE=\x07");
+    plain_screen(v, {"   \xE2\x8B\xAF (4 lines hidden)", "", "Run this command?", "> 1. Yes, run command",
+                      "  2. Yes, and always allow in this conversation for commands that start with",
+                      "'true # line1", "true # line2'", "  3. No, cancel", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 tab amend", "esc to cancel"});
+    PermissionPrompt p;
+    check(g.permission_prompt(v, p) && p.options.size() == 3 && !p.title.empty() &&
+              p.title[0] == "Approve Bash: true # line1",
+          "agy 1.6: clipped multi-line command still parses and falls back to OSC 7501 msg");
+  }
+  {
+    // Pending edit with tall diff (>20 diff lines) and "shift+tab to auto-approve file edits".
+    Vt v;
+    plain_screen(v, {"Pending edit", line, "", "/w/proj/LICENSE  +25 -21",
+                      "  1  -  old", "  2  -  old", "  3  -  old", "  4  -  old", "  5  -  old", "  6  -  old",
+                      "  7  -  old", "  8  -  old", "  9  -  old", " 10  -  old", " 11  -  old", " 12  -  old",
+                      " 13  -  old", " 14  -  old", " 15  -  old", " 16  -  old", " 17  -  old", " 18  -  old",
+                      " 19  -  old", " 20  -  old", " 21  -  old", " 22  -  old", "",
+                      "  shift+tab to auto-approve file edits", "Accept this file edit?",
+                      "> 1. Yes, accept this change", "  2. No, reject this change", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 f full diff",
+                      "esc to cancel                                     Gemini Helium \xC2\xB7 low"});
+    PermissionPrompt p;
+    check(g.permission_prompt(v, p), "agy 1.6: tall pending edit (>20 diff lines) parses");
+    check(p.question == "Accept this file edit?" && p.options.size() == 3 &&
+              p.options[0] == "Yes, accept this change" && p.options[1] == "Yes, and auto-approve file edits" &&
+              p.options[2] == "No, reject this change",
+          "agy 1.6: pending edit exposes Shift+Tab auto-approve choice");
+    PermissionAnswer a0, a1, a2;
+    check(permission_answer(p, 0, "", a0) && a0.steps == std::vector<std::string>{"\r"},
+          "agy 1.6: choice 0 sends Enter");
+    check(permission_answer(p, 1, "", a1) && a1.steps == std::vector<std::string>{"\x1b[Z"},
+          "agy 1.6: choice 1 sends Shift+Tab");
+    check(permission_answer(p, 2, "", a2) && a2.steps == std::vector<std::string>{"\x1b[B", "\r"},
+          "agy 1.6: choice 2 skips synthetic shortcut and moves 1 row down to No");
+  }
+  {
+    // Create file and File access dialogs.
+    Vt w;
+    plain_screen(w, {"Create file", line, "", "/w/proj/a.txt  +1", "  1  +  hi", "", "Allow creation of this file?",
+                      "> 1. Yes, allow creation", "  2. No, deny creation", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 f full diff", "esc to cancel"});
+    PermissionPrompt p;
+    check(g.permission_prompt(w, p) && p.question == "Allow creation of this file?" && p.options.size() == 2,
+          "agy 1.6: file creation dialog parses");
+
+    Vt f;
+    plain_screen(f, {"File access", line, "", "Read: /etc/hosts", "Reason: outside workspace", "",
+                      "Allow access to this file?", "> 1. Yes, allow access",
+                      "  2. Yes, and always allow non-workspace access", "  3. No, deny access", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate", "esc to cancel"});
+    check(g.permission_prompt(f, p) && p.question == "Allow access to this file?" && p.options.size() == 3,
+          "agy 1.6: outside-workspace file access dialog parses");
+  }
+  {
+    // Subagent approval banner and manage panel.
+    Vt b;
+    plain_screen(b, {" \xE2\x94\x83 self: Tester needs approval for Bash",
+                      " \xE2\x94\x83 " + line.substr(0, 60),
+                      " \xE2\x94\x83",
+                      " \xE2\x94\x83 uname -r",
+                      " \xE2\x94\x83",
+                      " \xE2\x94\x83 ctrl+k approve \xC2\xB7 alt+j manage",
+                      line, ">", line, "? for shortcuts"});
+    PermissionPrompt p;
+    check(g.permission_prompt(b, p) && g.awaits_input(b), "agy 1.6: subagent approval banner parses");
+    check(p.title.size() == 2 && p.title[0] == "self: Tester needs approval for Bash" && p.title[1] == "uname -r",
+          "agy 1.6: subagent banner heading");
+    PermissionAnswer yes, no;
+    check(permission_answer(p, 0, "", yes) && yes.steps == std::vector<std::string>{"\x0b"} &&
+              permission_answer(p, 1, "", no) &&
+              no.steps == std::vector<std::string>{"\x1bj", "\x1b[B", "\r", "\x1b"},
+          "agy 1.6: subagent banner approves via Ctrl+K and denies via Alt+J panel");
+
+    Vt m;
+    plain_screen(m, {"  main \xE2\x80\xBA self: Tester", "  " + line.substr(0, 60), "",
+                      "  \xE2\x9A\xA0 Approval Required", "    > Bash", "      uname -r",
+                      "      > 1. Yes, approve", "        2. No, deny", "", "  " + line.substr(0, 60), "",
+                      "  (1\xE2\x80\x93" "21 of 24 lines)",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 1/2 select \xC2\xB7 enter confirm \xC2\xB7 esc cancel"});
+    check(g.permission_prompt(m, p) && p.options.size() == 2 && p.title.size() == 2 && p.title[0] == "Bash",
+          "agy 1.6: subagent Approval Required manage panel parses");
+    check(permission_answer(p, 1, "", no) && no.steps == std::vector<std::string>{"\x1b[B", "\r", "\x1b"},
+          "agy 1.6: subagent manage panel denies and exits back to chat");
+  }
+  {
+    // Trust dialog with lowercase navigate/confirm, and Question with blank row.
+    Vt t;
+    plain_screen(t, {"Do you trust the contents of this project?", "", "> Yes, I trust this folder", "  No, exit", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 enter confirm"});
+    bool confirms = false;
+    check(g.startup_prompt(t) && g.startup_answer(t, &confirms) == "\r" && confirms,
+          "agy 1.6: lowercase trust dialog still auto-answers");
+
+    Vt q;
+    plain_screen(q, {"Question", line, "", "Question 1/1: Pick one?", "", "> 1. Yes", "  2. No", "  3. Write-in...", "",
+                      "  \xE2\x86\x91/\xE2\x86\x93 navigate \xC2\xB7 enter select \xC2\xB7 esc skip", "esc to cancel"});
+    PermissionPrompt p;
+    check(g.awaits_input(q) && !g.permission_prompt(q, p),
+          "agy 1.6: Question with blank line above choices is not a permission prompt");
+  }
+  {
+    // Live execution mode read from agy's status bar, and paced mode ring.
+    SessionState st;
+    g.seed_state(st);
+    Vt v;
+    plain_screen(v, {line, ">", line, "? for shortcuts                                    Gemini Helium \xC2\xB7 low"});
+    g.observe_screen(v, st);
+    check(st.find("mode") && *st.find("mode") == "default", "agy: default mode observed from status bar");
+    plain_screen(v, {line, ">", line, "? for shortcuts                    accept-edits \xC2\xB7 Gemini Helium \xC2\xB7 low"});
+    g.observe_screen(v, st);
+    check(st.find("mode") && *st.find("mode") == "accept-edits", "agy: accept-edits mode observed from status bar");
+    plain_screen(v, {line, ">", line, "esc to cancel                              plan \xC2\xB7 Gemini Helium \xC2\xB7 low"});
+    g.observe_screen(v, st);
+    check(st.find("mode") && *st.find("mode") == "plan", "agy: plan mode observed while working");
+
+    const ChipControl cc = g.chip_control("mode");
+    check(cc.ring.size() == 3 && cc.ring_key == "\x1b[Z" && cc.ring_paced,
+          "agy: mode chip walks Shift+Tab ring with paced steps");
+    int cur = -1;
+    SessionState def;
+    g.seed_state(def);
+    def.set("mode", "mode", "default");
+    const auto choices = chip_choices(def, "mode", true, "agy", &cur);
+    check(cur == 0 && choices.size() >= 3 && choices[1].action == "chipmode:mode|accept-edits|\x1b[Z" &&
+              choices[2].action == "chipmode:mode|plan|\x1b[Z\x1b[Z",
+          "agy: mode chip choices compute Shift+Tab presses from observed mode");
   }
 }
 

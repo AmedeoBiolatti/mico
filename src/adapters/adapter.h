@@ -142,6 +142,9 @@ class Adapter {
   // mode. Separate from parse() because these records carry no conversation
   // and would otherwise be rejected before anyone looked at them.
   virtual void observe(std::string_view raw, SessionState& st) const {}
+  // Reads live session state shown only on the agent's screen (such as agy's
+  // execution mode in its status bar, which its transcript does not record).
+  virtual void observe_screen(const Vt& vt, SessionState& st) const {}
 
   // Whether images found in this line are the line's own. Images are read
   // from every line whatever parse() made of it; a record that only mirrors

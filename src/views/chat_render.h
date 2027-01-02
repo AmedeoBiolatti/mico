@@ -234,6 +234,10 @@ class ChatRenderer {
   void seed_agent(const Adapter* a) {
     if (a && conv_.state().empty()) a->seed_state(conv_.state());
   }
+  // Reads live session state shown only on the agent's screen (e.g. agy mode).
+  void observe_screen(const Adapter* a, const Vt& vt) {
+    if (a) a->observe_screen(vt, conv_.state());
+  }
   // Optimistic update after the user picks a value from a chip menu, before
   // the agent has written the change into the transcript.
   void set_state(std::string_view key, std::string_view value) { conv_.state().set(key, key, value); }

@@ -373,6 +373,128 @@ finally:
     daemon.wait()
     shutil.rmtree(root, ignore_errors=True)
 
+# ---- agy: 1.6.7 pending edit (Shift+Tab auto-approve) and paced mode chip
+FAKE_AGY = r'''#!/usr/bin/env python3
+import os, sys, time, tty
+tty.setraw(0)
+root = os.environ['FIXTURE_ROOT']
+def log(key):
+    with open(os.path.join(root, 'keys'), 'ab') as f:
+        f.write(repr(key).encode() + b'\n')
+mode = 'default'
+pending = True
+
+def draw():
+    rule = '─' * 80
+    if pending:
+        out = ('\x1b]7501;state=blocked:kind=permission:app=antigravity\x07'
+               '\x1b[2J\x1b[H'
+               f'Pending edit\r\n{rule}\r\n\r\n'
+               '/work/a.txt  +1 -1\r\n  1  -  old\r\n  1  +  new\r\n\r\n'
+               '  shift+tab to auto-approve file edits\r\n'
+               'Accept this file edit?\r\n'
+               '> 1. Yes, accept this change\r\n'
+               '  2. No, reject this change\r\n\r\n'
+               '  ↑/↓ navigate · f full diff\r\n'
+               'esc to cancel                                     Gemini Helium · low\r\n')
+    else:
+        prefix = '' if mode == 'default' else f'{mode} · '
+        out = ('\x1b]7501;state=idle:app=antigravity\x07'
+               '\x1b[2J\x1b[H'
+               f'{rule}\r\n>\r\n{rule}\r\n'
+               f'? for shortcuts                    {prefix}Gemini Helium · low\r\n')
+    os.write(1, out.encode())
+
+draw()
+open(os.path.join(root, 'ready'), 'w').close()
+ring = ['default', 'accept-edits', 'plan']
+while True:
+    key = os.read(0, 1024)
+    if not key:
+        break
+    log(key)
+    if key == b'\x1b[Z':
+        if pending:
+            pending = False
+            mode = 'accept-edits'
+        else:
+            mode = ring[(ring.index(mode) + 1) % len(ring)]
+        time.sleep(0.05)
+        draw()
+'''
+
+directory = tempfile.mkdtemp(prefix='mico-answers-agy-')
+root = Path(directory)
+work = root / 'work'
+work.mkdir()
+(root / 'bin').mkdir()
+fake_agy = root / 'bin/agy'
+fake_agy.write_text(FAKE_AGY)
+fake_agy.chmod(0o755)
+agy_transcript = root / '.gemini/antigravity-cli/brain' / SESSION / '.system_generated/logs/transcript_full.jsonl'
+agy_transcript.parent.mkdir(parents=True)
+agy_transcript.write_text(
+    json.dumps({'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                'created_at': '2027-01-02T10:00:00Z', 'content': '<USER_REQUEST>\nFix it\n</USER_REQUEST>'}) + '\n'
+)
+(root / '.gemini/antigravity-cli/history.jsonl').write_text(
+    json.dumps({'conversationId': SESSION, 'workspace': str(work), 'display': 'Fix it', 'timestamp': 1798884000000}) + '\n'
+)
+with socket.socket() as s:
+    s.bind(('127.0.0.1', 0))
+    agy_port = s.getsockname()[1]
+(root / 'mico').mkdir(mode=0o700)
+(root / 'mico/folders').write_text(f'{work}\n')
+(root / 'mico/web').write_text(f'on {agy_port}\n')
+env = dict(os.environ, HOME=directory, XDG_CONFIG_HOME=directory, XDG_STATE_HOME=directory,
+           XDG_RUNTIME_DIR=directory, PATH=f'{root / "bin"}:{os.environ.get("PATH", "")}',
+           FIXTURE_ROOT=str(root))
+env.pop('DISPLAY', None)
+daemon = subprocess.Popen([binary, '--daemon'], cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(300):
+        try:
+            socket.create_connection(('127.0.0.1', agy_port), timeout=0.1).close()
+            break
+        except OSError:
+            assert daemon.poll() is None, 'agy daemon exited at startup'
+            time.sleep(0.02)
+    token = (root / 'mico/web-token').read_text().strip()
+    ws = WebSocket(agy_port, token)
+    ws.wait('agy folders', lambda m: m.get('type') == 'folders')
+    r = ws.ask(type='resume', agent='agy', id=SESSION, fork=False)
+    assert r['ok'], r
+    key = r['key']
+    ws.wait('agy to draw', lambda m: (root / 'ready').exists())
+    m = ws.wait('agy pending edit dialog', lambda m: m.get('type') == 'agents' and
+                any(a.get('permission') for a in m['agents']))
+    p = next(a['permission'] for a in m['agents'] if a.get('permission'))
+    check(p['question'] == 'Accept this file edit?' and
+          p['options'] == ['Yes, accept this change', 'Yes, and auto-approve file edits', 'No, reject this change'],
+          'agy pending edit offers Shift+Tab auto-approve option: ' + repr(p))
+    check(ws.ask(type='answer_permission', key=key, index=1, note='')['ok'], 'agy auto-approve answer accepted')
+    ws.wait('agy dialog dismissed', lambda m: m.get('type') == 'agents' and
+            not any(a.get('permission') for a in m['agents']))
+    ws.send({'type': 'open', 'path': str(agy_transcript)})
+    ws.wait('agy accept-edits mode observed', lambda m: m.get('type') == 'chat_state' and
+            m.get('state', {}).get('mode') == 'accept-edits')
+    rid = 'agy-mode-choices'
+    ws.send({'type': 'chip_choices', 'rid': rid, 'key': key, 'field': 'mode'})
+    mc = ws.wait('agy mode choices', lambda m: m.get('type') == 'chip_choices' and m.get('rid') == rid)
+    by_label = {c['label']: c for c in mc['choices']}
+    check(by_label.get('accept edits', {}).get('checked') is True, 'agy mode chip reflects observed accept-edits')
+    # Switch accept-edits -> default (2 Shift+Tab steps: accept-edits -> plan -> default)
+    check(ws.ask(type='chip_set', key=key, field='mode', id=by_label['default']['id'])['ok'],
+          'agy mode chip walks to default')
+    ws.wait('agy default mode observed', lambda m: m.get('type') == 'chat_state' and
+            m.get('state', {}).get('mode') == 'default')
+    check(keys_of(root) == [repr(b'\x1b[Z')] * 3,
+          'agy received one Shift+Tab for edit auto-approve and two paced Shift+Tabs for default: ' + repr(keys_of(root)))
+finally:
+    daemon.kill()
+    daemon.wait()
+    shutil.rmtree(root, ignore_errors=True)
+
 if not failures:
     print('web answers: a permission dialog, a question card, an interrupt and chip settings passed')
 sys.exit(1 if failures else 0)
